@@ -93,6 +93,7 @@ async function renderExam(id, tab) {
   const e = EXAM;
   const tabs = e.can_edit
     ? [['key', '答案与解析'], ['tpl', e.kind === 'A' ? '答题卡' : '原卷与切题'], ['subs', '答卷批改'], ['qgrade', '按题复核'], ['stats', '成绩分析']]
+    : e.blind_grader_only ? [['qgrade', '按题复核（匿名）']]
     : (e.can_grade ? [['qgrade', '按题复核'], ['subs', '答卷'], ['stats', '成绩分析']] : [['subs', '答卷'], ['qgrade', '按题查看'], ['stats', '成绩分析']]);
   if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
   main.innerHTML = `<div class="head"><a href="#/exams" class="btn ghost sm">← 考试</a><h1>${esc(e.title)}</h1>

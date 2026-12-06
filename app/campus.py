@@ -269,7 +269,9 @@ def notify(user_ids, kind: str, title: str, body: str = "", link: str = "", scho
 
 # ---------------------------------------------------------------- 多科统考 / 联考总分聚合
 def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None,
-                       student_id: int | None = None, published_only: bool = False) -> dict:
+                       student_id: int | None = None, published_only: bool = False,
+                       exam_access: dict[int, list[int] | None] | None = None) -> dict:
+    """exam_access：{考试ID: 可见班级列表 或 None（不限）}，按每场考试的查看权限分别过滤（科任只看本学科，H1）。"""
     grp = db.one("SELECT * FROM exam_groups WHERE id=?", group_id)
     if not grp:
         raise LookupError("统考批次不存在")
@@ -280,6 +282,8 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
     if allowed_class_ids is not None:
         allow_set = set(allowed_class_ids)
         exams = [e for e in exams if set(e.get("class_ids") or []) & allow_set]
+    if exam_access is not None:
+        exams = [e for e in exams if e["id"] in exam_access]
     exam_ids = [e["id"] for e in exams]
     if not exam_ids:
         return {"group": grp, "exams": [], "students": [], "class_summary": []}
@@ -308,6 +312,8 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
             ORDER BY s.id""",
         *args,
     )
+    if exam_access is not None:
+        raw_subs = [r for r in raw_subs if exam_access.get(r["exam_id"]) is None or r["class_id"] in exam_access[r["exam_id"]]]
     # 同一学生同一科目只取最新一份答卷
     latest: dict[tuple[int, int], dict] = {}
     for r in raw_subs:

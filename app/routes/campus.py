@@ -169,6 +169,23 @@ async def exam_groups_list(request: Request):
             ORDER BY g.id DESC""",
         *args,
     )
+    if u["role"] in ("student", "parent"):
+        # 学生 / 家长只看到包含自己（孩子）班级考试的统考批次
+        my_cids = set()
+        if st_id:
+            st = auth.check_student(u, st_id)
+            my_cids.add(st["class_id"])
+        elif u["role"] == "parent":
+            kids = auth.child_ids(u["id"])
+            if kids:
+                my_cids = {r["class_id"] for r in db.q(f"SELECT class_id FROM students WHERE id IN ({','.join('?' * len(kids))})", *kids)}
+        keep = set()
+        for r in rows:
+            for e in db.q("SELECT class_ids FROM exams WHERE group_id=?", r["id"]):
+                if set(e.get("class_ids") or []) & my_cids:
+                    keep.add(r["id"])
+                    break
+        rows = [r for r in rows if r["id"] in keep]
     for r in rows:
         r["kind_name"] = campus.EXAM_GROUP_KINDS.get(r["kind"], r["kind"])
     return ok(rows)
@@ -254,31 +271,64 @@ async def exam_groups_delete(request: Request):
     return ok()
 
 
-def _group_scope_for_user(u: dict, g: dict, request: Request):
-    if u["role"] in ("student", "parent"):
-        if u["role"] == "student":
-            st_id = auth.student_id_of(u["id"])
-            if not st_id:
-                raise PermissionError("没有学生档案")
-            st = auth.check_student(u, st_id)
-        else:
-            raw_sid = request.query_params.get("student_id")
-            cids = auth.child_ids(u["id"])
-            st_id = int(raw_sid) if raw_sid else (cids[0] if cids else 0)
-            if not st_id:
-                raise PermissionError("未绑定孩子")
-            st = auth.check_student(u, st_id)
-        if st["school_id"] != g["school_id"]:
-            raise PermissionError("没有权限查看该统考")
-        return None, st["id"], True
+def _group_student(u: dict, g: dict, request: Request) -> dict:
+    if u["role"] == "student":
+        st_id = auth.student_id_of(u["id"])
+        if not st_id:
+            raise PermissionError("没有学生档案")
+    else:
+        raw_sid = request.query_params.get("student_id")
+        cids = auth.child_ids(u["id"])
+        st_id = int(raw_sid) if raw_sid else (cids[0] if cids else 0)
+        if not st_id:
+            raise PermissionError("未绑定孩子")
+    st = auth.check_student(u, st_id)
+    if st["school_id"] != g["school_id"]:
+        raise PermissionError("没有权限查看该统考")
+    return st
+
+
+def _staff_exam_access(u: dict, g: dict) -> dict[int, list[int] | None]:
+    """教职工：每场考试按各自的查看权限过滤（科任老师只看本学科，班主任看本班全科，负责人看管辖范围）。"""
     if g["school_id"] != u.get("school_id"):
         raise PermissionError("没有权限查看该统考")
-    p_cids = auth.school_panel_class_ids(u)
-    if p_cids is None:
-        return None, None, False
-    t_cids = [] if u.get("acting_super") else auth.teacher_class_ids(u["id"])
-    allowed = sorted(set(p_cids) | set(t_cids))
-    return allowed, None, False
+    access: dict[int, list[int] | None] = {}
+    for e in db.q("SELECT * FROM exams WHERE group_id=?", g["id"]):
+        vis = auth.exam_visible_class_ids(u, e)
+        if vis is None or vis:
+            access[e["id"]] = vis
+    return access
+
+
+def _family_view(res: dict, st: dict, pol: dict) -> dict:
+    """学生 / 家长：排名在全体参考学生中计算，只返回本人一行；按学校策略隐藏排名、班均或精确分（M1、M4）。"""
+    mine = next((s for s in res["students"] if s["student_id"] == st["id"]), None)
+    total_n = len(res["students"])
+    cls_n = sum(1 for s in res["students"] if s["class_id"] == st["class_id"])
+    res["students"] = [mine] if mine else []
+    res["class_summary"] = [c for c in res["class_summary"] if c["class_id"] == st["class_id"]] if pol.get("show_class_avg_to_family", True) else []
+    for c in res["class_summary"]:
+        c.pop("max_total", None)
+        c.pop("min_total", None)
+    if mine:
+        mine["rank_of"], mine["class_rank_of"] = total_n, cls_n
+        rv = pol.get("rank_visibility", "exact")
+        if rv == "hide":
+            mine["rank"] = mine["class_rank"] = None
+            mine["rank_of"] = mine["class_rank_of"] = None
+        elif rv == "percentile":
+            mine["rank_label"] = campus._percentile_label(mine["rank"], total_n)
+            mine["class_rank_label"] = campus._percentile_label(mine["class_rank"], cls_n)
+            mine["rank"] = mine["class_rank"] = None
+        if pol.get("score_display") == "grade":
+            for k in ("total", "max_total", "rate"):
+                mine.pop(k, None)
+            mine["scores"] = {eid: {"submission_id": v["submission_id"], "grade_level": campus.rate_to_grade(v["rate"], pol)}
+                              for eid, v in mine["scores"].items()}
+            for c in res["class_summary"]:
+                c.pop("avg_total", None)
+    res["policy"] = pol
+    return res
 
 
 @auth.require("admin", "teacher", "student", "parent")
@@ -288,15 +338,14 @@ async def exam_group_summary_get(request: Request):
     g = db.one("SELECT * FROM exam_groups WHERE id=?", gid)
     if not g:
         raise LookupError("统考批次不存在")
-    allowed, st_id, pub_only = _group_scope_for_user(u, g, request)
-    res = campus.exam_group_summary(gid, allowed_class_ids=allowed, student_id=st_id, published_only=pub_only)
     if u["role"] in ("student", "parent"):
-        pol = campus.school_policy(g["school_id"])
-        res["policy"] = pol
-        for s in res["students"]:
-            if pol["rank_visibility"] == "hide":
-                s["rank"] = None
-                s["class_rank"] = None
+        st = _group_student(u, g, request)
+        res = campus.exam_group_summary(gid, published_only=True)
+        return ok(_family_view(res, st, campus.school_policy(g["school_id"])))
+    access = _staff_exam_access(u, g)
+    res = campus.exam_group_summary(gid, exam_access=access)
+    # 排名在当前老师可见的学生范围内计算；不是全部可见时提示前端改用“可见范围内排名”
+    res["rank_scope"] = "all" if all(v is None for v in access.values()) and access else "visible"
     return ok(res)
 
 
@@ -307,8 +356,7 @@ async def exam_group_scores_csv(request: Request):
     g = db.one("SELECT * FROM exam_groups WHERE id=?", gid)
     if not g:
         raise LookupError("统考批次不存在")
-    allowed, _, _ = _group_scope_for_user(u, g, request)
-    res = campus.exam_group_summary(gid, allowed_class_ids=allowed)
+    res = campus.exam_group_summary(gid, exam_access=_staff_exam_access(u, g))
     exams = res["exams"]
     buf = io.StringIO()
     buf.write("\ufeff")
@@ -419,7 +467,7 @@ def _check_can_grade_item(u: dict, e: dict, item: dict, sub: dict) -> None:
 async def exam_by_question(request: Request):
     """按题流水复核视图（Gradescope / 七天网络模式）：展示某题全班切图，支持匿名盲评。"""
     u = me(request)
-    e = auth.check_exam(u, pint(request))
+    e = auth.check_exam_for_grading(u, pint(request))
     is_owner = (not u.get("acting_super")) and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     is_grader = campus.is_exam_grader(u, e)
     qnos_allowed, cids_grader = campus.grader_filter(u, e) if (is_owner or is_grader) else (None, None)
@@ -438,6 +486,8 @@ async def exam_by_question(request: Request):
            WHERE s.exam_id=? AND s.status='done' ORDER BY s.id""",
         e["id"],
     )
+    if not is_owner and is_grader:
+        vis_cids = None if cids_grader is None else sorted(cids_grader)   # 协批老师按分配范围（盲评同样适用）
     if vis_cids is not None:
         vset = set(vis_cids)
         subs = [s for s in subs if s["class_id"] in vset]
@@ -459,6 +509,7 @@ async def exam_by_question(request: Request):
     target_qno = request.query_params.get("qno") or (str(qs[0]["qno"]) if qs else "")
     cur_q = next((q for q in qs if str(q["qno"]) == str(target_qno)), None)
     only_review = request.query_params.get("only_review") == "1"
+    # 盲评：协批老师始终匿名（也不返回答卷编号以外的身份信息）；出卷人可选择显示姓名
     blind = bool(e.get("blind_review")) and not (is_owner and request.query_params.get("reveal") == "1")
 
     items_out = []
@@ -500,7 +551,7 @@ async def exam_by_question(request: Request):
     })
 
 
-def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> None:
+def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> tuple[float, float]:
     q = db.one("SELECT rubric FROM questions WHERE exam_id=? AND qno=?", e["id"], row["qno"])
     rub = (q.get("rubric") or []) if q else []
     mx = float(row["max_score"] or 0)
@@ -524,6 +575,24 @@ def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> None:
         fields["feedback"] = str(b["feedback"])[:2000]
     db.update("items", "id=?", (row["id"],), **fields)
     pipeline.recompute_total(row["submission_id"])
+    return float(row.get("score") or 0), float(fields.get("score", row.get("score") or 0))
+
+
+def _log_grade_change(request: Request, e: dict, sub: dict, row: dict, old: float, new: float, via: str) -> None:
+    """每次改分都留痕：操作日志记录改前分、改后分和操作人；已发布的答卷分数变化时通知学生和家长（H3）。"""
+    if abs(old - new) < 1e-9:
+        return
+    st = db.one("SELECT id, name, student_no, user_id FROM students WHERE id=?", sub["student_id"]) if sub.get("student_id") else None
+    who = f"{st['name']}（{st['student_no']}）" if st else f"答卷 #{sub['id']}"
+    sysconf.audit(request, "item_score_change", f"{e['title']} 第{row['qno']}题 · {who}", f"{old:g} → {new:g} 分（{via}）",
+                  school_id=e["school_id"])
+    if sub.get("published") and st:
+        title = f"成绩已更新：{e['title']} 第 {row['qno']} 题"
+        body_ = f"老师复核后，这道题由 {old:g} 分调整为 {new:g} 分。"
+        if st.get("user_id"):
+            campus.notify(st["user_id"], "score_change", title, body_, f"#/paper/{sub['id']}/{row['qno']}", e["school_id"])
+        pids = [p["parent_id"] for p in db.q("SELECT parent_id FROM parent_links WHERE student_id=?", st["id"])]
+        campus.notify(pids, "score_change", f"{st['name']} {title}", body_, f"#/kpaper/{st['id']}/{sub['id']}/{row['qno']}", e["school_id"])
 
 
 @auth.require("teacher")
@@ -532,7 +601,7 @@ async def exam_item_grade(request: Request):
     u = me(request)
     eid = pint(request)
     item_id = pint(request, "item_id")
-    e = auth.check_exam(u, eid)
+    e = auth.check_exam_for_grading(u, eid)
     row = db.one("SELECT * FROM items WHERE id=?", item_id)
     if not row:
         raise LookupError("题目记录不存在")
@@ -540,8 +609,13 @@ async def exam_item_grade(request: Request):
     if not sub:
         raise LookupError("答卷不属于本场考试")
     _check_can_grade_item(u, e, row, sub)
+    is_owner = (not u.get("acting_super")) and e["owner_id"] == u["id"]
+    if sub.get("published") and not is_owner:
+        # 已发布的成绩只能由出卷老师修改，或通过学生 / 家长的复核申请修改（H3）
+        raise PermissionError("这份答卷的成绩已经发布，协批老师不能直接修改；如需调整请联系出卷老师")
     b = await body(request)
-    _apply_item_grade(e, row, b, u["id"])
+    old, new = _apply_item_grade(e, row, b, u["id"])
+    _log_grade_change(request, e, sub, row, old, new, "按题复核")
     return ok(db.one("SELECT id, score, max_score, correct, step_scores, feedback, needs_review, reviewed FROM items WHERE id=?", item_id))
 
 
@@ -644,7 +718,7 @@ async def appeal_handle(request: Request):
     req_row = db.one("SELECT * FROM regrade_requests WHERE id=?", rid)
     if not req_row:
         raise LookupError("复核申请不存在")
-    e = auth.check_exam(u, req_row["exam_id"])
+    e = auth.check_exam_for_grading(u, req_row["exam_id"])
     it = db.one("SELECT * FROM items WHERE id=?", req_row["item_id"])
     sub = db.one("SELECT * FROM submissions WHERE id=?", req_row["submission_id"])
     if not it or not sub:
@@ -656,7 +730,8 @@ async def appeal_handle(request: Request):
         raise ValueError("处理结果必须是 approved 或 rejected")
     reply = str(b.get("reply") or "").strip()[:500]
     if decision == "approved" and ("score" in b or "step_scores" in b or "feedback" in b):
-        _apply_item_grade(e, it, b, u["id"])
+        old, new = _apply_item_grade(e, it, b, u["id"])
+        _log_grade_change(request, e, sub, it, old, new, "处理复核申请")
     db.update(
         "regrade_requests", "id=?", (rid,),
         status=decision, reply=reply, handler_id=u["id"], handled_at=db.now(),

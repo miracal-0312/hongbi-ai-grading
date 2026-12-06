@@ -491,12 +491,23 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
                 continue
             if r.get("is_head") or (e_subj and e_subj in parse_subjects(r.get("subject"))):
                 allowed.add(cid)
-        if campus.is_exam_grader(u, e):
+        # 受邀协同阅卷：盲评考试不因协批身份获得查看学生身份的权限，只能通过“按题复核”匿名批改（H2）
+        if campus.is_exam_grader(u, e) and not e.get("blind_review"):
             _, g_cids = campus.grader_filter(u, e)
             if g_cids is None:
                 return None
             allowed.update(e_cids & g_cids)
     return sorted(allowed)
+
+
+def check_exam_for_grading(u: dict, exam_id: int) -> dict:
+    """按题复核、改分、处理申诉：出卷人、受邀协批老师（含盲评）或有查看权限的人可以进入，具体能否改分另行判断。"""
+    e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
+    if not e:
+        raise LookupError("考试不存在")
+    if campus.is_exam_grader(u, e):
+        return e
+    return check_exam(u, exam_id)
 
 
 def owner_excluded_ids(e: dict) -> set[int]:
@@ -685,6 +696,16 @@ def check_file_access(u: dict, rel: str) -> bool:
         if own["kind"] in ("page", "raw", "crop") and own.get("submission_id"):
             if own["kind"] != "page" and u["role"] in ("student", "parent"):
                 return False
+            if own["kind"] == "crop" and u["role"] in ("teacher", "admin"):
+                # 切题小图只含一道题的作答、不含姓名：受邀协批老师（含盲评）可以看自己被分配的题和班级
+                sub = db.one("SELECT exam_id, student_id FROM submissions WHERE id=?", own["submission_id"])
+                e = db.one("SELECT * FROM exams WHERE id=?", sub["exam_id"]) if sub else None
+                if e and campus.is_exam_grader(u, e):
+                    qnos, cids = campus.grader_filter(u, e)
+                    it = db.one("SELECT qno FROM items WHERE crop=?", rel)
+                    st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub.get("student_id") else None
+                    if (qnos is None or (it and str(it["qno"]) in qnos)) and (cids is None or (st and st["class_id"] in cids)):
+                        return True
             check_submission_view(u, own["submission_id"])
             return True
         if own["kind"] == "tpl" and own.get("exam_id") and u["role"] in ("teacher", "admin"):

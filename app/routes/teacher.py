@@ -253,7 +253,7 @@ async def exams_list(request: Request):
     out = []
     for r in rows:
         allowed = auth.exam_visible_class_ids(u, r)
-        if allowed is not None and not allowed:
+        if allowed is not None and not allowed and not campus.is_exam_grader(u, r):
             continue
         # 升学结转改过名的班级，按考试时间显示当时的班名
         r["class_names"] = [db.class_name_at(c, r.get("created_at") or 0, names.get(c, "已删除的班级"))
@@ -261,6 +261,21 @@ async def exams_list(request: Request):
         r["is_grader"] = campus.is_exam_grader(u, r)
         out.append(r)
     return ok(out)
+
+
+def _check_group(school_id: int, group_id: int, class_ids: list) -> None:
+    """挂入统考批次：考试的班级必须都属于该批次的学部（和年级），防止把考试挂进别的学部的联考（M2）。"""
+    g = db.one("SELECT * FROM exam_groups WHERE id=? AND school_id=?", group_id, school_id)
+    if not g:
+        raise ValueError("所选统考批次不存在")
+    for cid in class_ids or []:
+        c = db.one("SELECT name, division, grade FROM classes WHERE id=?", cid)
+        if not c:
+            continue
+        if g.get("division") and (c.get("division") or "") != g["division"]:
+            raise ValueError(f"{c['name']} 不属于{g['division']}，不能挂入统考《{g['title']}》")
+        if g.get("grade") and (c.get("grade") or "") != g["grade"]:
+            raise ValueError(f"{c['name']} 不是{g['grade']}的班级，不能挂入统考《{g['title']}》")
 
 
 @auth.require("teacher")
@@ -278,8 +293,8 @@ async def exams_create(request: Request):
     if term_id and not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", term_id, u["school_id"]):
         raise ValueError("所选学期不存在")
     group_id = int(b["group_id"]) if b.get("group_id") else None
-    if group_id and not db.one("SELECT id FROM exam_groups WHERE id=? AND school_id=?", group_id, u["school_id"]):
-        raise ValueError("所选统考批次不存在")
+    if group_id:
+        _check_group(u["school_id"], group_id, cids)
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
                     term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
                     title=str(b.get("title") or "").strip() or "未命名考试", subject=str(b.get("subject") or "数学"), kind=kind,
@@ -292,11 +307,13 @@ async def exams_create(request: Request):
 @auth.require("teacher", "admin")
 async def exam_get(request: Request):
     u = me(request)
-    e = auth.check_exam(u, pint(request))
+    e = auth.check_exam_for_grading(u, pint(request))   # 盲评协批老师也能打开考试（题目与评分标准，不含学生身份）
     out = pipeline.load_exam(e["id"])
     out["can_edit"] = (not u.get("acting_super")) and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     out["is_grader"] = campus.is_exam_grader(u, e)
     out["can_grade"] = out["can_edit"] or out["is_grader"]
+    # 只因盲评协批身份进入的老师：只能用“按题复核”，答卷列表和成绩分析不开放
+    out["blind_grader_only"] = bool(out["is_grader"] and not out["can_edit"] and auth.exam_visible_class_ids(u, e) == [])
     return ok(out)
 
 
@@ -317,14 +334,15 @@ async def exam_patch(request: Request):
         fields["term_id"] = tid
     if "group_id" in b:
         gid = int(b["group_id"]) if b["group_id"] else None
-        if gid and not db.one("SELECT id FROM exam_groups WHERE id=? AND school_id=?", gid, u["school_id"]):
-            raise ValueError("所选统考批次不存在")
         fields["group_id"] = gid
     if isinstance(b.get("class_ids"), list):
         mine = set(auth.teacher_class_ids(u["id"]))
         cids = [int(c) for c in b["class_ids"] if int(c) in mine]
         if cids:
             fields["class_ids"] = cids
+    eff_group = fields.get("group_id", e.get("group_id"))
+    if eff_group and ("group_id" in fields or "class_ids" in fields):
+        _check_group(u["school_id"], eff_group, fields.get("class_ids", e.get("class_ids") or []))
     db.update("exams", "id=?", (e["id"],), **fields)
     if "layout" in b:
         await run_in_threadpool(pipeline.setup_sheet, e["id"], b["layout"])
@@ -632,6 +650,9 @@ async def submission_patch(request: Request):
         if "feedback" in it:
             fields["feedback"] = str(it["feedback"])[:2000]
         db.update("items", "id=?", (row["id"],), **fields)
+        if "score" in fields and sub.get("published"):   # 已发布答卷的改分留痕并通知学生家长（H3）
+            from .campus import _log_grade_change
+            _log_grade_change(request, e, sub, row, float(row["score"] or 0), float(fields["score"]), "答卷复核页")
     if b.get("review_all"):
         db.run("UPDATE items SET reviewed=1 WHERE submission_id=?", sid)
     pipeline.recompute_total(sid)

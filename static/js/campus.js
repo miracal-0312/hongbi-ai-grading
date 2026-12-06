@@ -164,7 +164,7 @@ async function renderExamGroupDetail(id) {
       <div class="tbl-wrap"><table><tr><th>班级</th><th class="n">人数</th><th class="n">平均总分</th><th class="n">最高分</th><th class="n">最低分</th><th class="n">平均得分率</th><th class="n">及格率</th><th class="n">优秀率</th></tr>
       ${d.class_summary.map(c => `<tr><td><b>${esc(c.class_name)}</b></td><td class="n">${c.count}</td><td class="n"><b>${fmt(c.avg_total)}</b></td><td class="n">${fmt(c.max_total)}</td><td class="n">${fmt(c.min_total)}</td><td class="n">${pct(c.avg_rate)}</td><td class="n">${pct(c.pass_rate)}</td><td class="n">${pct(c.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
     <div class="card"><h3 style="font-size:16px;margin-bottom:8px">学生全科总分成绩单</h3>
-      ${d.students.length ? `<div class="tbl-wrap"><table><tr><th>总排</th><th>班排</th><th>学生</th><th>班级</th><th class="n">总分</th><th>等级</th><th>偏科诊断</th>
+      ${d.students.length ? `<div class="tbl-wrap"><table><tr><th>${d.rank_scope === 'visible' ? '<span title="只在你有权查看的学生中排名">范围内排名</span>' : '总排'}</th><th>班排</th><th>学生</th><th>班级</th><th class="n">总分</th><th>等级</th><th>偏科诊断</th>
         ${d.exams.map(e => `<th class="n">${esc(e.subject || e.title)}</th>`).join('')}</tr>
         ${d.students.map(s => `<tr><td>${s.rank ?? '—'}</td><td>${s.class_rank ?? '—'}</td>
           <td><b><a href="#/student/${s.student_id}">${esc(s.name)}</a></b> <span class="small muted">${esc(s.student_no)}</span></td>
@@ -223,7 +223,8 @@ window.tabByQuestion = async function tabByQuestion(e) {
             <input type="number" class="qg-step" data-j="${j}" step="0.5" min="0" max="${r.score}" value="${(it.step_scores || [])[j] ?? 0}" ${canGrade ? '' : 'disabled'} style="width:72px;min-height:30px;padding:2px 6px"><span class="small muted">/ ${fmt(r.score)}</span></div>`).join('')
           : `<div class="row"><label class="small">本题得分</label><input type="number" class="qg-score" step="0.5" min="0" max="${it.max_score}" value="${it.score}" ${canGrade ? '' : 'disabled'} style="width:90px;min-height:32px;padding:2px 8px"><span class="small muted">/ ${fmt(it.max_score)}</span></div>`}
           <div><input type="text" class="qg-fb" value="${esc(it.feedback || '')}" placeholder="评语（选填，回车保存）" ${canGrade ? '' : 'disabled'}></div>
-          ${canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button></div>` : ''}
+          ${canGrade && it.published && !d.is_owner ? '<div class="small muted">成绩已发布，只有出卷老师可以修改</div>'
+            : canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button></div>` : ''}
         </div>
       </div>
     </div>`).join('') : '<div class="card empty">当前筛选条件下没有答卷记录</div>'}</div>`;

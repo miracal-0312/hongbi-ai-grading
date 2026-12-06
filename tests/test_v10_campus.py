@@ -186,9 +186,13 @@ def test_co_grading_blind_review_appeals_notifications_kp_and_wrong_pdf(srv, env
     assert bq["blind"] is True and bq["can_grade"] is True
     assert [q["qno"] for q in bq["questions"]] == ["1"]
     assert all("匿名答卷" in it["student_label"] for it in bq["items"])
-    # T2 修改第 1 题得分成功
+    # v1.0.5（H3）：已发布的成绩协批老师不能直接改；出卷人撤回发布后可以改，改完再发布
     it1 = bq["items"][0]
+    assert it1["published"]
+    assert call(srv, "PATCH", f"/api/exams/{e0}/items/{it1['id']}", {"score": it1["max_score"]}, T2)[0] == 403
+    assert call(srv, "PATCH", f"/api/submissions/{it1['submission_id']}", {"published": False}, T)[0] == 200
     assert call(srv, "PATCH", f"/api/exams/{e0}/items/{it1['id']}", {"score": it1["max_score"], "feedback": "协批复核通过"}, T2)[0] == 200
+    assert call(srv, "PATCH", f"/api/submissions/{it1['submission_id']}", {"published": True}, T)[0] == 200
     # T2 越权修改未分配的第 2 题应被拒绝 403
     bq_owner = call(srv, "GET", f"/api/exams/{e0}/by-question?qno=2", None, T)[1]
     it2 = bq_owner["items"][0]
@@ -229,3 +233,81 @@ def test_co_grading_blind_review_appeals_notifications_kp_and_wrong_pdf(srv, env
         st_p2, pdf2 = raw_get(srv, "/api/student/wrong.pdf?mode=answer&state=all", ST)
         assert st_p1 == 200 and pdf1[:5] == b"%PDF-"
         assert st_p2 == 200 and pdf2[:5] == b"%PDF-"
+
+
+def test_v105_group_summary_blind_review_and_grade_audit(srv, env_world):
+    """修复风险报告 H1、H2、H3、M1、M2、M4、L4。"""
+    S, A, T, T2, ST, P = (env_world[k] for k in ("S", "A", "T", "T2", "ST", "P"))
+    e0, e1 = env_world["exams"][0]["id"], env_world["exams"][1]["id"]
+    t2_id = [t["id"] for t in call(srv, "GET", "/api/school/teachers", None, A)[1] if t["login"] == "demo_teacher2"][0]
+    gid = call(srv, "POST", "/api/exam-groups", {"title": "v105期中", "kind": "midterm", "division": "高中"}, A)[1]["id"]
+    for eid in (e0, e1):
+        assert call(srv, "PATCH", f"/api/exams/{eid}", {"group_id": gid}, T)[0] == 200
+
+    # M2：考试的班级不属于统考批次的学部 / 年级时不能挂入
+    g_jr = call(srv, "POST", "/api/exam-groups", {"title": "初中月考", "kind": "monthly", "division": "初中"}, A)[1]["id"]
+    s, d = call(srv, "PATCH", f"/api/exams/{e0}", {"group_id": g_jr}, T)
+    assert s == 400 and "初中" in d["detail"]
+    g_g1 = call(srv, "POST", "/api/exam-groups", {"title": "高一联考", "kind": "monthly", "division": "高中", "grade": "高一"}, A)[1]["id"]
+    assert call(srv, "PATCH", f"/api/exams/{e0}", {"group_id": g_g1}, T)[0] == 400
+    assert call(srv, "PATCH", f"/api/exams/{e0}", {"group_id": gid}, T)[0] == 200
+
+    # H1：物理老师（科任）看统考汇总，看不到数学成绩；班主任（数学）能看到
+    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 403
+    s2 = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, T2)
+    assert s2[0] == 200 and s2[1]["exams"] == [] and s2[1]["students"] == []
+    st_csv, raw = raw_get(srv, f"/api/exam-groups/{gid}/scores.csv", T2)
+    assert st_csv == 200 and len(raw.decode("utf-8-sig").strip().splitlines()) == 1
+    s1 = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, T)[1]
+    assert len(s1["exams"]) == 2 and s1["students"]
+    full_n = len(s1["students"])
+
+    # M1：学生只看到本人一行，排名在全体参考学生中计算（不是永远第 1）
+    me_st = call(srv, "GET", "/api/student/home", None, ST)[1]["student"]
+    s_st = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, ST)[1]
+    assert len(s_st["students"]) == 1 and s_st["students"][0]["student_id"] == me_st["id"]
+    expected = next(x["rank"] for x in s1["students"] if x["student_id"] == me_st["id"])
+    assert s_st["students"][0]["rank"] == expected and s_st["students"][0]["rank_of"] == full_n
+    assert len(s_st["class_summary"]) <= 1 and "max_total" not in (s_st["class_summary"] or [{}])[0]
+    # M4：学校策略在统考汇总里同样生效（百分位 / 隐藏排名 / 只显示等级 / 不显示班均）
+    call(srv, "PUT", "/api/school/policy", {"rank_visibility": "percentile", "score_display": "grade", "show_class_avg_to_family": False}, A)
+    s_pol = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, ST)[1]
+    row = s_pol["students"][0]
+    assert row["rank"] is None and row["rank_label"] and "total" not in row and s_pol["class_summary"] == []
+    assert all("total" not in v and v["grade_level"] for v in row["scores"].values())
+    call(srv, "PUT", "/api/school/policy", {"rank_visibility": "hide", "score_display": "exact", "show_class_avg_to_family": True}, A)
+    assert call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, ST)[1]["students"][0]["rank"] is None
+    call(srv, "PUT", "/api/school/policy", {"rank_visibility": "exact"}, A)
+    # L4：学生只看到包含本班考试的统考批次
+    assert {g["id"] for g in call(srv, "GET", "/api/exam-groups", None, ST)[1]} == {gid}
+
+    # H2：盲评时协批老师在按题复核里匿名，且不能通过答卷列表、答卷详情、整页图片看到姓名；切题小图可以看
+    assert call(srv, "PUT", f"/api/exams/{e0}/graders", {"blind_review": True,
+                "graders": [{"user_id": t2_id, "scope_type": "questions", "scope_values": ["1"]}]}, T)[0] == 200
+    bq = call(srv, "GET", f"/api/exams/{e0}/by-question?qno=1", None, T2)[1]
+    assert bq["blind"] and bq["items"] and all("匿名答卷" in it["student_label"] for it in bq["items"])
+    it = bq["items"][0]
+    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 403
+    assert call(srv, "GET", f"/api/submissions/{it['submission_id']}", None, T2)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{e0}/roster", None, T2)[0] == 403
+    assert it["crop"], "演示答卷应有切题小图"
+    assert raw_get(srv, "/" + it["crop"], T2)[0] == 200
+    page = call(srv, "GET", f"/api/submissions/{it['submission_id']}", None, T)[1]["submission"]["pages"][0]["image"]
+    assert raw_get(srv, "/" + page, T2)[0] == 403
+
+    # H3：已发布的成绩协批老师不能改；出卷人改已发布成绩写入操作日志并通知学生和家长
+    assert it["published"]
+    assert call(srv, "PATCH", f"/api/exams/{e0}/items/{it['id']}", {"score": 0}, T2)[0] == 403
+    st_sub = next(e for e in call(srv, "GET", "/api/student/home", None, ST)[1]["exams"] if e["exam_id"] == e0)["submission_id"]
+    item = call(srv, "GET", f"/api/submissions/{st_sub}", None, T)[1]["items"][0]
+    new_score = 0 if item["score"] else item["max_score"]
+    assert call(srv, "PATCH", f"/api/exams/{e0}/items/{item['id']}", {"score": new_score}, T)[0] == 200
+    logs = call(srv, "GET", "/api/school/audit?action=item_score_change", None, A)[1]
+    rows = logs["rows"] if isinstance(logs, dict) else logs
+    assert any(r["action"] == "item_score_change" and f"→ {new_score:g} 分" in r["detail"] for r in rows)
+    assert any(n["kind"] == "score_change" for n in call(srv, "GET", "/api/notifications", None, ST)[1]["rows"])
+    assert any(n["kind"] == "score_change" for n in call(srv, "GET", "/api/notifications", None, P)[1]["rows"])
+    # 未发布时协批老师可以改，同样留痕
+    assert call(srv, "PATCH", f"/api/submissions/{it['submission_id']}", {"published": False}, T)[0] == 200
+    assert call(srv, "PATCH", f"/api/exams/{e0}/items/{it['id']}", {"score": 0}, T2)[0] == 200
+    call(srv, "PATCH", f"/api/submissions/{it['submission_id']}", {"published": True}, T)

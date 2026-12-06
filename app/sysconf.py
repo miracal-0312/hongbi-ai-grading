@@ -151,7 +151,7 @@ ACTIONS = {
     "term_create": "新建学期", "term_update": "修改学期",
     "school_settings_update": "修改学校策略",
     "exam_group_create": "新建统考批次", "exam_group_update": "修改统考批次", "exam_group_delete": "删除统考批次",
-    "exam_graders_update": "分配协同阅卷", "regrade_request_handle": "处理判分申诉", "kp_update": "维护知识点库",
+    "exam_graders_update": "分配协同阅卷", "regrade_request_handle": "处理判分申诉", "item_score_change": "修改题目分数", "kp_update": "维护知识点库",
 }
 
 
