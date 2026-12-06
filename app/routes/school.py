@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, staffing, sysconf
+from .. import auth, campus, db, org, staffing, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -118,10 +118,11 @@ def _own_teacher(request: Request, uid) -> dict:
     return t
 
 
-def _check_division_value(div: str, cap: dict) -> str:
+def _check_division_value(div: str, cap: dict, sid: int) -> str:
     d = str(div or "").strip()
-    if d and d not in auth.DIVISIONS:
-        raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+    names = org.division_names(sid)
+    if d and d not in names:
+        raise ValueError(f"本校开设的学部只有：{' / '.join(names) or '（未开通）'}")
     if not cap["is_principal"]:
         if not d:
             if len(cap["manage_divisions"]) == 1:
@@ -388,7 +389,7 @@ async def classes_list(request: Request):
     acond = "" if arch_param == "all" else (" AND COALESCE(c.archived,0)=1" if arch_param == "1" else " AND COALESCE(c.archived,0)=0")
     rows = db.q(f"""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND COALESCE(s.enroll_status,'active')='active') AS students,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL AND COALESCE(s.enroll_status,'active')='active') AS registered
-                   FROM classes c WHERE c.school_id=?{acond}{ccond} ORDER BY COALESCE(c.archived,0), c.division, c.grade, c.name""", _sid(request), *cargs)
+                   FROM classes c WHERE c.school_id=?{acond}{ccond} ORDER BY COALESCE(c.archived,0), CASE WHEN COALESCE(c.grade_no,0)>0 THEN c.grade_no ELSE 99 END, c.division, c.name""", _sid(request), *cargs)
     can_mgr = _cap(request)["can_manage_classes"]
     for r in rows:
         r["teachers"] = db.q("""SELECT u.id, u.name, u.status, ct.subject, ct.is_head FROM class_teachers ct JOIN users u ON u.id=ct.user_id
@@ -408,18 +409,28 @@ def _check_class_name(sid: int, name: str, exclude: int = 0) -> str:
     return name
 
 
+@auth.require("admin", "teacher")
+async def org_summary(request: Request):
+    """本校学制、已开通学部和年级选项（建班、设置职务、统考等下拉框用）。"""
+    return ok(org.summary(me(request)["school_id"]))
+
+
 @auth.require("admin")
 async def classes_create(request: Request):
     cap = _require_manage(request)
     b = await body(request)
-    name = _check_class_name(_sid(request), str(b.get("name", "")))
-    grade = str(b.get("grade", "")).strip()[:20]
-    raw_div = str(b.get("division", "")).strip() or db.infer_division(grade)
-    division = _check_division_value(raw_div, cap)
+    sid = _sid(request)
+    name = _check_class_name(sid, str(b.get("name", "")))
+    gf = org.class_fields(sid, grade=str(b.get("grade", "")), grade_no=b.get("grade_no"), division=str(b.get("division") or ""))
+    division = _check_division_value(gf.get("division") or str(b.get("division", "")).strip() or db.infer_division(gf["grade"]), cap, sid)
+    gf["division"] = division
+    if not gf.get("division_id"):
+        dd = org.division_by_name(sid, division)
+        gf["division_id"] = dd["id"] if dd else None
     strict = 1 if b.get("strict_roster") else 0
-    cid = db.insert("classes", school_id=_sid(request), division=division, name=name, grade=grade,
-                    invite_code=auth.new_code(6, "classes", "invite_code"), strict_roster=strict, archived=0, created_at=db.now())
-    sysconf.audit(request, "class_create", name, division)
+    cid = db.insert("classes", school_id=sid, name=name, invite_code=auth.new_code(6, "classes", "invite_code"),
+                    strict_roster=strict, archived=0, created_at=db.now(), **gf)
+    sysconf.audit(request, "class_create", name, f"{division} {gf['grade']}".strip())
     return ok({"id": cid})
 
 
@@ -432,11 +443,19 @@ async def classes_patch(request: Request):
     if "name" in b:
         fields["name"] = _check_class_name(c["school_id"], str(b["name"]), c["id"])
         notes.append(f"name={fields['name']}")
-    if "grade" in b:                       # 允许清空年级
-        fields["grade"] = str(b["grade"] or "").strip()[:20]
+    if "grade" in b or "grade_no" in b:     # 允许清空年级（清空后学部保持不变）
+        gf = org.class_fields(c["school_id"], grade=str(b.get("grade") or ""), grade_no=b.get("grade_no"),
+                              division=str(b["division"]) if "division" in b else None)
+        if gf.get("division") and gf["division"] != (c.get("division") or ""):
+            _check_division_value(gf["division"], cap, c["school_id"])
+        fields.update(gf)
         notes.append(f"grade={fields['grade']}")
-    if "division" in b:
-        fields["division"] = _check_division_value(b.get("division", ""), cap)
+    if "division" in b and "division" not in fields:
+        fields["division"] = _check_division_value(b.get("division", ""), cap, c["school_id"])
+        dd = org.division_by_name(c["school_id"], fields["division"])
+        fields["division_id"] = dd["id"] if dd else None
+        if c.get("grade_no") and dd and not dd["grade_min"] <= c["grade_no"] <= dd["grade_max"]:
+            raise ValueError(f"{c.get('grade')}不属于{dd['name']}，请同时修改年级")
         notes.append(f"division={fields['division']}")
     if "strict_roster" in b:
         fields["strict_roster"] = 1 if b["strict_roster"] else 0
@@ -509,24 +528,12 @@ async def classes_delete(request: Request):
     return ok({"moved": n})
 
 
-# 年级升学映射与升学顺序（从高到低执行，防止同名冲突）
-_GRADE_CHAIN: dict[str, tuple[str | None, int]] = {
-    "一年级": ("二年级", 1), "二年级": ("三年级", 2), "三年级": ("四年级", 3),
-    "四年级": ("五年级", 4), "五年级": ("六年级", 5), "六年级": (None, 6),
-    "1年级": ("2年级", 1), "2年级": ("3年级", 2), "3年级": ("4年级", 3),
-    "4年级": ("5年级", 4), "5年级": ("6年级", 5), "6年级": (None, 6),
-    "小一": ("小二", 1), "小二": ("小三", 2), "小三": ("小四", 3),
-    "小四": ("小五", 4), "小五": ("小六", 5), "小六": (None, 6),
-    "初一": ("初二", 7), "初二": ("初三", 8), "初三": (None, 9),
-    "七年级": ("八年级", 7), "八年级": ("九年级", 8), "九年级": (None, 9),
-    "7年级": ("8年级", 7), "8年级": ("9年级", 8), "9年级": (None, 9),
-    "高一": ("高二", 10), "高二": ("高三", 11), "高三": (None, 12),
-}
-
-
 @auth.require("admin")
 async def classes_promote(request: Request):
-    """学年升学结转：自动将所辖在读班级升入下一年级，毕业年级自动归档（保留学生与历史成绩）。"""
+    """学年升学结转：按数字年级把所辖在读班级升入下一年级；到达学部最高年级的班级毕业归档（保留学生与历史成绩）。
+
+    continue_next=true 时，学部最高年级的班级若本校开有下一学部（如初三 → 高一），整班直升，不毕业。
+    """
     cap = _require_manage(request)
     sid = _sid(request)
     b = {}
@@ -535,32 +542,34 @@ async def classes_promote(request: Request):
     except ValueError:
         pass
     dry_run = bool(b.get("dry_run"))
+    continue_next = bool(b.get("continue_next"))
     div_filter = str(b.get("division") or "").strip()
     if div_filter:
-        div_filter = _check_division_value(div_filter, cap)
+        div_filter = _check_division_value(div_filter, cap, sid)
     grad_year = str(b.get("grad_year") or time.strftime("%Y")).strip()[:10]
     managed = auth.admin_manage_class_ids(me(request))
     mcond, margs = _scope_sql(managed, "id")
     dcond, dargs = (" AND division=?", [div_filter]) if div_filter else ("", [])
     rows = db.q(f"SELECT * FROM classes WHERE school_id=? AND COALESCE(archived,0)=0{mcond}{dcond} ORDER BY id", sid, *margs, *dargs)
 
-    # 先按年级从高到低排，确保毕业归档 -> 高二升三 -> 高一升二，避免同校班名冲突
+    # 按年级从高到低执行：先毕业归档、再高二升高三、再高一升高二，避免同校班名冲突
     plan = []
     for c in rows:
         gr = (c.get("grade") or "").strip()
-        if gr not in _GRADE_CHAIN:
-            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
-                         "action": "skip", "new_grade": gr, "new_name": c["name"], "order": -1})
-            continue
-        nxt, order = _GRADE_CHAIN[gr]
-        if nxt is None:
+        base = {"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"]}
+        step = org.next_step(sid, c, continue_next)
+        if step["action"] == "skip":
+            plan.append({**base, "action": "skip", "new_grade": gr, "new_name": c["name"], "order": -1})
+        elif step["action"] == "graduate":
             new_name = c["name"] if c["name"].startswith(f"{grad_year}届") else f"{grad_year}届 {c['name']}"
-            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
-                         "action": "archive", "new_grade": f"{grad_year}届毕业", "new_name": new_name[:30], "order": order + 100})
+            plan.append({**base, "action": "archive", "new_grade": f"{grad_year}届毕业", "new_name": new_name[:30],
+                         "new_grade_no": int(c.get("grade_no") or 0), "new_division": c.get("division") or "",
+                         "new_division_id": c.get("division_id"), "order": int(c["grade_no"]) + 100})
         else:
-            new_name = c["name"].replace(gr, nxt, 1) if gr in c["name"] else c["name"]
-            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
-                         "action": "promote", "new_grade": nxt, "new_name": new_name[:30], "order": order})
+            new_name = c["name"].replace(gr, step["grade"], 1) if gr and gr in c["name"] else c["name"]
+            plan.append({**base, "action": "promote" if step["action"] == "promote" else "advance",
+                         "new_grade": step["grade"], "new_name": new_name[:30], "new_grade_no": step["grade_no"],
+                         "new_division": step["division"], "new_division_id": step["division_id"], "order": int(c["grade_no"])})
 
     exec_list = sorted([p for p in plan if p["action"] != "skip"], key=lambda x: -x["order"])
     # 防重复：同一学年、范围重叠（全校 / 同一学部）的结转只能执行一次，否则班级会被连升两级
@@ -578,10 +587,13 @@ async def classes_promote(request: Request):
     pid = None
     if not dry_run and exec_list:
         now = db.now()
-        before = {c["id"]: {"name": c["name"], "grade": c.get("grade") or "", "archived": int(c.get("archived") or 0)} for c in rows}
+        before = {c["id"]: {"name": c["name"], "grade": c.get("grade") or "", "archived": int(c.get("archived") or 0),
+                            "grade_no": int(c.get("grade_no") or 0), "division": c.get("division") or "",
+                            "division_id": c.get("division_id")} for c in rows}
         with db.tx():
-            pid = db.insert("promotions", school_id=sid, division=div_filter, grad_year=grad_year, snapshot="{}",
-                            user_id=me(request)["id"], created_at=now)
+            dd = org.division_by_name(sid, div_filter) if div_filter else None
+            pid = db.insert("promotions", school_id=sid, division=div_filter, division_id=dd["id"] if dd else None,
+                            grad_year=grad_year, snapshot="{}", user_id=me(request)["id"], created_at=now)
             for item in exec_list:
                 # 若同校已有重名，自动附加后缀避免冲突
                 target_name = item["new_name"]
@@ -601,22 +613,26 @@ async def classes_promote(request: Request):
                     item["history_ids"] = [campus.record_class_history(g["id"], sid, item["id"], g["student_no"], "毕业") for g in grads]
                     archived += 1
                 else:
-                    db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"])
+                    db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"],
+                              grade_no=item["new_grade_no"], division=item["new_division"], division_id=item["new_division_id"])
                     item["history_ids"] = [campus.record_class_history(st_row["id"], sid, item["id"], st_row["student_no"], f"升学至 {target_name}")
                                            for st_row in db.q("SELECT id, student_no FROM students WHERE class_id=?", item["id"])]
                     promoted += 1
             snap = {str(i["id"]): {"before": before[i["id"]],
-                                   "after": {"name": i["new_name"], "grade": i["new_grade"], "archived": 1 if i["action"] == "archive" else before[i["id"]]["archived"]},
+                                   "after": {"name": i["new_name"], "grade": i["new_grade"], "archived": 1 if i["action"] == "archive" else before[i["id"]]["archived"],
+                                             "grade_no": i["new_grade_no"], "division": i["new_division"]},
                                    "graduated_ids": i.get("graduated_ids", []), "history_ids": i.get("history_ids", [])}
                     for i in exec_list}
             db.update("promotions", "id=?", (pid,), snapshot=snap)
-        sysconf.audit(request, "class_promote", div_filter or "全校", f"{grad_year} 学年：升学 {promoted} 班，毕业归档 {archived} 班")
+        advanced = sum(1 for p in exec_list if p["action"] == "advance")
+        sysconf.audit(request, "class_promote", div_filter or "全校", f"{grad_year} 学年：升学 {promoted} 班（其中直升下一学部 {advanced} 班），毕业归档 {archived} 班")
     else:
-        promoted = sum(1 for p in plan if p["action"] == "promote")
+        promoted = sum(1 for p in plan if p["action"] in ("promote", "advance"))
         archived = sum(1 for p in plan if p["action"] == "archive")
 
     skipped = sum(1 for p in plan if p["action"] == "skip")
     return ok({"dry_run": dry_run, "promoted": promoted, "archived": archived, "skipped": skipped, "warning": warning,
+               "advanced": sum(1 for p in plan if p["action"] == "advance"),
                "promotion_id": pid, "plan": [{k: v for k, v in p.items() if k != "order"} for p in plan]})
 
 
@@ -635,20 +651,29 @@ async def classes_promote_undo(request: Request):
         raise LookupError("没有可以撤销的升学结转")
     snap = p["snapshot"] if isinstance(p["snapshot"], dict) else __import__("json").loads(p["snapshot"] or "{}")
     restored, changed = 0, []
+    es = org.edu_system(sid)
+
+    def _orig_grade(item):
+        bf = item[1]["before"]
+        return int(bf.get("grade_no") or org.parse_grade(bf.get("grade"), es) or 0)
+
+    # 与执行顺序相反：先恢复原来年级低的班级（如先把“初一”恢复成“六年级”，再把“初二”恢复成“初一”），避免恢复时重名
     with db.tx():
-        for cid, st in snap.items():
+        for cid, st in sorted(snap.items(), key=_orig_grade):
             c = db.one("SELECT * FROM classes WHERE id=? AND school_id=?", int(cid), sid)
             if not c:
                 continue
             a = st["after"]
-            if c["name"] != a["name"] or (c.get("grade") or "") != a["grade"] or int(c.get("archived") or 0) != int(a["archived"]):
+            if (c["name"] != a["name"] or (c.get("grade") or "") != a["grade"] or int(c.get("archived") or 0) != int(a["archived"])
+                    or ("division" in a and (c.get("division") or "") != a["division"])):
                 changed.append(c["name"])
                 continue
             bf = st["before"]
             name = bf["name"]
             if db.one("SELECT id FROM classes WHERE school_id=? AND lower(trim(name))=lower(?) AND id!=?", sid, name, c["id"]):
                 name = f"{name[:26]}-恢复"
-            db.update("classes", "id=?", (c["id"],), name=name, grade=bf["grade"], archived=bf["archived"])
+            extra = {k: bf[k] for k in ("grade_no", "division", "division_id") if k in bf}
+            db.update("classes", "id=?", (c["id"],), name=name, grade=bf["grade"], archived=bf["archived"], **extra)
             # 学籍同步撤回：结转时被设为毕业、之后没被手动改过的学生恢复为在读；删除这次结转写入的学籍履历
             for gid in st.get("graduated_ids") or []:
                 db.run("UPDATE students SET enroll_status='active' WHERE id=? AND enroll_status='graduated'", gid)
@@ -1191,24 +1216,24 @@ async def staff_roles_put(request: Request):
         if rt == "principal":
             div, gr, subj = "", "", ""
         elif rt == "division_head":
-            if div not in auth.DIVISIONS:
-                raise ValueError(f"学部负责人必须指定学部（{' / '.join(auth.DIVISIONS)}）")
+            if div not in org.division_names(sid):
+                raise ValueError(f"学部负责人必须指定本校开设的学部（{' / '.join(org.division_names(sid))}）")
             gr, subj = "", ""
         elif rt == "grade_head":
             if not gr:
                 raise ValueError("年级负责人必须填写年级（如 高三）")
-            div = div or db.infer_division(gr)
-            if div and div not in auth.DIVISIONS:
-                raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+            div = div or org.ids_for_name(sid, gr) or db.infer_division(gr)
+            if div and div not in org.division_names(sid):
+                raise ValueError(f"本校开设的学部只有：{' / '.join(org.division_names(sid))}")
             subj = ""
         elif rt == "subject_lead":
             if not subj:
                 raise ValueError("备课组长必须填写学科（如 数学）")
             if not gr and not div:
                 raise ValueError("备课组长至少需指定学部或年级")
-            div = div or db.infer_division(gr)
-            if div and div not in auth.DIVISIONS:
-                raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+            div = div or org.ids_for_name(sid, gr) or db.infer_division(gr)
+            if div and div not in org.division_names(sid):
+                raise ValueError(f"本校开设的学部只有：{' / '.join(org.division_names(sid))}")
 
         if not cap["is_principal"]:
             if rt in ("principal", "division_head"):
@@ -1246,7 +1271,7 @@ async def staff_roles_put(request: Request):
         now = db.now()
         for rt, div, gr, subj in cleaned:
             db.insert("staff_roles", school_id=sid, user_id=target["id"], role_type=rt,
-                      division=div, grade=gr, subject=subj, created_at=now)
+                      division=div, grade=gr, subject=subj, created_at=now, **org.ids_for(sid, div, gr))
         if "can_teach" in b and cap["is_principal"]:
             ct_val = 1 if (b["can_teach"] or target["role"] == "teacher") else 0
             db.update("users", "id=?", (target["id"],), can_teach=ct_val)
@@ -1374,6 +1399,7 @@ async def audit_list(request: Request):
 
 routes = [
     Route("/api/school/overview", overview),
+    Route("/api/school/org", org_summary),
     Route("/api/school/scores.csv", scores_csv),
     Route("/api/school/teacher-code/reset", reset_teacher_code, methods=["POST"]),
     Route("/api/school/classes", classes_list), Route("/api/school/classes", classes_create, methods=["POST"]),

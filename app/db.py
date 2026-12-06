@@ -282,6 +282,18 @@ CREATE INDEX IF NOT EXISTS idx_sub_exam ON submissions(exam_id);
 CREATE INDEX IF NOT EXISTS idx_sub_student ON submissions(student_id);
 CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_id);
 CREATE INDEX IF NOT EXISTS idx_exams_school ON exams(school_id);
+-- 学部（v1.1 T1）：每校按配置开通，每个学段最多一个；grade_min/grade_max 为该学部覆盖的数字年级
+CREATE TABLE IF NOT EXISTS school_divisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  stage TEXT NOT NULL,                               -- primary / junior / senior
+  name TEXT NOT NULL,                                -- 小学 / 初中 / 高中
+  grade_min INTEGER NOT NULL, grade_max INTEGER NOT NULL,
+  sort INTEGER DEFAULT 0,
+  enabled INTEGER DEFAULT 1,
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_division_stage ON school_divisions(school_id, stage);
 """
 
 JSON_FIELDS = {
@@ -479,6 +491,8 @@ def conn() -> sqlite3.Connection:
                 else:
                     tid = trow["id"]
                 _conn.execute("UPDATE exams SET term_id=? WHERE school_id=? AND term_id IS NULL", (tid, sid))
+            from . import org   # v1.1 T1：学部与数字年级
+            org.migrate(_conn)
         return _conn
 
 
@@ -518,6 +532,9 @@ def run(sql: str, *args: Any) -> int:
 def tx() -> Iterator[sqlite3.Connection]:
     with _lock:
         c = conn()
+        if c.in_transaction:          # 嵌套调用：并入外层事务，由外层统一提交或回滚
+            yield c
+            return
         c.execute("BEGIN")
         try:
             yield c

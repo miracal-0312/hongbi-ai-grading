@@ -10,7 +10,23 @@ function setAct(s) { ACT = s; try { s ? sessionStorage.setItem('hb_act', JSON.st
 const main = $('#main');
 const ROLE_NAME = { super: '平台管理员', admin: '学校管理员', teacher: '教师', student: '学生', parent: '家长' };
 const STAFF_ROLE_NAME = { principal: '校长', division_head: '学部负责人', grade_head: '年级负责人', subject_lead: '备课组长' };
-const DIVISIONS = ['小学', '初中', '高中'];
+let DIVISIONS = ['小学', '初中', '高中'];   // 本校已开通的学部，进入学校页面时按 /api/school/org 刷新
+let ORG = null, ORG_SCHOOL = null;          // 本校学制、学部与年级选项
+async function loadOrg(force) {
+  const key = ACT ? 'act' + ACT.id : 'me';
+  if (!ORG || force || ORG_SCHOOL !== key) {
+    ORG = await api('/api/school/org'); ORG_SCHOOL = key;
+    DIVISIONS = ORG.divisions.map(d => d.name);
+  }
+  return ORG;
+}
+/* 年级下拉选项（按学部分组）；divs 限定可选学部，keep 为认不出的旧年级文字 */
+function gradeOptions(sel, divs, keep) {
+  if (!ORG) return '';
+  const groups = ORG.divisions.filter(d => !divs || divs.includes(d.name)).map(d => `<optgroup label="${esc(d.name)}">${ORG.grades.filter(g => g.division_id === d.id)
+    .map(g => `<option value="${g.grade_no}" ${+sel === g.grade_no ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</optgroup>`).join('');
+  return `<option value="">— 不设年级 —</option>${keep ? `<option value="keep" selected>保持原样：${esc(keep)}</option>` : ''}${groups}`;
+}
 const HAS_SCHOOL = () => !!(ME && (ME.has_school_panel || (ME.role === 'super' && ACT)));
 const CAN_TEACH = () => !!(ME && ME.can_teach && !(ME.role === 'super' && ACT));
 const CAN_MANAGE_SCHOOL = () => !!(ME && (ME.can_manage_school || (ME.role === 'super' && ACT)));
@@ -253,6 +269,9 @@ async function route() {
   if (!allowed) { location.hash = '#/' + defaultPage(); return; }
   drawNav(typeof r.navKey === 'function' ? r.navKey(HAS_SCHOOL() ? 'admin' : ROLE()) : r.navKey);
   const la = $('#leaveact'); if (la) la.onclick = () => { setAct(null); location.hash = '#/schools'; route(); };
+  if (!ORG_SCHOOL || ORG_SCHOOL !== (ACT ? 'act' + ACT.id : 'me')) {
+    if (HAS_SCHOOL() || CAN_TEACH()) await loadOrg().catch(() => { });
+  }
   try { await r.render(parts.slice(1)); } catch (e) { main.innerHTML = `<div class="empty"><b>出错了</b>${esc(e.message)}</div>`; }
   if (ME.role === 'super' && ACT && !r.roles.includes('super')) {
     const bar = document.createElement('div'); bar.className = 'actbar';

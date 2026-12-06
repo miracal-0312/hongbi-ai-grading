@@ -50,21 +50,40 @@ async function renderSchools() {
   const list = await api('/api/platform/schools');
   main.innerHTML = `<div class="head"><h1>学校管理</h1><button class="btn red" id="new">＋ 开通学校</button></div>
     <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>学校</th><th>教师邀请码</th><th>学校管理员</th><th class="n">班级</th><th class="n">教师</th><th class="n">学生</th><th class="n">考试</th><th>状态</th><th></th></tr>
-    ${list.map(s => `<tr><td><b>${esc(s.name)}</b><div class="small muted">开通于 ${fmtDate(s.created_at)}</div></td>
+    ${list.map(s => `<tr><td><b>${esc(s.name)}</b><div class="small muted">开通于 ${fmtDate(s.created_at)} · ${esc(s.edu_system_name || '')}：${esc((s.divisions || []).join('、') || '未开通学部')}</div></td>
       <td><span class="code sm">${esc(s.teacher_code)}</span> <button class="btn ghost sm" data-code="${s.id}">重置</button></td>
       <td class="small">${s.admins.map(a => `${esc(a.name)}（${esc(a.login)}）`).join('<br>') || '<span class="muted">无</span>'}</td>
       <td class="n">${s.classes}</td><td class="n">${s.teachers}</td><td class="n">${s.students}</td><td class="n">${s.exams}</td>
       <td>${s.status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'}</td>
-      <td class="n" style="white-space:nowrap"><button class="btn sm" data-enter="${s.id}">进入管理</button> <button class="btn ghost sm" data-rename="${s.id}">改名</button> <button class="btn ghost sm" data-admin="${s.id}">加管理员</button> <button class="btn ghost sm" data-status="${s.id}">${s.status === 'active' ? '停用' : '启用'}</button></td></tr>`).join('')}</table>`
+      <td class="n" style="white-space:nowrap"><button class="btn sm" data-enter="${s.id}">进入管理</button> <button class="btn ghost sm" data-rename="${s.id}">改名</button> <button class="btn ghost sm" data-divs="${s.id}">学部</button> <button class="btn ghost sm" data-admin="${s.id}">加管理员</button> <button class="btn ghost sm" data-status="${s.id}">${s.status === 'active' ? '停用' : '启用'}</button></td></tr>`).join('')}</table>`
     : '<div class="empty"><b>还没有学校</b>点“开通学校”，同时创建学校管理员账号。</div>'}</div>
     <p class="small muted">“进入管理”后，左侧会出现该校的学校概览、班级、教师、考试等页面，权限与学校管理员相同，所有操作都会记入操作日志。停用学校后，该校所有账号立即无法登录，数据保留。</p>`;
   const adminFields = `<div class="grid2"><div><label class="f">管理员姓名</label><input type="text" name="admin_name" required></div>
     <div><label class="f">管理员登录名</label><input type="text" name="admin_login" required></div>
     <div><label class="f">初始密码（至少 6 位）</label><input type="text" name="admin_password" required minlength="6"></div></div>`;
-  $('#new').onclick = () => modal(`<h2>开通学校</h2><div><label class="f">学校名称</label><input type="text" name="name" required></div>${adminFields}`,
-    async d => { await api('/api/platform/schools', { method: 'POST', json: d }); toast('学校已开通'); renderSchools(); });
+  const STG = [['primary', '小学'], ['junior', '初中'], ['senior', '高中']];
+  const divFields = (cur = ['primary', 'junior', 'senior'], es = '63') => `<div><label class="f">开设学部（学校只开一个学部时，界面会隐藏学部相关的筛选和岗位）</label>
+      <div class="row" style="gap:14px">${STG.map(([k, n]) => `<label><input type="checkbox" name="stage_${k}" ${cur.includes(k) ? 'checked' : ''}> ${n}</label>`).join('')}</div></div>
+    <div><label class="f">学制</label><select name="edu_system"><option value="63" ${es === '63' ? 'selected' : ''}>六三制（小学 6 年、初中 3 年）</option><option value="54" ${es === '54' ? 'selected' : ''}>五四制（小学 5 年、初中 4 年）</option></select></div>`;
+  const stagesOf = f => STG.map(([k]) => k).filter(k => f.elements['stage_' + k].checked);
+  $('#new').onclick = () => modal(`<h2>开通学校</h2><div><label class="f">学校名称</label><input type="text" name="name" required></div>${divFields()}${adminFields}`,
+    async (d, f) => {
+      const stages = stagesOf(f); if (!stages.length) { toast('至少开设一个学部', true); return false; }
+      await api('/api/platform/schools', { method: 'POST', json: { name: d.name, admin_name: d.admin_name, admin_login: d.admin_login, admin_password: d.admin_password, edu_system: d.edu_system, stages } });
+      toast('学校已开通'); renderSchools();
+    });
   main.onclick = guard(async ev => {
-    const t = ev.target, s = list.find(x => x.id === +(t.dataset.code || t.dataset.admin || t.dataset.status || t.dataset.enter || t.dataset.rename)); if (!s) return;
+    const t = ev.target, s = list.find(x => x.id === +(t.dataset.code || t.dataset.admin || t.dataset.status || t.dataset.enter || t.dataset.rename || t.dataset.divs)); if (!s) return;
+    if (t.dataset.divs) {
+      const o = await api(`/api/platform/schools/${s.id}/divisions`);
+      return modal(`<h2>${esc(s.name)} · 学部与学制</h2>${divFields(o.divisions.map(x => x.stage), o.edu_system)}
+        <p class="small muted" style="margin:0">关闭学部前需要先处理该学部的在读班级；改学制时，如果会让在读班级换到另一个学部（如六三制改五四制后六年级属于初中），系统会拒绝。</p>`,
+        async (d, f) => {
+          const stages = stagesOf(f); if (!stages.length) { toast('至少开设一个学部', true); return false; }
+          await api(`/api/platform/schools/${s.id}/divisions`, { method: 'PUT', json: { stages, edu_system: d.edu_system } });
+          toast('已保存'); ORG = null; renderSchools();
+        });
+    }
     if (t.dataset.enter) return enterSchool(s)();
     if (t.dataset.code && confirm('重置该校教师邀请码？')) { await api(`/api/platform/schools/${s.id}`, { method: 'PATCH', json: { reset_teacher_code: true } }); renderSchools(); }
     if (t.dataset.status && confirm(s.status === 'active' ? `停用 ${s.name}？该校所有账号将立即无法登录。` : `启用 ${s.name}？`)) { await api(`/api/platform/schools/${s.id}`, { method: 'PATCH', json: { status: s.status === 'active' ? 'disabled' : 'active' } }); renderSchools(); }

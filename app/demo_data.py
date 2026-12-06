@@ -77,10 +77,12 @@ def create_demo() -> dict:
     pw = DEMO_PASSWORD
     with db.tx():
         school = db.insert("schools", name="【演示】红笔实验中学", teacher_code=auth.new_code(6, "schools", "teacher_code"), created_at=db.now())
+        from . import org
+        org.configure(school, list(org.STAGES), "63")   # 演示学校按十二年一贯制开通全部学部
         auth.create_user("admin", "demo_admin", pw, "教务处 周主任", school)
         t1 = auth.create_user("teacher", "demo_teacher", pw, "王老师", school)
         t2 = auth.create_user("teacher", "demo_teacher2", pw, "赵老师", school)
-        cls = db.insert("classes", school_id=school, division="高中", name="高三（1）班", grade="高三", invite_code=auth.new_code(6, "classes", "invite_code"), created_at=db.now())
+        cls = db.insert("classes", school_id=school, name="高三（1）班", invite_code=auth.new_code(6, "classes", "invite_code"), created_at=db.now(), **org.class_fields(school, grade_no=12))
         from . import staffing
         with staffing.track(school, None, "演示数据", class_ids=[cls]):
             db.insert("class_teachers", class_id=cls, user_id=t1, subject="数学", is_head=1)

@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, sysconf, worker
+from .. import auth, db, org, sysconf, worker
 from ..ai import catalog as cat
 from ..ai import gateway as gw
 from ..ai.providers.base import validate_outbound_url
@@ -87,6 +87,9 @@ async def schools_list(request: Request):
         FROM schools sc ORDER BY sc.id DESC""")
     for r in rows:
         r["admins"] = db.q("SELECT id, login, name, status FROM users WHERE school_id=? AND role='admin'", r["id"])
+        o = org.summary(r["id"])
+        r["edu_system"], r["edu_system_name"] = o["edu_system"], o["edu_system_name"]
+        r["divisions"] = [d["name"] for d in o["divisions"]]
     return ok(rows)
 
 
@@ -98,6 +101,8 @@ async def schools_create(request: Request):
         raise ValueError("请填写学校名称")
     with db.tx():
         sid = db.insert("schools", name=name, teacher_code=auth.new_code(6, "schools", "teacher_code"), created_at=db.now())
+        stages = b.get("stages") if isinstance(b.get("stages"), list) else list(org.STAGES)
+        org.configure(sid, [str(x) for x in stages], str(b.get("edu_system") or "63"))
         auth.create_user("admin", b.get("admin_login"), b.get("admin_password"), b.get("admin_name") or f"{name}管理员", sid)
         from .. import campus
         campus.ensure_current_term(sid)
@@ -123,6 +128,33 @@ async def schools_patch(request: Request):
     detail = "；".join(f"{k}={'(新邀请码)' if k == 'teacher_code' else v}" for k, v in fields.items())
     sysconf.audit(request, "school_update", sch["name"], detail, school_id=sid)
     return ok()
+
+
+@auth.require("super")
+async def school_divisions_get(request: Request):
+    sid = pint(request)
+    if not db.one("SELECT id FROM schools WHERE id=?", sid):
+        raise LookupError("学校不存在")
+    return ok(org.summary(sid))
+
+
+@auth.require("super")
+async def school_divisions_put(request: Request):
+    """开通学部、选择学制（平台管理员）。"""
+    sid = pint(request)
+    sch = db.one("SELECT * FROM schools WHERE id=?", sid)
+    if not sch:
+        raise LookupError("学校不存在")
+    b = await body(request)
+    stages = b.get("stages") if isinstance(b.get("stages"), list) else []
+    es = str(b.get("edu_system") or org.edu_system(sid))
+    before = org.summary(sid)
+    org.configure(sid, [str(x) for x in stages], es)
+    after = org.summary(sid)
+    sysconf.audit(request, "school_divisions", sch["name"],
+                  f"{before['edu_system_name']}［{'、'.join(d['name'] for d in before['divisions'])}］→ "
+                  f"{after['edu_system_name']}［{'、'.join(d['name'] for d in after['divisions'])}］", school_id=sid)
+    return ok(after)
 
 
 @auth.require("super")
@@ -585,6 +617,8 @@ routes = [
     Route("/api/platform/schools", schools_list), Route("/api/platform/schools", schools_create, methods=["POST"]),
     Route("/api/platform/schools/{id:int}", schools_patch, methods=["PATCH"]),
     Route("/api/platform/schools/{id:int}/admins", school_add_admin, methods=["POST"]),
+    Route("/api/platform/schools/{id:int}/divisions", school_divisions_get),
+    Route("/api/platform/schools/{id:int}/divisions", school_divisions_put, methods=["PUT"]),
     Route("/api/platform/schools/{id:int}/enter", school_enter, methods=["POST"]),
     Route("/api/platform/demo", demo_create, methods=["POST"]),
     Route("/api/platform/users", users_list),

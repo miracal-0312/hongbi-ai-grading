@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, pipeline, render, stats, sysconf
+from .. import auth, campus, db, org, pipeline, render, stats, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -204,8 +204,8 @@ async def exam_groups_create(request: Request):
     if kind not in campus.EXAM_GROUP_KINDS:
         kind = "monthly"
     div = str(b.get("division") or "").strip()
-    if div and div not in auth.DIVISIONS:
-        raise ValueError("学部无效")
+    if div and div not in org.division_names(sid):
+        raise ValueError("学部无效：本校没有开设该学部")
     if not cap["is_principal"]:
         if not div:
             div = next(iter(cap["manage_divisions"])) if len(cap["manage_divisions"]) == 1 else ""
@@ -217,7 +217,7 @@ async def exam_groups_create(request: Request):
         raise ValueError("所选学期不存在")
     gid = db.insert(
         "exam_groups", school_id=sid, term_id=tid, title=title, kind=kind,
-        division=div, grade=grade, created_by=u["id"], created_at=db.now(),
+        division=div, grade=grade, created_by=u["id"], created_at=db.now(), **org.ids_for(sid, div, grade),
     )
     sysconf.audit(request, "exam_group_create", title, campus.EXAM_GROUP_KINDS[kind])
     return ok({"id": gid})
@@ -242,6 +242,7 @@ async def exam_groups_patch(request: Request):
         fields["kind"] = b["kind"]
     if "grade" in b:
         fields["grade"] = str(b.get("grade") or "").strip()[:20]
+        fields["grade_no"] = org.ids_for(sid, g.get("division"), fields["grade"])["grade_no"]
     if b.get("term_id"):
         tid = int(b["term_id"])
         if not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", tid, sid):
@@ -799,8 +800,9 @@ async def kp_create(request: Request):
     if not subject:
         raise ValueError("请填写学科")
     division = str(b.get("division") or "").strip()
-    if division and division not in auth.DIVISIONS:
-        raise ValueError("学部无效")
+    if division and division not in org.division_names(sid):
+        raise ValueError("学部无效：本校没有开设该学部")
+    div_id = org.ids_for(sid, division)["division_id"]
     raw_names = b.get("names") if isinstance(b.get("names"), list) else str(b.get("text") or b.get("name") or "").replace("，", "\n").replace("、", "\n").splitlines()
     added = 0
     now = db.now()
@@ -809,7 +811,7 @@ async def kp_create(request: Request):
         if not nm:
             continue
         if not db.one("SELECT id FROM knowledge_points WHERE school_id=? AND division=? AND subject=? AND name=?", sid, division, subject, nm):
-            db.insert("knowledge_points", school_id=sid, division=division, subject=subject, name=nm, created_at=now)
+            db.insert("knowledge_points", school_id=sid, division=division, division_id=div_id, subject=subject, name=nm, created_at=now)
             added += 1
     if added:
         sysconf.audit(request, "kp_update", subject, f"新增 {added} 个知识点")

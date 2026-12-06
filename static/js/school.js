@@ -81,17 +81,19 @@ async function renderClasses() {
       <td class="n">${c.students}</td><td class="n">${c.registered}</td>
       <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/class/${c.id}">${canMgr ? '学生与家长' : '查看名单'}</a>${canMgr ? ` <button class="btn ghost sm" data-edit="${c.id}">修改</button> <button class="btn ghost sm" data-arch-tog="${c.id}">${c.archived ? '恢复' : '归档'}</button> <button class="btn ghost sm" data-del="${c.id}">删除</button>` : ''}</td></tr>`).join('')}</table></div>`
     : `<div class="empty"><b>${CLS_ARCH === '1' ? '暂无已归档或毕业班级' : '还没有班级'}</b></div>`}</div>
-    <p class="small muted">每个班级归属一个学部（小学 / 初中 / 高中）并最多指定 1 位班主任；每学年可使用「学年升学结转」一键将各年级升入下一年级并自动归档毕业年级（历史成绩完整保留）。</p>`;
+    <p class="small muted">本校（${esc(ORG?.edu_system_name || '')}）开设：${esc(DIVISIONS.join('、') || '—')}。每个班级按年级归属学部，最多指定 1 位班主任；每学年可用「学年升学结转」把各年级升入下一年级，各学部最高年级自动毕业归档（历史成绩完整保留）。</p>`;
   $('#archtab').onclick = ev => { const v = ev.target.dataset.arch; if (!v) return; CLS_ARCH = v; renderClasses(); };
   if (!canMgr) return;
   const form = (c = {}, withHead = false) => `<div class="grid2"><div><label class="f">班级名称</label><input type="text" name="name" required value="${esc(c.name || '')}" placeholder="如 高三（2）班"></div>
-    <div><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">按年级自动推断</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${c.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
-    <div><label class="f">年级（如 高三 / 初二）</label><input type="text" name="grade" value="${esc(c.grade || '')}" placeholder="如 高三"></div></div>
+    <div><label class="f">年级</label><select name="grade_no">${gradeOptions(c.grade_no, CAN_MANAGE_SCHOOL() ? null : divChoices, !c.grade_no && c.grade ? c.grade : '')}</select></div>
+    <div><label class="f">学部（不设年级时选择，如兴趣班）</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">— 按年级确定 —</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${c.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div></div>
     <label class="small"><input type="checkbox" name="strict_roster" ${c.strict_roster ? 'checked' : ''}> 仅允许预导入名单内学生自助注册（防陌生人凭班级码冒名建档）</label>
     ${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>
     <label class="small"><input type="checkbox" name="old_head_leave"> 更换时原班主任完全离开本班（不勾选则保留他在本班的学科任课，只交出班主任权限）</label>` : ''}`;
+  // 选了年级时学部由年级决定，不再提交学部；保持原样时不提交年级
+  const gradeJson = d => d.grade_no === 'keep' ? { division: d.division } : d.grade_no ? { grade_no: +d.grade_no } : { grade: '', division: d.division };
   $('#new').onclick = () => modal(`<h2>新建班级</h2>${form()}`, async (d, f) => {
-    await api('/api/school/classes', { method: 'POST', json: { ...d, strict_roster: !!f.elements.strict_roster?.checked } });
+    await api('/api/school/classes', { method: 'POST', json: { name: d.name, ...gradeJson(d), strict_roster: !!f.elements.strict_roster?.checked } });
     toast('已创建'); renderClasses();
   });
   const warnBox = w => w ? `<div class="card small" style="background:var(--warnsoft);padding:10px 12px">${esc(w)}<label style="display:block;margin-top:6px"><input type="checkbox" name="force"> 我确认要再次执行（强制执行）</label></div>` : '';
@@ -107,10 +109,11 @@ async function renderClasses() {
     const preview = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: initDiv, grad_year: year } });
     const renderPlan = pl => pl.length ? `<div class="tbl-wrap" style="max-height:280px;overflow:auto"><table class="small"><tr><th>原班级</th><th>动作</th><th>结转后</th></tr>
       ${pl.map(x => `<tr><td>${esc(x.old_name)} <span class="muted">${esc(x.old_grade || '未标年级')}</span></td>
-        <td>${x.action === 'promote' ? '<span class="pill ok">升入下一年级</span>' : x.action === 'archive' ? '<span class="pill warn">毕业归档</span>' : '<span class="pill">跳过</span>'}</td>
+        <td>${x.action === 'promote' ? '<span class="pill ok">升入下一年级</span>' : x.action === 'advance' ? `<span class="pill ok">直升${esc(x.new_division || '下一学部')}</span>` : x.action === 'archive' ? '<span class="pill warn">毕业归档</span>' : '<span class="pill">跳过</span>'}</td>
         <td><b>${esc(x.new_name)}</b> <span class="muted">${esc(x.new_grade)}</span></td></tr>`).join('')}</table></div>` : '<div class="muted small">当前范围没有可结转的在读班级</div>';
     const m = modal(`<h2>学年升学结转</h2>
-      <p class="small muted" style="margin:0">自动把一年级→二年级…高一→高二→高三；毕业年级（六年级/初三/高三）将冠届次并归档，学生与历史成绩全部保留。</p>
+      <p class="small muted" style="margin:0">各年级升入下一年级；各学部最高年级（${esc(ORG ? ORG.divisions.map(dv => dv.name + ORG.grades.find(g => g.grade_no === dv.grade_max).name).join('、') : '')}）冠届次并毕业归档，学生与历史成绩全部保留。</p>
+      ${DIVISIONS.length > 1 ? '<label class="small"><input type="checkbox" name="continue_next"> 学部最高年级整班直升本校下一学部（如初中毕业年级 → 高一），不毕业</label>' : ''}
       <div class="grid2">
         <div><label class="f">范围学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校全部学部</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${initDiv === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
         <div><label class="f">毕业届次年份</label><input type="text" name="grad_year" value="${esc(year)}" required></div>
@@ -120,19 +123,20 @@ async function renderClasses() {
       <div id="pwarn">${warnBox(preview.warning)}</div>`,
       async (d, f) => {
         if (!confirm('确定执行升学结转？执行后可以用“撤销上次结转”恢复。')) return false;
-        const r = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: false, division: d.division, grad_year: d.grad_year, force: !!f.elements.force?.checked } });
-        toast(`结转完成：升学 ${r.promoted} 班，毕业归档 ${r.archived} 班`);
+        const r = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: false, division: d.division, grad_year: d.grad_year, continue_next: !!f.elements.continue_next?.checked, force: !!f.elements.force?.checked } });
+        toast(`结转完成：升学 ${r.promoted} 班${r.advanced ? `（直升 ${r.advanced} 班）` : ''}，毕业归档 ${r.archived} 班`);
         renderClasses();
       }, { wide: true });
     const reloadPrev = guard(async () => {
       const f = $('form', m);
-      const pv = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: f.elements.division.value, grad_year: f.elements.grad_year.value } });
+      const pv = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: f.elements.division.value, grad_year: f.elements.grad_year.value, continue_next: !!f.elements.continue_next?.checked } });
       $('#pplan', m).innerHTML = renderPlan(pv.plan);
       $('#psum', m).innerHTML = `预计升学 <b>${pv.promoted}</b> 班，毕业归档 <b>${pv.archived}</b> 班，跳过 ${pv.skipped} 班。`;
       $('#pwarn', m).innerHTML = warnBox(pv.warning);
     });
     $('select[name=division]', m).onchange = reloadPrev;
     $('input[name=grad_year]', m).onchange = reloadPrev;
+    const cn = $('input[name=continue_next]', m); if (cn) cn.onchange = reloadPrev;
   });
   main.onclick = guard(async ev => {
     const t = ev.target, c = list.find(x => x.id === +(t.dataset.reset || t.dataset.edit || t.dataset.del || t.dataset.archTog));
@@ -142,7 +146,7 @@ async function renderClasses() {
       await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { archived: !c.archived } }); toast(c.archived ? '已恢复' : '已归档'); renderClasses();
     }
     if (t.dataset.edit) modal(`<h2>修改班级</h2>${form(c, true)}`, async (d, f) => {
-      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, division: d.division, grade: d.grade, strict_roster: !!f.elements.strict_roster?.checked, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null, old_head_action: f.elements.old_head_leave?.checked ? 'leave' : '' } });
+      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, ...gradeJson(d), strict_roster: !!f.elements.strict_roster?.checked, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null, old_head_action: f.elements.old_head_leave?.checked ? 'leave' : '' } });
       toast('已保存'); renderClasses();
     });
     if (t.dataset.del) {
@@ -418,7 +422,7 @@ register('saudit', ['admin'], () => renderSchoolAudit());
 
 function staffRolesModal(u, isP, classes, reload) {
   const divs = isP ? DIVISIONS : (ME.manage_divisions || []);
-  const grades = [...new Set(classes.map(c => c.grade).filter(Boolean))];
+  const grades = ORG ? ORG.grades.filter(g => divs.includes(g.division)).map(g => g.name) : [...new Set(classes.map(c => c.grade).filter(Boolean))];
   const initRoles = (u.staff_roles || []).filter(r => isP || (['grade_head', 'subject_lead'].includes(r.role_type) && divs.includes(r.division)));
   const roles = initRoles.map(r => ({ role_type: r.role_type, division: r.division || '', grade: r.grade || '', subject: r.subject || '' }));
   const m = modal(`<h2>${esc(u.name)} 的校内职务与权限</h2>
