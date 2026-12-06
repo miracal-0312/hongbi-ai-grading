@@ -50,8 +50,12 @@ async def login(request: Request):
         db.update("users", "id=?", (user["id"],), login_alert={"ip": ip, "prev_ip": prev_ip, "at": db.now(), "tok": _tok_hash(tok)})
     detail = f"新 IP 登录（上次 {prev_ip}）" if ip_changed else ""
     sysconf.audit(_with_user(request, u_row), "login", user["login"], detail)
+    old_ck = request.cookies.get("hb_token", "").strip()
+    if old_ck and old_ck != tok:
+        db.run("DELETE FROM sessions WHERE token=?", old_ck)
     resp = ok({"token": tok, "user": user, "ip_changed": ip_changed, "prev_ip": prev_ip if ip_changed else ""})
     auth.set_auth_cookie(resp, tok, request)
+    auth.set_app_entry_cookie(resp, request)
     return resp
 
 
@@ -143,8 +147,12 @@ async def register(request: Request):
         stn = db.one("SELECT name, school_id FROM students WHERE id=?", st["id"])
         sysconf.audit(_with_user(request, u), "parent_bind", f'{stn["name"]} ↔ {u["name"]}', "注册时绑定", school_id=stn["school_id"])
     tok = auth.issue_token(u)
+    old_ck = request.cookies.get("hb_token", "").strip()
+    if old_ck and old_ck != tok:
+        db.run("DELETE FROM sessions WHERE token=?", old_ck)
     resp = ok({"token": tok, "user": auth.public_user(u)})
     auth.set_auth_cookie(resp, tok, request)
+    auth.set_app_entry_cookie(resp, request)
     return resp
 
 
@@ -181,6 +189,7 @@ async def logout(request: Request):
     db.run("DELETE FROM sessions WHERE token=?", auth.token_of(request))
     resp = ok()
     auth.clear_auth_cookie(resp)
+    auth.clear_app_entry_cookie(resp)
     return resp
 
 

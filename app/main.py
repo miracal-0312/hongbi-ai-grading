@@ -29,12 +29,35 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("hongbi")
 
 
+_NO_STORE = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"}
+
+
 async def page_login(request: Request):
-    return FileResponse(ROOT / "static" / "login.html")
+    reason = request.query_params.get("reason", "")
+    resp = FileResponse(ROOT / "static" / "login.html", headers=_NO_STORE)
+    if reason != "conflict":
+        old_tok = request.cookies.get("hb_token", "").strip()
+        if old_tok:
+            db.run("DELETE FROM sessions WHERE token=?", old_tok)
+        auth.clear_auth_cookie(resp)
+        auth.clear_app_entry_cookie(resp)
+    return resp
 
 
 async def page_app(request: Request):
-    return FileResponse(ROOT / "static" / "app.html")
+    tok = request.cookies.get("hb_token", "").strip()
+    entry = request.cookies.get("hb_app_entry", "").strip()
+    if entry == "1" and tok and auth.user_from_token(tok):
+        resp = FileResponse(ROOT / "static" / "app.html", headers=_NO_STORE)
+        auth.clear_app_entry_cookie(resp)
+        return resp
+    if tok:
+        db.run("DELETE FROM sessions WHERE token=?", tok)
+    target = "/login?reason=refresh" if tok else "/login"
+    resp = RedirectResponse(target, status_code=302, headers=_NO_STORE)
+    auth.clear_auth_cookie(resp)
+    auth.clear_app_entry_cookie(resp)
+    return resp
 
 
 async def root(request: Request):

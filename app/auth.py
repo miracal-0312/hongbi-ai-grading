@@ -162,15 +162,27 @@ def _cookie_secure(request: Request | None = None) -> bool:
 
 
 def set_auth_cookie(resp, token: str, request: Request | None = None) -> None:
-    days = int(sysconf.system().get("session_days") or SESSION_DAYS)
+    # 会话级 Cookie（不设持久化 Max-Age）：关闭浏览器自动失效，配合 /app 一次性入场票据实现刷新重登
     resp.set_cookie(
-        "hb_token", token, max_age=days * 86400,
+        "hb_token", token,
         httponly=True, secure=_cookie_secure(request), samesite="lax", path="/",
     )
 
 
 def clear_auth_cookie(resp) -> None:
     resp.delete_cookie("hb_token", path="/")
+
+
+def set_app_entry_cookie(resp, request: Request | None = None) -> None:
+    # 一次性入场票据：仅允许登录/注册后首次进入 /app 消费，刷新或新开标签页访问 /app 将强制重登
+    resp.set_cookie(
+        "hb_app_entry", "1", max_age=60,
+        httponly=True, secure=_cookie_secure(request), samesite="lax", path="/app",
+    )
+
+
+def clear_app_entry_cookie(resp) -> None:
+    resp.delete_cookie("hb_app_entry", path="/app")
 
 
 def public_user(u: dict) -> dict:

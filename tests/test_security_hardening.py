@@ -192,3 +192,67 @@ def test_layout_dos_and_csv_sanitization():
     assert csv_cell("@SUM(1,2)").startswith("'")
     assert csv_cell("王芳") == "王芳"
     assert csv_cell(98.5) == 98.5
+
+
+def test_refresh_requires_relogin(srv):
+    """登录后首次进入 /app 消费一次性票据；刷新或新开标签页再访问 /app 强制注销并回登录页。"""
+    import http.client
+    import urllib.parse
+
+    u = urllib.parse.urlparse(srv)
+
+    def raw_call(method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+        hdrs = dict(headers or {})
+        data = None
+        if isinstance(body, dict):
+            data = json.dumps(body).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=data, headers=hdrs)
+        res = conn.getresponse()
+        raw_body = res.read()
+        sc = res.headers.get_all("Set-Cookie") or []
+        out_hdrs = {k.lower(): v for k, v in res.getheaders()}
+        conn.close()
+        return res.status, out_hdrs, sc, raw_body
+
+    # 1. 登录签发会话 Cookie hb_token（无持久化 Max-Age）和一次性入场票据 hb_app_entry=1
+    st, _, sc, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
+    assert st == 200
+    tok = json.loads(body)["token"]
+    hb_ck = [c for c in sc if c.startswith("hb_token=")]
+    entry_ck = [c for c in sc if c.startswith("hb_app_entry=1")]
+    assert hb_ck and "max-age=" not in hb_ck[0].lower()
+    assert entry_ck
+
+    # 2. 登录后首次进入 /app：放行 200，禁缓存，且立即销毁 hb_app_entry
+    st, hdrs, sc, _ = raw_call("GET", "/app", headers={"Cookie": f"hb_token={tok}; hb_app_entry=1"})
+    assert st == 200
+    assert "no-store" in hdrs.get("cache-control", "").lower()
+    assert any(c.startswith("hb_app_entry=") and ("max-age=0" in c.lower() or "1970" in c) for c in sc)
+
+    # 3. 模拟 F5 刷新或新开标签页访问 /app（仅有 hb_token，无 hb_app_entry）：302 重定向到登录页并销毁服务端会话
+    st, hdrs, sc, _ = raw_call("GET", "/app", headers={"Cookie": f"hb_token={tok}"})
+    assert st == 302
+    assert hdrs.get("location") == "/login?reason=refresh"
+    assert any(c.startswith("hb_token=") and ("max-age=0" in c.lower() or "1970" in c) for c in sc)
+    # 服务端会话已被吊销，旧 token 调用 /api/auth/me 返回 401
+    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok}"})[0] == 401
+
+    # 4. 访问 /login 时如果浏览器残留旧 Cookie，同样吊销旧会话；但 ?reason=conflict 不影响新标签页会话
+    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
+    tok2 = json.loads(body)["token"]
+    st, _, _, _ = raw_call("GET", "/login?reason=conflict", headers={"Cookie": f"hb_token={tok2}"})
+    assert st == 200
+    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok2}"})[0] == 200
+    st, _, _, _ = raw_call("GET", "/login", headers={"Cookie": f"hb_token={tok2}"})
+    assert st == 200
+    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok2}"})[0] == 401
+
+    # 5. 同浏览器带着旧 Cookie 重新登录，旧会话立刻失效
+    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
+    tok3 = json.loads(body)["token"]
+    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"}, {"Cookie": f"hb_token={tok3}"})
+    tok4 = json.loads(body)["token"]
+    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok3}"})[0] == 401
+    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok4}"})[0] == 200

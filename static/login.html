@@ -73,6 +73,12 @@ function draw() {
   $('#err').textContent = '';
 }
 $$('.tabs button').forEach(b => b.onclick = () => { tab = b.dataset.t; draw(); });
+const _reason = new URLSearchParams(location.search).get('reason') || '';
+function _notifyTabs(type) {
+  const msg = { type, ts: Date.now(), nonce: Math.random().toString(36).slice(2) };
+  try { localStorage.setItem('hb_tab_guard', JSON.stringify(msg)); } catch { }
+  try { const bc = new BroadcastChannel('hb_session_guard'); bc.postMessage(msg); bc.close(); } catch { }
+}
 $('#f').onsubmit = async e => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData($('#f')));
@@ -82,22 +88,33 @@ $('#f').onsubmit = async e => {
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || '失败');
     try { localStorage.removeItem('hb_auth'); } catch { }
+    _notifyTabs('takeover');
     location.href = '/app';
   } catch (er) { $('#err').textContent = er.message; }
 };
 draw();
+if (_reason === 'refresh') {
+  $('#notice').hidden = false;
+  $('#notice').textContent = '页面已刷新，为防止公用电脑残留或重复登录，请重新登录。';
+} else if (_reason === 'conflict') {
+  $('#notice').hidden = false;
+  $('#notice').textContent = '检测到本机其他标签页已打开登录页或重新登录，当前页面已自动退出，请重新登录。';
+}
+if (_reason !== 'conflict') _notifyTabs('takeover');
 fetch('/api/config').then(r => r.json()).then(c => {
   if (c.site_name) { document.title = c.site_name; const h = $('.hero h1'); h.lastChild.textContent = c.site_name; }
-  if (c.notice) { $('#notice').hidden = false; $('#notice').textContent = c.notice; }
+  if (c.notice) {
+    $('#notice').hidden = false;
+    $('#notice').textContent = _reason ? ($('#notice').textContent + '\n' + c.notice) : c.notice;
+  }
   Object.entries(c.register || {}).forEach(([r, on]) => { if (!on) { const b = $(`.tabs button[data-t="${r}"]`); b && b.remove(); } });
   if (!c.demo) return;
-  const acc = [['学校管理员', 'demo_admin'], ['教师', 'demo_teacher'], ['学生', 's202602'], ['家长（两个孩子）', 'demo_parent']];
+  const acc = [['学校管理员', 'demo_admin'], ['教师', 'demo_teacher'], ['学生', '202602'], ['家长（两个孩子）', 'demo_parent']];
   $('#demo').hidden = false;
   $('#demo').innerHTML = `<b>演示账号</b>（密码均为 demo123）<br>${acc.map(([w, l]) => `<button type="button" data-l="${l}">${w}</button>`).join('')}`;
   $('#demo').onclick = ev => { const l = ev.target.dataset.l; if (!l) return; tab = 'login'; draw(); $('#i_login').value = l; $('#i_password').value = 'demo123'; };
 });
 try { localStorage.removeItem('hb_auth'); } catch { }
-fetch('/api/auth/me', { credentials: 'same-origin' }).then(r => { if (r.ok) location.href = '/app'; }).catch(() => { });
 </script>
 </body>
 </html>

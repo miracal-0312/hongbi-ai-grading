@@ -16,7 +16,59 @@ const CAN_TEACH = () => !!(ME && ME.can_teach && !(ME.role === 'super' && ACT));
 const CAN_MANAGE_SCHOOL = () => !!(ME && (ME.can_manage_school || (ME.role === 'super' && ACT)));
 const CAN_MANAGE_CLASSES = () => !!(ME && (ME.can_manage_classes || (ME.role === 'super' && ACT)));
 
-function toLogin() { try { localStorage.removeItem('hb_auth'); } catch { } location.href = '/login'; }
+const TAB_ID = Math.random().toString(36).slice(2) + '_' + Date.now();
+let TAB_LOCKED = false;
+let _guardChannel = null;
+
+function toLogin(reason = '') {
+  TAB_LOCKED = true;
+  clearTimeout(timer);
+  try { localStorage.removeItem('hb_auth'); } catch { }
+  location.href = reason ? (`/login?reason=${encodeURIComponent(reason)}`) : '/login';
+}
+
+function _lockDisplacedTab() {
+  if (TAB_LOCKED) return;
+  TAB_LOCKED = true;
+  ME = null;
+  LEAVE_GUARD = null;
+  clearTimeout(timer);
+  const nav = document.getElementById('nav');
+  if (nav) nav.innerHTML = `<div class="brand"><b>红笔阅卷</b></div>`;
+  main.innerHTML = `<div style="max-width:460px;margin:80px auto"><div class="card" style="display:flex;flex-direction:column;gap:12px">
+    <h2 style="margin:0">当前页面已自动退出</h2>
+    <p class="small muted" style="margin:0">检测到本机其他标签页已打开登录页或重新登录。为避免同一台电脑同时登录多个账号，当前标签页会话已锁定。</p>
+    <div class="row"><a class="btn red" href="/login">重新登录</a></div>
+  </div></div>`;
+}
+
+function _initSessionGuard() {
+  const handleMsg = msg => {
+    if (!msg || TAB_LOCKED) return;
+    if ((msg.type === 'takeover') || (msg.type === 'claim' && msg.id && msg.id !== TAB_ID)) {
+      _lockDisplacedTab();
+    }
+  };
+  try {
+    _guardChannel = new BroadcastChannel('hb_session_guard');
+    _guardChannel.onmessage = ev => handleMsg(ev.data);
+  } catch { }
+  addEventListener('storage', ev => {
+    if (ev.key !== 'hb_tab_guard' || !ev.newValue) return;
+    try { handleMsg(JSON.parse(ev.newValue)); } catch { }
+  });
+  const claim = { type: 'claim', id: TAB_ID, ts: Date.now() };
+  try { localStorage.setItem('hb_tab_guard', JSON.stringify(claim)); } catch { }
+  try { _guardChannel && _guardChannel.postMessage(claim); } catch { }
+}
+
+addEventListener('pageshow', ev => {
+  if (ev.persisted) toLogin('refresh');
+});
+addEventListener('pagehide', () => {
+  if (!ME || TAB_LOCKED) return;
+  try { navigator.sendBeacon('/api/auth/logout'); } catch { }
+});
 
 async function api(path, opt = {}) {
   const headers = Object.assign({ 'X-Requested-With': 'fetch' }, opt.headers || {});
@@ -196,10 +248,18 @@ addEventListener('hashchange', () => ME && route());
 
 async function boot() {
   try {
+    const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+    if (nav && (nav.type === 'reload' || nav.type === 'back_forward')) {
+      try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } }); } catch { }
+      return toLogin('refresh');
+    }
+  } catch { }
+  try {
     [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json())]);
     const nf = await api('/api/notifications').catch(() => ({ unread: 0 }));
     window.UNREAD_NOTIFS = nf.unread || 0;
   } catch { return; }
+  _initSessionGuard();
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;
   if (ME.must_change_password) return forceChangePassword();
