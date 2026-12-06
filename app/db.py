@@ -165,6 +165,17 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   action TEXT, target TEXT, detail TEXT, ip TEXT, ok INTEGER DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
+-- 文件归属索引：/files/ 鉴权时按路径直接定位答卷或考试，不再全表扫描
+CREATE TABLE IF NOT EXISTS file_refs (path TEXT PRIMARY KEY, kind TEXT, submission_id INTEGER, exam_id INTEGER);
+CREATE INDEX IF NOT EXISTS idx_items_crop ON items(crop);
+CREATE INDEX IF NOT EXISTS idx_tpl_image ON template_pages(image);
+-- 班级改名历史（升学结转等）：旧考试按考试时间显示当时的班级名称
+CREATE TABLE IF NOT EXISTS class_history (id INTEGER PRIMARY KEY AUTOINCREMENT, class_id INTEGER, name TEXT, grade TEXT,
+  until_ts REAL, reason TEXT);
+CREATE INDEX IF NOT EXISTS idx_class_history ON class_history(class_id, until_ts);
+-- 学年升学结转记录（防重复执行、支持撤销）
+CREATE TABLE IF NOT EXISTS promotions (id INTEGER PRIMARY KEY AUTOINCREMENT, school_id INTEGER, division TEXT, grad_year TEXT,
+  snapshot TEXT, user_id INTEGER, created_at REAL, undone_at REAL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_items_sub ON items(submission_id);
 CREATE INDEX IF NOT EXISTS idx_sub_exam ON submissions(exam_id);
 CREATE INDEX IF NOT EXISTS idx_sub_student ON submissions(student_id);
@@ -211,12 +222,25 @@ def cleanup_files(paths: list[str] | set[str]) -> int:
             continue
         try:
             fp = (settings.data_dir / rel).resolve()
+            run("DELETE FROM file_refs WHERE path=?", rel)
             if files_root in fp.parents and fp.is_file():
                 fp.unlink(missing_ok=True)
                 removed += 1
         except OSError:
             pass
     return removed
+
+
+def register_file(rel: str, kind: str, submission_id: int | None = None, exam_id: int | None = None) -> None:
+    """登记图片归属（/files/ 鉴权用）：kind = raw / page / crop / tpl。"""
+    if rel:
+        run("INSERT OR REPLACE INTO file_refs (path, kind, submission_id, exam_id) VALUES (?,?,?,?)", rel, kind, submission_id, exam_id)
+
+
+def class_name_at(class_id: int, ts: float, current: str | None = None) -> str | None:
+    """班级在某个时间点的名称（升学结转改名前的考试显示当时的班名）。"""
+    h = one("SELECT name FROM class_history WHERE class_id=? AND until_ts>? ORDER BY until_ts ASC LIMIT 1", class_id, ts or 0)
+    return h["name"] if h else current
 
 
 def infer_division(grade: str | None) -> str:
@@ -265,6 +289,18 @@ def conn() -> sqlite3.Connection:
                 _conn.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT DEFAULT ''")
             if "last_login_at" not in usr_cols:
                 _conn.execute("ALTER TABLE users ADD COLUMN last_login_at REAL DEFAULT 0")
+            if "must_change_password" not in usr_cols:
+                _conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0")
+            if "login_alert" not in usr_cols:
+                _conn.execute("ALTER TABLE users ADD COLUMN login_alert TEXT DEFAULT ''")
+            stu_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(students)")}
+            if "activation_code" not in stu_cols:
+                _conn.execute("ALTER TABLE students ADD COLUMN activation_code TEXT DEFAULT ''")
+            # 给还没注册的学生补发注册激活码（班级开启“仅限名单内学生注册”时需要）
+            import secrets as _sec
+            _alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            for row in _conn.execute("SELECT id FROM students WHERE user_id IS NULL AND COALESCE(activation_code,'')=''").fetchall():
+                _conn.execute("UPDATE students SET activation_code=? WHERE id=?", ("".join(_sec.choice(_alpha) for _ in range(6)), row["id"]))
             sub_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(submissions)")}
             for col, ddl in (
                 ("student_read_at", "REAL DEFAULT 0"),

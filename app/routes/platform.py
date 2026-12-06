@@ -236,7 +236,8 @@ async def users_password(request: Request):
     u = _target_user(pint(request))
     b = await body(request)
     auth.validate_password(b.get("password", ""))
-    db.update("users", "id=?", (u["id"],), password_hash=auth.hash_password(b["password"]), token_version=u["token_version"] + 1)
+    db.update("users", "id=?", (u["id"],), password_hash=auth.hash_password(b["password"]), token_version=u["token_version"] + 1,
+              must_change_password=1)
     sysconf.audit(request, "user_password_reset", f'{u["name"]}（{u["login"]}，{auth.ROLES[u["role"]]}）', school_id=u["school_id"])
     return ok()
 
@@ -272,7 +273,8 @@ async def models_config(request: Request):
     models = []
     for name, m in data["models"].items():
         key = sysconf.decrypt(m.get("api_key", ""))
-        models.append({"name": name, **{k: m.get(k) for k in gw.CONFIG_FIELDS if k != "api_key"},
+        models.append({"name": name, **{k: m.get(k) for k in gw.CONFIG_FIELDS if k not in ("api_key", "headers")},
+                       "headers": masked_headers(m.get("headers")),
                        "enabled": m.get("enabled", True), "api_key": sysconf.mask(key), "has_key": bool(key),
                        "key_is_env": key.startswith("${"), "live": live.get(name)})
     return ok({"stored": stored is not None, "source": gw.gateway.source, "file": str(gw.models_file()),
@@ -314,7 +316,7 @@ def _clean_model(b: dict, old: dict | None) -> dict:
         if b["headers"] not in (None, ""):
             if not isinstance(b["headers"], dict):
                 raise ValueError("headers 必须是 JSON 对象")
-            m["headers"] = {str(k): str(v) for k, v in b["headers"].items()}
+            m["headers"] = _encrypt_headers(b["headers"], (old or {}).get("headers"))
     elif old and isinstance(old.get("headers"), dict):
         m["headers"] = dict(old["headers"])
     if "extra_body" in b:
@@ -338,6 +340,38 @@ def _clean_model(b: dict, old: dict | None) -> dict:
                 raise ValueError("修改接口地址或厂商时，请重新填写 API Key")
         m["api_key"] = old_key   # 留空表示不修改
     return m
+
+
+MASK_PREFIX = "已加密保存"
+
+
+def _encrypt_headers(new: dict, old: dict | None) -> dict:
+    """自定义请求头的值一律加密保存（常放 Authorization、api-key 等密钥）。
+
+    值为空或等于界面上显示的脱敏占位符时，保留原来保存的值；${ENV} 引用原样保存。
+    """
+    old = old or {}
+    out = {}
+    for k, v in new.items():
+        k, v = str(k).strip(), str(v if v is not None else "").strip()
+        if not k:
+            continue
+        if (not v or v.startswith(MASK_PREFIX)) and k in old:
+            out[k] = old[k]
+        elif v.startswith("${") or v.startswith("enc:"):
+            out[k] = v if v.startswith("${") else old.get(k, "")
+        else:
+            out[k] = sysconf.encrypt(v)
+    return out
+
+
+def masked_headers(h: dict | None) -> dict:
+    """返回给前端的请求头：只显示是否已设置，不返回密钥内容。"""
+    out = {}
+    for k, v in (h or {}).items():
+        v = str(v or "")
+        out[k] = v if v.startswith("${") else (f"{MASK_PREFIX}（{sysconf.mask(sysconf.decrypt(v))}）" if v else "")
+    return out
 
 
 @auth.require("super")
@@ -398,6 +432,8 @@ async def models_import(request: Request):
             m = {k: v for k, v in m.items() if k in gw.CONFIG_FIELDS}
             key = str(m.get("api_key", "") or "")
             m["api_key"] = key if (not key or key.startswith("${")) else sysconf.encrypt(key)
+            if isinstance(m.get("headers"), dict):
+                m["headers"] = _encrypt_headers(m["headers"], None)
             cfg["models"][name] = m
         _save(cfg, request, "models_import", "模型配置", f"导入 {len(cfg['models'])} 个模型")
     return ok({"models": len(cfg["models"])})
@@ -414,6 +450,8 @@ async def models_test(request: Request):
         old = (gw.stored_config() or {"models": {}})["models"].get(name)
         m = _clean_model(draft, old)
         m["api_key"] = sysconf.decrypt(m.get("api_key", ""))
+        if isinstance(m.get("headers"), dict):
+            m["headers"] = {k: sysconf.decrypt(str(v)) for k, v in m["headers"].items()}
         m.pop("note", None)
         m["enabled"] = True
         g = gw.Gateway.from_dict({"models": {name: m}, "routes": {}}, "草稿")

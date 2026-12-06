@@ -141,25 +141,21 @@ ACTIONS = {
     "system_update": "修改系统设置", "demo_create": "生成演示学校",
     "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "class_promote": "学年升学结转", "students_import": "导入名单",
     "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生",
-    "teacher_create": "新增教师", "teacher_import": "批量导入教职工", "exam_transfer": "移交考试", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
+    "teacher_create": "新增教师", "teacher_import": "批量导入教职工", "exam_transfer": "移交考试", "class_promote_undo": "撤销升学结转", "parent_bind": "家长绑定", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
     "staff_roles_update": "调整校内职务",
     "exam_delete": "删除考试", "school_enter": "进入学校管理",
 }
 
 
 def client_ip(req) -> str:
-    """仅当直连来源是本机或内网反代时才信任 X-Forwarded-For，防止公网直连伪造审计 IP。"""
+    """客户端真实 IP：只取 uvicorn 给出的连接地址，应用层不再自己解析 X-Forwarded-For。
+
+    部署在反向代理（Nginx 等）后面时，由 uvicorn 负责：只有来自可信代理的请求才会用 X-Forwarded-For 改写连接地址，
+    并从右往左取第一个不可信的地址。可信代理通过 uvicorn 的环境变量 FORWARDED_ALLOW_IPS（或 --forwarded-allow-ips）配置，
+    默认只信任 127.0.0.1。千万不要设成 *，否则任何人都能伪造 IP 绕过登录限流、污染操作日志。
+    """
     peer = req.client.host if getattr(req, "client", None) else ""
-    xff = req.headers.get("x-forwarded-for", "").split(",")[0].strip() if hasattr(req, "headers") else ""
-    if xff and peer:
-        import ipaddress
-        try:
-            addr = ipaddress.ip_address(peer)
-            if addr.is_loopback or addr.is_private:
-                return xff[:64]
-        except ValueError:
-            pass
-    return peer[:64]
+    return (peer or "")[:64]
 
 
 def audit(request_or_user, action: str, target: str = "", detail: str = "", school_id: int | None = None, ok: bool = True) -> None:

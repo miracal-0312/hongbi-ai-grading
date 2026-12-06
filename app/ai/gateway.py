@@ -309,6 +309,8 @@ def runtime_config(stored: dict) -> dict:
     for name, m in stored.get("models", {}).items():
         m = dict(m)
         m["api_key"] = sysconf.decrypt(m.get("api_key", ""))
+        if isinstance(m.get("headers"), dict):
+            m["headers"] = {k: sysconf.decrypt(str(v)) for k, v in m["headers"].items()}
         m.pop("note", None)
         models[name] = m
     return {"models": models, "routes": stored.get("routes") or {}}

@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, stats
+from .. import auth, db, stats, sysconf
 from .common import body, me, ok, pint
 
 MAX_PARENTS_PER_STUDENT = 6
@@ -100,6 +100,9 @@ async def bind_child(request: Request):
     if db.one("SELECT COUNT(*) AS n FROM parent_links WHERE student_id=?", st["id"])["n"] >= MAX_PARENTS_PER_STUDENT:
         raise ValueError(f"该学生已达到最大绑定家长数上限（{MAX_PARENTS_PER_STUDENT}人），请联系班主任")
     db.insert("parent_links", parent_id=u["id"], student_id=st["id"], relation=str(b.get("relation") or "家长")[:10], created_at=db.now())
+    # 绑定码用后即换：同一个码不能再被别人使用；孩子和班主任能在系统里看到新码和已绑定的家长
+    db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
+    sysconf.audit(request, "parent_bind", f'{st["name"]} ↔ {u["name"]}', st.get("class_name") or "", school_id=st["school_id"])
     return ok({"student": {"id": st["id"], "name": st["name"], "class_name": st["class_name"]}})
 
 

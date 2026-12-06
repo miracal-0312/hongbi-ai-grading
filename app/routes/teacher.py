@@ -88,9 +88,16 @@ async def class_detail(request: Request):
     can_manage = auth.is_class_manager(u, c["id"])
     ct = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]) if (not u.get("acting_super") and u["role"] in ("teacher", "admin")) else None
     students = class_students(c["id"])
-    if not can_manage:
-        for s in students:
+    for s in students:
+        if s["registered"]:
+            s["activation_code"] = ""
+        if not can_manage:
             s["bind_code"] = ""
+            s["activation_code"] = ""
+        else:   # 班级管理者（校长、本学部负责人、班主任）可以看到并解除家长绑定
+            s["parent_list"] = [{**p, "phone": (p["phone"][:3] + "****" + p["phone"][-4:]) if len(p.get("phone") or "") >= 7 else (p.get("phone") or "")}
+                                for p in db.q("""SELECT u.id, u.name, u.phone, p.relation, p.created_at FROM parent_links p
+                                                 JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", s["id"])]
     return ok({"class": c, "students": students, "can_manage": can_manage,
                "is_head": bool(ct and ct.get("is_head")), "subject": (ct["subject"] if ct else "")})
 
@@ -112,6 +119,37 @@ async def reset_bind_code(request: Request):
     else:
         auth.check_class(u, st["class_id"], manage=True)
     db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
+    return ok()
+
+
+@auth.require("teacher", "admin")
+async def reset_activation_code(request: Request):
+    u = me(request)
+    st = auth.check_student(u, pint(request))
+    if st["user_id"]:
+        raise ValueError("这名学生已经注册，不需要激活码")
+    if not st.get("class_id"):
+        raise ValueError("学生还没有班级")
+    auth.check_class(u, st["class_id"], manage=True)
+    code = auth.new_code(6, "students", "activation_code")
+    db.update("students", "id=?", (st["id"],), activation_code=code)
+    return ok({"activation_code": code})
+
+
+@auth.require("teacher", "admin")
+async def class_unlink_parent(request: Request):
+    """班级管理者（校长、本学部负责人、班主任）解除本班学生与家长的绑定（绑定码泄露、陌生人冒绑时使用）。"""
+    u = me(request)
+    c = auth.check_class(u, pint(request), manage=True)
+    b = await body(request)
+    st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", int(b.get("student_id") or 0), c["id"])
+    if not st:
+        raise LookupError("学生不在这个班级")
+    parent = db.one("SELECT name FROM users WHERE id=?", int(b.get("parent_id") or 0)) or {"name": "?"}
+    db.run("DELETE FROM parent_links WHERE student_id=? AND parent_id=?", st["id"], int(b.get("parent_id") or 0))
+    # 解绑后顺便更换绑定码，避免泄露的旧码被再次使用
+    db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
+    sysconf.audit(request, "parent_unlink", f'{st["name"]} ↔ {parent["name"]}', f"{c['name']}，已同时更换绑定码", school_id=c["school_id"])
     return ok()
 
 
@@ -146,7 +184,9 @@ async def exams_list(request: Request):
         allowed = auth.exam_visible_class_ids(u, r)
         if allowed is not None and not allowed:
             continue
-        r["class_names"] = [names.get(c, "已删除的班级") for c in (r["class_ids"] or []) if allowed is None or c in allowed]
+        # 升学结转改过名的班级，按考试时间显示当时的班名
+        r["class_names"] = [db.class_name_at(c, r.get("created_at") or 0, names.get(c, "已删除的班级"))
+                            for c in (r["class_ids"] or []) if allowed is None or c in allowed]
         out.append(r)
     return ok(out)
 
@@ -578,6 +618,8 @@ routes = [
     Route("/api/classes/{id:int}", class_detail),
     Route("/api/classes/{id:int}/students/import", class_import, methods=["POST"]),
     Route("/api/students/{id:int}/bind-code/reset", reset_bind_code, methods=["POST"]),
+    Route("/api/students/{id:int}/activation-code/reset", reset_activation_code, methods=["POST"]),
+    Route("/api/classes/{id:int}/parent-links/delete", class_unlink_parent, methods=["POST"]),
     Route("/api/students/{id:int}/profile", student_profile),
     Route("/api/exams", exams_list), Route("/api/exams", exams_create, methods=["POST"]),
     Route("/api/exams/{id:int}", exam_get), Route("/api/exams/{id:int}", exam_patch, methods=["PATCH"]),

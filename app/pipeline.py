@@ -63,12 +63,15 @@ def setup_sheet(exam_id: int, layout: dict) -> None:
     lay = sheet.Layout.from_dict({**layout, "title": layout.get("title") or f"{exam['title']} 答题卡"})
     npages, regions, qs = sheet.build_regions(lay)
     imgs = sheet.render_pages(lay, exam_id, s=sheet.CANON_S)
+    old_imgs = [r["image"] for r in db.q("SELECT image FROM template_pages WHERE exam_id=?", exam_id)]
     with db.tx():
         db.run("DELETE FROM template_pages WHERE exam_id=?", exam_id)
     for i, im in enumerate(imgs, start=1):
         path, rel = db.new_file("tpl", "jpg")
         im.convert("RGB").save(path, quality=90)
         db.insert("template_pages", exam_id=exam_id, page_no=i, image=rel, width=im.width, height=im.height)
+        db.register_file(rel, "tpl", exam_id=exam_id)
+    db.cleanup_files(old_imgs)                  # 重新生成答题卡后删除旧模板图
     save_regions(exam_id, regions)
     save_questions(exam_id, qs)
     db.update("exams", "id=?", (exam_id,), layout={**layout, "title": lay.title}, status="ready", status_msg=f"答题卡共 {npages} 页")
@@ -83,10 +86,13 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
         db.update("exams", "id=?", (exam_id,), status="building", status_msg="正在识别题目…")
         regions, seg_qs = paper.segment(pages)
         if exam["kind"] == "B":
+            old_imgs = [r["image"] for r in db.q("SELECT image FROM template_pages WHERE exam_id=?", exam_id)]
             with db.tx():
                 db.run("DELETE FROM template_pages WHERE exam_id=?", exam_id)
             for i, (img, rel) in enumerate(zip(pages, raw_rels), start=1):
                 db.insert("template_pages", exam_id=exam_id, page_no=i, image=rel, width=img.shape[1], height=img.shape[0])
+                db.register_file(rel, "tpl", exam_id=exam_id)
+            db.cleanup_files([x for x in old_imgs if x not in raw_rels])   # 重新上传原卷后删除旧原卷图
             save_regions(exam_id, regions)
             save_questions(exam_id, seg_qs, keep_existing=False)
         else:
@@ -225,6 +231,11 @@ def process_submission(sid: int) -> None:
     if not sub:
         return
     db.update("submissions", "id=?", (sid,), status="processing", status_msg="正在识别…")
+    # 重新批改时，旧的对齐页和切题小图会被新生成的替换，批改成功后删除
+    old_files = [p_.get("image") for p_ in (sub.get("pages") or []) if isinstance(p_, dict)]
+    old_files += [r["crop"] for r in db.q("SELECT crop FROM items WHERE submission_id=? AND crop!=''", sid)]
+    for r_ in sub.get("raw") or []:
+        db.register_file(r_, "raw", submission_id=sid)
     try:
         exam = load_exam(sub["exam_id"])
         gw.current_school.set(exam.get("school_id"))
@@ -265,6 +276,7 @@ def process_submission(sid: int) -> None:
                 if info and info.get("student_no"):
                     qr_student = info["student_no"]
             path, prel = db.new_file("pages", "jpg")
+            db.register_file(prel, "page", submission_id=sid)
             vio.save_jpg(page_imgs[pno], path)
             pages_out.append({"page_no": pno, "image": prel, "align_error": round(float(err_px), 2)})
         pages_out.sort(key=lambda p: p["page_no"])
@@ -323,6 +335,7 @@ def process_submission(sid: int) -> None:
                     lines = paper.page_ink_lines(mask, r["bbox"])
                 crop = vio.crop_norm(img, r["bbox"], pad=0.004)
                 cpath, crop_rel = db.new_file("crops", "jpg")
+                db.register_file(crop_rel, "crop", submission_id=sid)
                 vio.save_jpg(crop, cpath)
                 if not lines:
                     unanswered = True
@@ -355,6 +368,7 @@ def process_submission(sid: int) -> None:
             total += sc["score"]
         db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
                   max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how)
+        db.cleanup_files([f for f in old_files if f])
     except Exception as e:  # noqa: BLE001
         log.error("submission %s failed: %s\n%s", sid, e, traceback.format_exc())
         db.update("submissions", "id=?", (sid,), status="error", status_msg=str(e))

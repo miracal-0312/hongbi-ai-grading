@@ -22,4 +22,7 @@ VOLUME ["/app/data"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3).status==200 else 1)"
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# 只信任 FORWARDED_ALLOW_IPS 里的反向代理改写客户端 IP（uvicorn 默认 127.0.0.1）。
+# 前面有 Nginx 时在 .env 里设置为 Nginx 的地址或网段；不要设成 *，否则任何人都能伪造 IP。
+ENV FORWARDED_ALLOW_IPS=127.0.0.1
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

@@ -70,7 +70,7 @@ async function renderClasses() {
       <button type="button" class="btn ${CLS_ARCH === '0' ? '' : 'ghost'} sm" data-arch="0">在读班级</button>
       <button type="button" class="btn ${CLS_ARCH === '1' ? '' : 'ghost'} sm" data-arch="1">已归档 / 毕业</button>
     </div>
-    ${canMgr ? '<button class="btn alt sm" id="promote">学年升学结转</button><button class="btn red" id="new">＋ 新建班级</button>' : '<span class="small muted">年级负责人只读视图</span>'}</div>
+    ${canMgr ? '<button class="btn alt sm" id="promote">学年升学结转</button><button class="btn ghost sm" id="undopromote">撤销上次结转</button><button class="btn red" id="new">＋ 新建班级</button>' : '<span class="small muted">年级负责人只读视图</span>'}</div>
     <div class="card" style="padding:6px 12px">${list.length ? `<div class="tbl-wrap"><table><tr><th>班级</th><th>学部 / 年级</th><th>班主任</th>${canMgr ? '<th>班级邀请码</th>' : ''}<th>任课教师</th><th class="n">学生</th><th class="n">已注册</th><th></th></tr>
     ${list.map(c => `<tr><td><b>${esc(c.name)}</b>${c.strict_roster ? ' <span class="pill ok" title="仅允许预导入名单内学生自助注册">仅限名单</span>' : ''}${c.archived ? ' <span class="pill">已归档</span>' : ''}</td><td>${c.division ? `<span class="pill">${esc(c.division)}</span> ` : ''}${esc(c.grade) || '<span class="muted">—</span>'}</td>
       <td>${c.head_teacher ? `<span class="pill red">班主任</span> ${esc(c.head_teacher.name)}${c.head_teacher.status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}` : '<span class="pill warn">未指定</span>'}</td>
@@ -91,6 +91,13 @@ async function renderClasses() {
     await api('/api/school/classes', { method: 'POST', json: { ...d, strict_roster: !!f.elements.strict_roster?.checked } });
     toast('已创建'); renderClasses();
   });
+  const warnBox = w => w ? `<div class="card small" style="background:var(--warnsoft);padding:10px 12px">${esc(w)}<label style="display:block;margin-top:6px"><input type="checkbox" name="force"> 我确认要再次执行（强制执行）</label></div>` : '';
+  const up = $('#undopromote'); if (up) up.onclick = guard(async () => {
+    if (!confirm('撤销最近一次升学结转？班级名称、年级和归档状态会恢复到结转前；结转后被手动改过的班级不会改动。')) return;
+    const r = await api('/api/school/classes/promote/undo', { method: 'POST', json: {} });
+    toast(`已撤销 ${r.grad_year} 学年结转，恢复 ${r.restored} 个班级${r.changed.length ? `；${r.changed.length} 个班级结转后被修改过，未恢复：${r.changed.join('、')}` : ''}`);
+    renderClasses();
+  });
   $('#promote').onclick = guard(async () => {
     const year = String(new Date().getFullYear());
     const initDiv = CAN_MANAGE_SCHOOL() ? '' : (divChoices[0] || '');
@@ -106,9 +113,11 @@ async function renderClasses() {
         <div><label class="f">毕业届次年份</label><input type="text" name="grad_year" value="${esc(year)}" required></div>
       </div>
       <div id="pplan">${renderPlan(preview.plan)}</div>
-      <div class="small muted" id="psum">预计升学 <b>${preview.promoted}</b> 班，毕业归档 <b>${preview.archived}</b> 班，跳过 ${preview.skipped} 班。</div>`,
-      async d => {
-        const r = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: false, division: d.division, grad_year: d.grad_year } });
+      <div class="small muted" id="psum">预计升学 <b>${preview.promoted}</b> 班，毕业归档 <b>${preview.archived}</b> 班，跳过 ${preview.skipped} 班。</div>
+      <div id="pwarn">${warnBox(preview.warning)}</div>`,
+      async (d, f) => {
+        if (!confirm('确定执行升学结转？执行后可以用“撤销上次结转”恢复。')) return false;
+        const r = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: false, division: d.division, grad_year: d.grad_year, force: !!f.elements.force?.checked } });
         toast(`结转完成：升学 ${r.promoted} 班，毕业归档 ${r.archived} 班`);
         renderClasses();
       }, { wide: true });
@@ -117,6 +126,7 @@ async function renderClasses() {
       const pv = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: f.elements.division.value, grad_year: f.elements.grad_year.value } });
       $('#pplan', m).innerHTML = renderPlan(pv.plan);
       $('#psum', m).innerHTML = `预计升学 <b>${pv.promoted}</b> 班，毕业归档 <b>${pv.archived}</b> 班，跳过 ${pv.skipped} 班。`;
+      $('#pwarn', m).innerHTML = warnBox(pv.warning);
     });
     $('select[name=division]', m).onchange = reloadPrev;
     $('input[name=grad_year]', m).onchange = reloadPrev;
@@ -276,13 +286,22 @@ async function renderTeachers() {
     async d => { await api('/api/school/teachers', { method: 'POST', json: { ...d, classes: pickedClasses(d) } }); toast('已创建，请把登录名和初始密码告诉教师'); renderTeachers(); }, { wide: true });
   $('#imp').onclick = () => modal(`<h2>批量导入教职工</h2>
       <p class="small muted" style="margin:0">每行一位教师，格式：<code>登录名,姓名,初始密码,手机号</code>（初始密码和手机号可留空，支持从 Excel 复制粘贴）。导入后可在列表中分配班级或任命职务。</p>
-      <div><label class="f">默认初始密码（当行内省略密码时使用，至少 6 位）</label><input type="text" name="default_password" value="123456" required minlength="6"></div>
+      <div><label class="f">统一初始密码（可留空：留空时为每人随机生成，导入后显示一次并可下载）</label><input type="text" name="default_password" minlength="6" placeholder="建议留空"></div>
+      <p class="small muted" style="margin:0">导入的账号首次登录时必须修改密码。</p>
       <div><label class="f">教职工名单</label><textarea name="text" rows="8" required placeholder="t_zhang,张伟,123456,13800001111&#10;t_li,李敏"></textarea></div>`,
     async d => {
       const r = await api('/api/school/teachers/import', { method: 'POST', json: d });
       const msg = `导入完成：新增 ${r.added} 名` + (r.skipped.length ? `，跳过重名 ${r.skipped.length} 名` : '') + (r.bad.length ? `，格式错误 ${r.bad.length} 行` : '');
       toast(msg, r.bad.length > 0 && r.added === 0);
       renderTeachers();
+      if (r.accounts && r.accounts.length) {
+        const csv = '\ufeff登录名,姓名,初始密码\n' + r.accounts.map(a => [a.login, a.name, a.password].join(',')).join('\n');
+        const mm = modal(`<h2>初始密码（只显示这一次）</h2><p class="small muted" style="margin:0">请下载或抄下后分发给各位老师；关闭后系统不会再显示。老师首次登录时必须修改密码。</p>
+          <div class="tbl-wrap" style="max-height:300px;overflow:auto"><table class="small"><tr><th>登录名</th><th>姓名</th><th>初始密码</th></tr>${r.accounts.map(a => `<tr><td>${esc(a.login)}</td><td>${esc(a.name)}</td><td><code>${esc(a.password)}</code></td></tr>`).join('')}</table></div>`,
+          async () => { const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); const el = document.createElement('a'); el.href = url; el.download = '教职工初始密码.csv'; el.click(); setTimeout(() => URL.revokeObjectURL(url), 3000); toast('已下载，确认分发后可关闭此窗口'); return false; }, { wide: true });
+        const ok_ = $('.modal button.red', mm); if (ok_) ok_.textContent = '下载 CSV';
+        const x_ = $('.modal [data-x]', mm); if (x_) x_.textContent = '关闭';
+      }
     }, { wide: true });
   main.onclick = guard(async ev => {
     const t = ev.target, tid = +(t.dataset.roles || t.dataset.assign || t.dataset.pw || t.dataset.status || t.dataset.edit || t.dataset.transfer); const u = list.find(x => x.id === tid); if (!u) return;

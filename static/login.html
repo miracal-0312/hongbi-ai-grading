@@ -57,7 +57,7 @@ const FORMS = {
   teacher: { title: '教师注册', hint: '学校邀请码由学校管理员提供。注册后在“我的班级”里输入班级邀请码，加入任教班级。',
     fields: [['code', '学校邀请码', 'text'], ['name', '姓名', 'text'], ['phone', '手机号（选填）', 'text'], ['login', '设置登录名', 'text', 'username'], ['password', '设置密码（至少 6 位）', 'password', 'new-password']] },
   student: { title: '学生注册', hint: '班级邀请码由老师提供。学号和姓名要与班级名单一致。',
-    fields: [['code', '班级邀请码', 'text'], ['student_no', '学号', 'text'], ['name', '姓名', 'text'], ['login', '设置登录名', 'text', 'username'], ['password', '设置密码（至少 6 位）', 'password', 'new-password']] },
+    fields: [['code', '班级邀请码', 'text'], ['student_no', '学号', 'text'], ['name', '姓名', 'text'], ['activation_code', '注册激活码（老师单独发给你的，班级要求时填写）', 'text'], ['login', '设置登录名', 'text', 'username'], ['password', '设置密码（至少 6 位）', 'password', 'new-password']] },
   parent: { title: '家长注册', hint: '注册后输入孩子的“家长绑定码”即可查看孩子的成绩。绑定码在孩子的学生端，也可以向老师索取。一个账号可以绑定多个孩子。',
     fields: [['name', '您的称呼', 'text'], ['phone', '手机号（选填）', 'text'], ['code', '孩子的家长绑定码（可稍后填写）', 'text'], ['relation', '与孩子的关系', 'select'], ['login', '设置登录名', 'text', 'username'], ['password', '设置密码（至少 6 位）', 'password', 'new-password']] },
 };
@@ -68,7 +68,7 @@ function draw() {
   $('#f').innerHTML = `<h2 style="font-size:24px">${F.title}</h2><p class="hint">${F.hint}</p>
     ${F.fields.map(([k, l, t, ac]) => `<div><label class="f" for="i_${k}">${l}</label>${t === 'select'
       ? `<select id="i_${k}" name="${k}"><option>母亲</option><option>父亲</option><option>其他监护人</option></select>`
-      : `<input id="i_${k}" name="${k}" type="${t}" ${ac ? `autocomplete="${ac}"` : ''} ${k === 'code' || k === 'phone' ? '' : 'required'} ${k === 'code' && tab !== 'parent' ? 'required' : ''}>`}</div>`).join('')}
+      : `<input id="i_${k}" name="${k}" type="${t}" ${ac ? `autocomplete="${ac}"` : ''} ${k === 'code' || k === 'phone' || k === 'activation_code' ? '' : 'required'} ${k === 'code' && tab !== 'parent' ? 'required' : ''}>`}</div>`).join('')}
     <button class="btn red" style="min-height:44px;justify-content:center">${tab === 'login' ? '登录' : '注册并登录'}</button>`;
   $('#err').textContent = '';
 }

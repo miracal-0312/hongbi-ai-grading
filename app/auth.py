@@ -139,11 +139,11 @@ def token_of(request: Request) -> str:
     x = request.headers.get("x-token", "").strip()
     if x:
         return x
-    ck = request.cookies.get("hb_token", "").strip()
-    if ck:
-        return ck
-    # X-1：仅允许文件访问路径通过 query 参数携带 token，普通 API 禁止 ?token=
+    # Cookie 与 ?token= 只用于 /files/ 图片（<img> 无法带请求头）；普通 API 只认请求头，避免跨站请求伪造
     if request.url.path.startswith("/files/"):
+        ck = request.cookies.get("hb_token", "").strip()
+        if ck:
+            return ck
         return request.query_params.get("token", "").strip()
     return ""
 
@@ -159,7 +159,7 @@ def clear_auth_cookie(resp) -> None:
 
 def public_user(u: dict) -> dict:
     out = {"id": u["id"], "role": u["role"], "role_name": ROLES[u["role"]], "login": u["login"], "name": u["name"],
-           "phone": u.get("phone", ""), "school_id": u["school_id"]}
+           "phone": u.get("phone", ""), "school_id": u["school_id"], "must_change_password": bool(u.get("must_change_password"))}
     if u["school_id"]:
         sch = db.one("SELECT name FROM schools WHERE id=?", u["school_id"])
         out["school_name"] = sch["name"] if sch else ""
@@ -183,8 +183,16 @@ def public_user(u: dict) -> dict:
     return out
 
 
-def err(status: int, msg: str) -> JSONResponse:
-    return JSONResponse({"detail": msg}, status_code=status)
+def err(status: int, msg: str, code: str = "") -> JSONResponse:
+    return JSONResponse({"detail": msg, **({"code": code} if code else {})}, status_code=status)
+
+
+# 必须先修改密码的账号（管理员重置密码、批量导入的初始密码）只能调用这些接口
+MUST_CHANGE_ALLOWED = ("/api/auth/me", "/api/auth/password", "/api/auth/logout", "/api/config")
+
+
+def random_password(n: int = 8) -> str:
+    return "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(n))
 
 
 def _role_allowed(u: dict, roles: tuple[str, ...]) -> bool:
@@ -206,6 +214,8 @@ def require(*roles: str):
             if not u:
                 return err(401, "请先登录")
             request.state.real_user = u
+            if u.get("must_change_password") and request.url.path not in MUST_CHANGE_ALLOWED:
+                return err(403, "为了账号安全，请先修改初始密码", code="must_change_password")
             if not _role_allowed(u, roles):
                 # 平台管理员拥有最高权限：带上 X-School 头即可以该校校长身份使用学校管理员的全部接口
                 acting = acting_admin(u, request) if "admin" in roles else None
@@ -535,39 +545,53 @@ def check_submission_view(u: dict, sid: int) -> dict:
     raise PermissionError("没有权限查看这份答卷")
 
 
+def _file_owner(rel: str) -> dict | None:
+    """图片归属：优先查 file_refs 索引；旧数据没有登记时扫描一次并补登记。"""
+    r = db.one("SELECT * FROM file_refs WHERE path=?", rel)
+    if r:
+        return r
+    for sub in db.q("SELECT id, pages, raw FROM submissions WHERE pages LIKE ? OR raw LIKE ?", f"%{rel}%", f"%{rel}%"):
+        if any(isinstance(p, dict) and p.get("image") == rel for p in (sub.get("pages") or [])):
+            db.register_file(rel, "page", submission_id=sub["id"])
+        elif rel in (sub.get("raw") or []):
+            db.register_file(rel, "raw", submission_id=sub["id"])
+        else:
+            continue
+        return db.one("SELECT * FROM file_refs WHERE path=?", rel)
+    it = db.one("SELECT submission_id FROM items WHERE crop=?", rel)
+    if it:
+        db.register_file(rel, "crop", submission_id=it["submission_id"])
+        return db.one("SELECT * FROM file_refs WHERE path=?", rel)
+    tp = db.one("SELECT exam_id FROM template_pages WHERE image=?", rel)
+    if tp:
+        db.register_file(rel, "tpl", exam_id=tp["exam_id"])
+        return db.one("SELECT * FROM file_refs WHERE path=?", rel)
+    return None
+
+
 def check_file_access(u: dict, rel: str) -> bool:
-    """校验登录用户是否有权访问 /files/... 下的图片资源（C-1）。"""
+    """校验登录用户是否有权访问 /files/... 下的图片（C-1）。
+
+    学生 / 家长只能看自己或孩子已发布答卷的对齐页（page），不能看原图（raw）、切题小图和试卷模板；
+    教职工按考试和可见班级权限；平台管理员可以看全部。
+    """
     rel = str(rel or "").lstrip("/")
     if not rel.startswith("files/"):
         return False
     if u["role"] == "super":
         return True
-    # 1. 答卷对齐页（学生/家长仅允许访问 pages，不允许访问 raw 原图）
-    for sub in db.q("SELECT id, pages, raw FROM submissions WHERE pages LIKE ? OR raw LIKE ?", f"%{rel}%", f"%{rel}%"):
-        in_pages = any(isinstance(p, dict) and p.get("image") == rel for p in (sub.get("pages") or []))
-        in_raw = rel in (sub.get("raw") or [])
-        if not in_pages and not in_raw:
-            continue
-        if in_raw and not in_pages and u["role"] in ("student", "parent"):
-            continue
-        try:
-            check_submission_view(u, sub["id"])
+    own = _file_owner(rel)
+    if not own:
+        return False
+    try:
+        if own["kind"] in ("page", "raw", "crop") and own.get("submission_id"):
+            if own["kind"] != "page" and u["role"] in ("student", "parent"):
+                return False
+            check_submission_view(u, own["submission_id"])
             return True
-        except (PermissionError, LookupError):
-            pass
-    # 2. 切题小图（仅教职工）
-    if u["role"] in ("teacher", "admin"):
-        for it in db.q("SELECT submission_id FROM items WHERE crop=?", rel):
-            try:
-                check_submission_view(u, it["submission_id"])
-                return True
-            except (PermissionError, LookupError):
-                pass
-        # 3. 试卷模板页（仅教职工）
-        for tp in db.q("SELECT exam_id FROM template_pages WHERE image=?", rel):
-            try:
-                check_exam(u, tp["exam_id"])
-                return True
-            except (PermissionError, LookupError):
-                pass
+        if own["kind"] == "tpl" and own.get("exam_id") and u["role"] in ("teacher", "admin"):
+            check_exam(u, own["exam_id"])
+            return True
+    except (PermissionError, LookupError):
+        return False
     return False

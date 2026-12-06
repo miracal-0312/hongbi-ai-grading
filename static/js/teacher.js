@@ -559,11 +559,13 @@ async function renderClass(id, refresh) {
     ${canMgr ? `<span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}` : ''}
     ${isT ? (d.is_head ? '<span class="small muted" style="margin-left:auto">班主任需由学校管理员更换后再退出</span>' : '<button class="btn ghost sm" id="leave" style="margin-left:auto">退出这个班级</button>') : ''}</div>
     <div class="split narrow"><div class="card" style="padding:6px 12px">
-      ${d.students.length ? `<table><tr><th>学号</th><th>姓名</th><th>账号</th>${canMgr ? '<th>家长绑定码</th>' : ''}<th class="n">家长</th><th class="n">已批改</th><th></th></tr>
+      ${canMgr && c.strict_roster ? `<div class="small" style="background:var(--warnsoft);border-radius:8px;padding:8px 10px;margin:6px 0">本班开启了“仅限名单内学生注册”：学生注册时除了学号和姓名，还要输入下表里<b>每人不同的注册激活码</b>。请单独发给每个学生（不要发到群里），这样同学之间无法冒用别人的学号注册。</div>` : ''}
+      ${d.students.length ? `<table><tr><th>学号</th><th>姓名</th><th>账号</th>${canMgr && c.strict_roster ? '<th>注册激活码</th>' : ''}${canMgr ? '<th>家长绑定码</th>' : ''}<th class="n">家长</th><th class="n">已批改</th><th></th></tr>
       ${d.students.map(s => `<tr><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
         <td>${s.registered ? `<span class="pill ok">已注册</span> <span class="small muted">${esc(s.login || '')}</span>` : '<span class="pill">未注册</span>'}</td>
+        ${canMgr && c.strict_roster ? `<td>${s.registered ? '<span class="muted small">—</span>' : `<span class="code sm">${esc(s.activation_code || '')}</span> <button class="btn ghost sm" data-act="${s.id}">换码</button>`}</td>` : ''}
         ${canMgr ? `<td><span class="code sm">${esc(s.bind_code)}</span> <button class="btn ghost sm" data-reset="${s.id}" title="重置后旧绑定码失效，已绑定的家长不受影响">重置</button></td>` : ''}
-        <td class="n">${s.parents}</td><td class="n">${s.exams}</td><td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/student/${s.id}">学情档案</a>
+        <td class="n">${canMgr && s.parents ? `<a href="javascript:void 0" data-plist="${s.id}">${s.parents}</a>` : s.parents}</td><td class="n">${s.exams}</td><td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/student/${s.id}">学情档案</a>
           ${canMgr ? `<button class="btn ghost sm" data-ren="${s.id}">改名</button>${!s.registered && !s.exams ? ` <button class="btn ghost sm" data-rm="${s.id}">移出</button>` : ''}` : ''}</td></tr>`).join('')}</table>`
       : `<div class="empty">${canMgr ? '还没有学生。在右侧导入名单，或把班级邀请码发给学生自助注册。' : '还没有学生。请联系本班班主任或学校管理员导入学生名单。'}</div>`}</div>
     <div class="side card">${canMgr ? `<h3 style="font-size:16px;margin-bottom:6px">导入学生名单</h3>
@@ -571,7 +573,7 @@ async function renderClass(id, refresh) {
       <textarea id="imp" rows="8" placeholder="202601,李明&#10;202602,王芳"></textarea>
       <button class="btn red" id="doimp" style="margin-top:10px">导入</button>
       <h3 style="font-size:16px;margin:18px 0 6px">家长怎么绑定</h3>
-      <p class="small muted" style="margin:0">把表格里的“家长绑定码”发给对应的家长。家长注册后输入绑定码，就能看到孩子的成绩。每个学生一个码，家长看不到其他学生。</p>`
+      <p class="small muted" style="margin:0">把表格里的“家长绑定码”发给对应的家长。家长注册后输入绑定码，就能看到孩子的成绩。每个学生一个码，家长看不到其他学生。<b>绑定码用过一次就会自动更换</b>，第二位家长需要用新码。点“家长”列的数字可以查看已绑定的家长，发现不认识的人可以直接解除绑定。</p>`
       : `<h3 style="font-size:16px;margin-bottom:6px">只读视图</h3>
       <p class="small muted" style="margin:0">你当前对本班为只读权限，可以查看学生名单与对应学科/年级学情档案。<br><br>学生名单维护与家长绑定码由本班<b>班主任</b>、<b>学部负责人</b>和<b>校长</b>管理。</p>`}</div></div>`;
   const doimp = $('#doimp');
@@ -585,7 +587,20 @@ async function renderClass(id, refresh) {
   });
   const lv = $('#leave'); if (lv) lv.onclick = guard(async () => { if (!confirm(`退出 ${c.name}？退出后你不能再查看这个班的学生，也不能给这个班新建考试；已建的考试不受影响。`)) return; await api(`/api/teacher/classes/${id}/leave`, { method: 'POST' }); toast('已退出'); location.hash = '#/myclasses'; });
   main.onclick = guard(async ev => {
-    const t = ev.target, st = d.students.find(x => x.id === +(t.dataset.ren || t.dataset.rm || t.dataset.reset));
+    const t = ev.target, st = d.students.find(x => x.id === +(t.dataset.ren || t.dataset.rm || t.dataset.reset || t.dataset.act || t.dataset.plist));
+    if (t.dataset.act) { if (!confirm('给这名学生换一个注册激活码？旧码立即失效。')) return; await api(`/api/students/${t.dataset.act}/activation-code/reset`, { method: 'POST' }); toast('已更换'); return refresh(); }
+    if (t.dataset.plist && st) {
+      const mm = modal(`<h2>${esc(st.name)} 的家长</h2><table class="small"><tr><th>家长</th><th>关系</th><th>手机</th><th>绑定时间</th><th></th></tr>
+        ${(st.parent_list || []).map(p => `<tr><td>${esc(p.name)}</td><td>${esc(p.relation)}</td><td>${esc(p.phone || '')}</td><td>${fmtDate(p.created_at)}</td><td><button type="button" class="btn ghost sm" data-unl="${p.id}">解除绑定</button></td></tr>`).join('')}</table>
+        <p class="small muted" style="margin:0">解除后对方立即看不到孩子的成绩，同时会更换这名学生的家长绑定码。</p>`, async () => { });
+      $('.modal button.red', mm).remove(); $('.modal [data-x]', mm).textContent = '关闭';
+      mm.addEventListener('click', guard(async e2 => {
+        const pid = e2.target.dataset.unl; if (!pid || !confirm('解除这位家长与学生的绑定？')) return;
+        await api(`/api/classes/${id}/parent-links/delete`, { method: 'POST', json: { student_id: st.id, parent_id: +pid } });
+        mm.remove(); toast('已解除绑定，并已更换绑定码'); refresh();
+      }));
+      return;
+    }
     if (t.dataset.reset) { if (!confirm('重置这名学生的家长绑定码？')) return; await api(`/api/students/${t.dataset.reset}/bind-code/reset`, { method: 'POST' }); toast('已重置'); return refresh(); }
     if (t.dataset.ren && st) return modal(`<h2>修改姓名</h2><div class="small muted">学号 ${esc(st.student_no)}。学号和转班请联系学校管理员。</div><div><label class="f">姓名</label><input type="text" name="name" value="${esc(st.name)}" required></div>`,
       async v => { await api(`/api/classes/${id}/students/${st.id}`, { method: 'PATCH', json: v }); toast('已修改'); refresh(); });

@@ -27,8 +27,30 @@ async function api(path, opt = {}) {
   if (res.status === 401) { toLogin(); throw new Error('登录已过期，请重新登录'); }
   if (opt.raw) { if (!res.ok) throw new Error('下载失败'); return res; }
   let data = {}; try { data = await res.json(); } catch { }
+  if (res.status === 403 && data.code === 'must_change_password') { forceChangePassword(); throw new Error(data.detail); }
   if (!res.ok) throw new Error(data.detail || ('请求失败 ' + res.status));
   return data;
+}
+
+/* 管理员重置过密码、或批量导入的账号：必须先改密码才能继续使用 */
+function forceChangePassword() {
+  if (document.getElementById('forcepw')) return;
+  const nav = document.getElementById('nav'); if (nav) nav.innerHTML = `<div class="brand"><b>红笔阅卷</b></div>`;
+  main.innerHTML = `<div style="max-width:440px;margin:60px auto"><form class="card" id="forcepw" style="display:flex;flex-direction:column;gap:12px">
+    <h2 style="margin:0">请先修改初始密码</h2>
+    <p class="small muted" style="margin:0">你的密码是管理员设置的初始密码或刚被重置过。为了账号安全，请设置一个只有你自己知道的新密码。</p>
+    <div><label class="f">当前密码（管理员给你的密码）</label><input type="password" name="old" required autocomplete="current-password"></div>
+    <div><label class="f">新密码（至少 6 位）</label><input type="password" name="new" required minlength="6" autocomplete="new-password"></div>
+    <div><label class="f">再输入一次新密码</label><input type="password" name="new2" required minlength="6" autocomplete="new-password"></div>
+    <div class="row"><button class="btn red">修改并继续</button><a href="javascript:void 0" id="fplogout" class="small">退出登录</a></div></form></div>`;
+  $('#fplogout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
+  $('#forcepw').onsubmit = guard(async e => {
+    e.preventDefault(); const d = Object.fromEntries(new FormData(e.target));
+    if (d.new !== d.new2) throw new Error('两次输入的新密码不一致');
+    const r = await api('/api/auth/password', { method: 'POST', json: { old: d.old, new: d.new } });
+    TOKEN = r.token; try { localStorage.setItem('hb_auth', TOKEN); } catch { }
+    ME = await api('/api/auth/me'); toast('密码已修改'); location.hash = '#/' + defaultPage(); route();
+  });
 }
 async function download(path, filename) {
   try {
@@ -54,7 +76,7 @@ function modal(html, onsubmit, opt = {}) {
   const f = $('form', m);
   $('[data-x]', m).onclick = () => m.remove();
   m.onclick = e => { if (e.target === m) m.remove(); };
-  f.onsubmit = guard(async e => { e.preventDefault(); await onsubmit(Object.fromEntries(new FormData(f)), f); m.remove(); });
+  f.onsubmit = guard(async e => { e.preventDefault(); if (await onsubmit(Object.fromEntries(new FormData(f)), f) !== false) m.remove(); });   // 返回 false 时保持弹窗
   return m;
 }
 
@@ -73,7 +95,7 @@ function schoolNavItems() {
     return [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']];
   }
   if (CAN_MANAGE_CLASSES()) {
-    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试'], ['saudit', '操作日志']];
+    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试']];
   }
   if (ME?.admin_level === 'grade_head') {
     return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['exams', '年级考试']];
@@ -162,12 +184,13 @@ async function route() {
     $('button', bar).onclick = () => { setAct(null); location.hash = '#/schools'; };
     main.prepend(bar);
   }
-  if (ME.login_alert && sessionStorage.getItem('hb_ip_ack') !== String(ME.login_alert.cur_at)) {
-    const ab = document.createElement('div'); ab.className = 'actbar';
+  if (ME.login_alert) {
+    const a = ME.login_alert, ab = document.createElement('div'); ab.className = 'actbar';
     ab.style.cssText = 'background:#fdf1dc;border-color:#e8c78a;color:#7a4b00';
-    ab.innerHTML = `<span><b>安全提醒</b>：您本次登录 IP（<code>${esc(ME.login_alert.cur_ip)}</code>）与上次登录 IP（<code>${esc(ME.login_alert.prev_ip)}</code>）不同。如非本人操作，请立即<a href="#/account" style="text-decoration:underline;font-weight:700">修改密码</a>。</span>
-      <button class="btn ghost sm" style="margin-left:auto">我知道了</button>`;
-    $('button', ab).onclick = () => { try { sessionStorage.setItem('hb_ip_ack', String(ME.login_alert.cur_at)); } catch { } ab.remove(); };
+    ab.innerHTML = `<span><b>安全提醒</b>：你的账号于 ${esc(new Date(a.at * 1000).toLocaleString())} 从新的 IP（<code>${esc(a.ip)}</code>）登录，之前常用的是 <code>${esc(a.prev_ip)}</code>。
+      如果不是你本人，请立即<a href="#/account" style="text-decoration:underline;font-weight:700">修改密码</a>（修改后所有其他设备会被强制下线）。</span>
+      <button class="btn ghost sm" style="margin-left:auto">是我本人，关闭提醒</button>`;
+    $('button', ab).onclick = guard(async () => { await api('/api/auth/login-alert/dismiss', { method: 'POST' }); ME.login_alert = null; ab.remove(); });
     main.prepend(ab);
   }
 }
@@ -180,6 +203,7 @@ async function boot() {
   } catch { return; }
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;
+  if (ME.must_change_password) return forceChangePassword();
   route();
 }
 

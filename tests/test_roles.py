@@ -385,7 +385,8 @@ def test_security_patches_model_config_headers_ssrf_and_key_exfil(srv, world):
                 {"provider": "openai", "model": "gpt-4o", "base_url": "https://api.example.com/v1", "note": "updated"}, S)[0] == 200
     cfg = call(srv, "GET", "/api/models/config", None, S)[1]
     m = [x for x in cfg["models"] if x["name"] == "sec-m"][0]
-    assert m["headers"] == {"User-Agent": "custom-ua"}
+    # v0.9.1：请求头的值加密保存，接口只返回“已加密保存”占位，不回传原文
+    assert list(m["headers"]) == ["User-Agent"] and "custom-ua" not in json.dumps(cfg)
     # 修改 base_url 且留空 api_key 时拒绝复用旧密钥（防止草稿测试或编辑将加密密钥外带）
     assert call(srv, "POST", "/api/models/test",
                 {"draft": {"name": "sec-m", "provider": "openai", "model": "gpt-4o", "base_url": "https://evil.example.com/v1"}}, S)[0] == 400
@@ -860,7 +861,7 @@ def test_v08_security_file_auth_query_token_and_reg_guards(srv, world):
     s_bad, d_bad = call(srv, "POST", "/api/auth/register", {
         "role": "student", "code": code_b, "student_no": "208901", "name": "跨班生", "login": "cross_stu", "password": "123456",
     })
-    assert s_bad == 400 and "其他班级" in d_bad["detail"]
+    assert s_bad == 400 and "不一致" in d_bad["detail"]          # v0.9.1：统一报错，不透露学号属于哪个班
 
     # P-2：家长注册传错绑定码直接报错 400（不静默建号）
     s_pbad, d_pbad = call(srv, "POST", "/api/auth/register", {
@@ -928,11 +929,13 @@ def test_v08_student_parent_closed_loop_and_file_cleanup(srv, world):
     # 用单独一名新学生验证 6 人上限
     cid_lim = _cls(srv, A, "v08绑定上限班", "高一")
     call(srv, "POST", "/api/school/students", {"student_no": "208601", "name": "上限生", "class_id": cid_lim}, A)
-    bc_lim = call(srv, "GET", "/api/school/students?q=208601", None, A)[1]["rows"][0]["bind_code"]
     for i in range(6):
+        # v0.9.1：绑定码用后即换，每位家长都要用最新的码
+        bc_lim = call(srv, "GET", "/api/school/students?q=208601", None, A)[1]["rows"][0]["bind_code"]
         assert call(srv, "POST", "/api/auth/register", {
             "role": "parent", "code": bc_lim, "login": f"v08_plim_{i}", "password": "123456", "name": f"家长{i}",
         })[0] == 200
+    bc_lim = call(srv, "GET", "/api/school/students?q=208601", None, A)[1]["rows"][0]["bind_code"]
     assert call(srv, "POST", "/api/auth/register", {
         "role": "parent", "code": bc_lim, "login": "v08_plim_7", "password": "123456", "name": "第七人",
     })[0] == 400
@@ -991,12 +994,16 @@ def test_v09_staff_import_strict_roster_csv_and_promotion(srv, world):
     s_rej, d_rej = call(srv, "POST", "/api/auth/register", {
         "role": "student", "code": cls_info["invite_code"], "student_no": "209999", "name": "陌生人", "login": "v09_stranger", "password": "123456",
     })
-    assert s_rej == 400 and "名单内" in d_rej["detail"]
-    # 预导入名单后允许认领
+    assert s_rej == 400 and "不一致" in d_rej["detail"]
+    # 预导入名单后，还需要老师单独发给学生的注册激活码才能认领（v0.9.1，防止同学冒领）
     call(srv, "POST", f"/api/school/classes/{sc_cls['id']}/students/import", {"text": "209001,名单内生"}, A)
-    assert call(srv, "POST", "/api/auth/register", {
-        "role": "student", "code": cls_info["invite_code"], "student_no": "209001", "name": "名单内生", "login": "v09_valid_stu", "password": "123456",
-    })[0] == 200
+    reg = {"role": "student", "code": cls_info["invite_code"], "student_no": "209001", "name": "名单内生", "login": "v09_valid_stu", "password": "123456"}
+    assert call(srv, "POST", "/api/auth/register", reg)[0] == 400
+    act = call(srv, "GET", "/api/school/students?q=209001", None, A)[1]["rows"][0]["activation_code"]
+    assert len(act) == 6
+    assert call(srv, "POST", "/api/auth/register", {**reg, "activation_code": "WRONG1"})[0] == 400
+    assert call(srv, "POST", "/api/auth/register", {**reg, "activation_code": act.lower()})[0] == 200
+    assert call(srv, "GET", "/api/school/students?q=209001", None, A)[1]["rows"][0]["activation_code"] == ""   # 用后作废
 
     # 3. 校长概览学部/年级对比 + 全校成绩汇总 CSV + 模型用量 by_task
     ov = call(srv, "GET", "/api/school/overview", None, A)[1]
@@ -1037,11 +1044,186 @@ def test_v09_staff_import_strict_roster_csv_and_promotion(srv, world):
     })[0] == 400
 
     # 5. X-3：平台管理员从不同 IP 登录触发安全提醒
-    call(srv, "POST", "/api/auth/login", {"login": "root", "password": "root123"}, None, {"X-Forwarded-For": "10.1.1.1"})
+    # （测试服务直连 127.0.0.1，uvicorn 默认信任本机代理，所以这里可以用 X-Forwarded-For 模拟不同来源）
+    tok1 = call(srv, "POST", "/api/auth/login", {"login": "root", "password": "root123"}, None, {"X-Forwarded-For": "10.1.1.1"})[1]["token"]
     s_ip2, d_ip2 = call(srv, "POST", "/api/auth/login", {"login": "root", "password": "root123"}, None, {"X-Forwarded-For": "10.2.2.2"})
     assert s_ip2 == 200 and d_ip2["ip_changed"] is True and d_ip2["prev_ip"] == "10.1.1.1"
-    me_alert = call(srv, "GET", "/api/auth/me", None, d_ip2["token"])[1]
-    assert me_alert["login_alert"]["cur_ip"] == "10.2.2.2" and me_alert["login_alert"]["prev_ip"] == "10.1.1.1"
+    # v0.9.1：提醒显示给本人原来的会话，而不是触发提醒的那次登录（否则冒用者看到提醒、本人却看不到）
+    assert "login_alert" not in call(srv, "GET", "/api/auth/me", None, d_ip2["token"])[1]
+    me_alert = call(srv, "GET", "/api/auth/me", None, tok1)[1]
+    assert me_alert["login_alert"]["ip"] == "10.2.2.2" and me_alert["login_alert"]["prev_ip"] == "10.1.1.1"
+    assert call(srv, "POST", "/api/auth/login-alert/dismiss", {}, tok1)[0] == 200
+    assert "login_alert" not in call(srv, "GET", "/api/auth/me", None, tok1)[1]
 
 
 
+
+
+# ---------------------------------------------------------------- v0.9.1 修复回归
+def _xff(srv, login, pw, ip):
+    return call(srv, "POST", "/api/auth/login", {"login": login, "password": pw}, None, {"X-Forwarded-For": ip})
+
+
+def _staff_tok(srv, login, pw="123456"):
+    """新建或被重置密码的账号需要先改密码；测试里帮它改成同样强度的新密码后返回令牌。"""
+    s, d = call(srv, "POST", "/api/auth/login", {"login": login, "password": pw})
+    assert s == 200, d
+    if d["user"].get("must_change_password"):
+        d = call(srv, "POST", "/api/auth/password", {"old": pw, "new": pw + "x"}, d["token"])[1]
+    return d["token"]
+
+
+def test_v091_division_head_cannot_manage_other_divisions(srv, world):
+    A = world["A"]
+    c_j = _cls(srv, A, "v091初一（1）班", "初一")
+    c_h = _cls(srv, A, "v091高一（9）班", "高一")
+    ids = {}
+    for lg, nm in (("v091_div", "初中主任"), ("v091_tj", "初中老师"), ("v091_th", "高中老师"), ("v091_both", "跨学部老师"), ("v091_new", "新老师")):
+        ids[lg] = call(srv, "POST", "/api/school/teachers", {"login": lg, "password": "123456", "name": nm}, A)[1]["id"]
+    call(srv, "PUT", f"/api/school/staff/{ids['v091_div']}/roles", {"roles": [{"role_type": "division_head", "division": "初中"}]}, A)
+    call(srv, "PATCH", f"/api/school/teachers/{ids['v091_tj']}", {"classes": [{"class_id": c_j, "subject": "数学"}]}, A)
+    call(srv, "PATCH", f"/api/school/teachers/{ids['v091_th']}", {"classes": [{"class_id": c_h, "subject": "数学"}]}, A)
+    call(srv, "PATCH", f"/api/school/teachers/{ids['v091_both']}", {"classes": [{"class_id": c_j, "subject": "物理"}, {"class_id": c_h, "subject": "物理"}]}, A)
+    D = _staff_tok(srv, "v091_div")
+    # 其他学部的教师：账号操作全部拒绝
+    assert call(srv, "POST", f"/api/school/users/{ids['v091_th']}/password", {"password": "hacked1"}, D)[0] == 403
+    assert call(srv, "PATCH", f"/api/school/teachers/{ids['v091_th']}", {"status": "disabled"}, D)[0] == 403
+    assert call(srv, "POST", f"/api/school/teachers/{ids['v091_th']}/transfer", {"to": ids["v091_tj"]}, D)[0] == 403
+    assert call(srv, "GET", f"/api/school/teachers/{ids['v091_th']}/exams", None, D)[0] == 403
+    # 本学部教师、未分配的新教师：可以管理
+    assert call(srv, "POST", f"/api/school/users/{ids['v091_tj']}/password", {"password": "reset123"}, D)[0] == 200
+    assert call(srv, "PATCH", f"/api/school/teachers/{ids['v091_new']}", {"name": "新老师甲"}, D)[0] == 200
+    # 跨学部任课的教师：只能调整本学部内的任课，不能改账号
+    assert call(srv, "PATCH", f"/api/school/teachers/{ids['v091_both']}", {"status": "disabled"}, D)[0] == 403
+    assert call(srv, "PATCH", f"/api/school/teachers/{ids['v091_both']}", {"classes": [{"class_id": c_j, "subject": "化学"}]}, D)[0] == 200
+    both = [t for t in call(srv, "GET", "/api/school/teachers", None, A)[1] if t["id"] == ids["v091_both"]][0]
+    assert {c["id"] for c in both["classes"]} == {c_j, c_h}                 # 高中的任课没有被删
+    # 本校操作日志只对校长开放
+    assert call(srv, "GET", "/api/school/audit", None, D)[0] == 403
+    assert call(srv, "GET", "/api/school/audit", None, A)[0] == 200
+
+
+def test_v091_promotion_guard_and_undo(srv, world):
+    S = world["S"]
+    call(srv, "POST", "/api/platform/schools", {"name": "v091结转校", "admin_login": "v091_pa", "admin_password": "123456", "admin_name": "校长"}, S)
+    PA = _staff_tok(srv, "v091_pa")
+    c1 = call(srv, "POST", "/api/school/classes", {"name": "初一（1）班", "grade": "初一"}, PA)[1]["id"]
+    s, r = call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031"}, PA)
+    assert s == 200 and r["promoted"] == 1
+    # 同一学年再执行：预览给出警告，正式执行被拒
+    s, r = call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031", "dry_run": True}, PA)
+    assert s == 200 and r["warning"]
+    s, r = call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031"}, PA)
+    assert s == 400 and "撤销" in r["detail"]
+    cls = {c["id"]: c for c in call(srv, "GET", "/api/school/classes?archived=all", None, PA)[1]}
+    assert cls[c1]["grade"] == "初二"
+    # 撤销后恢复原名，可以重新执行
+    s, r = call(srv, "POST", "/api/school/classes/promote/undo", {}, PA)
+    assert s == 200 and r["restored"] == 1
+    cls = {c["id"]: c for c in call(srv, "GET", "/api/school/classes?archived=all", None, PA)[1]}
+    assert cls[c1]["grade"] == "初一" and cls[c1]["name"] == "初一（1）班"
+    assert call(srv, "POST", "/api/school/classes/promote/undo", {}, PA)[0] == 404
+    assert call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031"}, PA)[0] == 200
+    # 强制执行
+    assert call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031", "force": True}, PA)[0] == 200
+
+
+def test_v091_cookie_only_for_files(srv, world):
+    req = urllib.request.Request(srv + "/api/school/overview", headers={"Cookie": "hb_token=" + world["A"]})
+    try:
+        urllib.request.urlopen(req)
+        assert False, "只带 Cookie 不应该能调普通接口"
+    except urllib.error.HTTPError as e:
+        assert e.code == 401
+
+
+def test_v091_login_limits_per_account_and_not_school_wide(srv, world):
+    A = world["A"]
+    call(srv, "POST", "/api/school/teachers", {"login": "v091_victim", "password": "123456", "name": "被猜密码"}, A)
+    call(srv, "POST", "/api/school/teachers", {"login": "v091_bystander", "password": "123456", "name": "同校老师"}, A)
+    # 换 30 个 IP 猜同一个账号：第 31 次起，即使换新 IP、甚至密码正确也被临时锁定
+    codes = [_xff(srv, "v091_victim", "wrong", f"10.9.{i // 200}.{i % 200}")[0] for i in range(30)]
+    assert all(c == 401 for c in codes)
+    assert _xff(srv, "v091_victim", "123456", "10.8.8.8")[0] == 429
+    # 同一出口 IP 下，别人反复输错 10 次只会锁住“这个 IP + 这个账号”，同校其他人照常登录
+    for _ in range(10):
+        _xff(srv, "v091_bystander", "wrong", "10.7.7.7")
+    assert _xff(srv, "v091_bystander", "123456", "10.7.7.7")[0] == 429
+    assert _xff(srv, "demo_admin", "demo123", "10.7.7.7")[0] == 200
+
+
+def test_v091_must_change_password_and_random_initial_passwords(srv, world):
+    A = world["A"]
+    r = call(srv, "POST", "/api/school/teachers/import", {"text": "v091_imp1,导入甲\nv091_imp2,导入乙"}, A)[1]
+    assert r["added"] == 2 and len(r["accounts"]) == 2
+    pws = {a["login"]: a["password"] for a in r["accounts"]}
+    assert pws["v091_imp1"] != pws["v091_imp2"] and len(pws["v091_imp1"]) >= 8      # 每人随机，不再是 123456
+    s, d = call(srv, "POST", "/api/auth/login", {"login": "v091_imp1", "password": pws["v091_imp1"]})
+    assert s == 200 and d["user"]["must_change_password"] is True
+    tok = d["token"]
+    s, d2 = call(srv, "GET", "/api/teacher/classes", None, tok)
+    assert s == 403 and d2.get("code") == "must_change_password"
+    assert call(srv, "GET", "/api/auth/me", None, tok)[0] == 200
+    assert call(srv, "POST", "/api/auth/password", {"old": pws["v091_imp1"], "new": pws["v091_imp1"]}, tok)[0] == 400
+    new = call(srv, "POST", "/api/auth/password", {"old": pws["v091_imp1"], "new": "Mine2026"}, tok)[1]["token"]
+    assert call(srv, "GET", "/api/teacher/classes", None, new)[0] == 200
+    # 管理员重置密码后同样要求修改
+    uid = [t for t in call(srv, "GET", "/api/school/teachers", None, A)[1] if t["login"] == "v091_imp2"][0]["id"]
+    call(srv, "POST", f"/api/school/users/{uid}/password", {"password": "reset999"}, A)
+    assert call(srv, "POST", "/api/auth/login", {"login": "v091_imp2", "password": "reset999"})[1]["user"]["must_change_password"] is True
+
+
+def test_v091_parent_binding_rotation_and_class_unlink(srv, world):
+    T = world["T"]                      # demo_teacher 是演示班班主任
+    cls = call(srv, "GET", "/api/teacher/classes", None, T)[1][0]
+    d = call(srv, "GET", f"/api/classes/{cls['id']}", None, T)[1]
+    st = [x for x in d["students"] if x["student_no"] == "202605"][0]
+    old = st["bind_code"]
+    s, r = call(srv, "POST", "/api/auth/register", {"role": "parent", "code": old, "login": "v091_par", "password": "123456", "name": "陌生人"})
+    assert s == 200
+    d = call(srv, "GET", f"/api/classes/{cls['id']}", None, T)[1]
+    st2 = [x for x in d["students"] if x["id"] == st["id"]][0]
+    assert st2["bind_code"] != old                                   # 用后即换
+    assert any(p["name"] == "陌生人" for p in st2["parent_list"])
+    # 旧码不能再用
+    assert call(srv, "POST", "/api/auth/register", {"role": "parent", "code": old, "login": "v091_par2", "password": "123456", "name": "x"})[0] == 400
+    pid = [p for p in st2["parent_list"] if p["name"] == "陌生人"][0]["id"]
+    # 非班主任的科任老师不能解绑；班主任可以
+    assert call(srv, "POST", f"/api/classes/{cls['id']}/parent-links/delete", {"student_id": st["id"], "parent_id": pid}, world["T2"])[0] == 403
+    assert call(srv, "POST", f"/api/classes/{cls['id']}/parent-links/delete", {"student_id": st["id"], "parent_id": pid}, T)[0] == 200
+    PT = call(srv, "POST", "/api/auth/login", {"login": "v091_par", "password": "123456"})[1]["token"]
+    assert call(srv, "GET", "/api/parent/children", None, PT)[1] == []
+    logs = call(srv, "GET", "/api/school/audit?action=parent_bind", None, world["A"])[1]
+    assert logs["total"] >= 1
+
+
+def test_v091_headers_encrypted_at_rest_and_masked(srv, world):
+    S = world["S"]
+    assert call(srv, "PUT", "/api/models/config/models/hdr", {"provider": "http", "model": "x", "base_url": "https://gw.example.com/v1",
+                                                              "headers": {"Authorization": "Bearer sk-TOPSECRET-999", "X-Env": "${GW_TOKEN}"}}, S)[0] == 200
+    cfg = call(srv, "GET", "/api/models/config", None, S)[1]
+    assert "TOPSECRET" not in json.dumps(cfg)
+    h = [m for m in cfg["models"] if m["name"] == "hdr"][0]["headers"]
+    assert h["X-Env"] == "${GW_TOKEN}" and h["Authorization"].startswith("已加密保存")
+    # 再次保存时回传脱敏占位符，原值保留
+    assert call(srv, "PUT", "/api/models/config/models/hdr", {"provider": "http", "model": "x", "base_url": "https://gw.example.com/v1", "headers": h}, S)[0] == 200
+    call(srv, "DELETE", "/api/models/config/models/hdr", None, S)
+
+
+def test_v091_file_refs_and_regrade_cleanup(srv, world):
+    T = world["T"]
+    eb = [e for e in world["exams"] if e["kind"] == "B"][0]
+    sub = [s for s in _subs(srv, T, eb["id"]) if s["status"] == "done"][0]
+    old_page = call(srv, "GET", f"/api/submissions/{sub['id']}", None, T)[1]["submission"]["pages"][0]["image"]
+    assert _raw_get(srv, "/" + old_page, T)[0] == 200
+    call(srv, "POST", f"/api/submissions/{sub['id']}/regrade", None, T)
+    for _ in range(60):
+        cur = call(srv, "GET", f"/api/submissions/{sub['id']}", None, T)[1]["submission"]
+        if cur["status"] == "done":
+            break
+        time.sleep(0.3)
+    new_page = cur["pages"][0]["image"]
+    assert new_page != old_page
+    assert _raw_get(srv, "/" + new_page, T)[0] == 200
+    assert _raw_get(srv, "/" + old_page, T)[0] in (403, 404)              # 旧图已清理
+    call(srv, "POST", f"/api/exams/{eb['id']}/publish", {"ids": [sub["id"]]}, T)

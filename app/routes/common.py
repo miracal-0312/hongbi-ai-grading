@@ -75,7 +75,8 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
                         WHERE s.school_id=? AND s.student_no=?""", school_id, no)
         if not old:
             db.insert("students", school_id=school_id, class_id=class_id, student_no=no, name=name,
-                      bind_code=auth.new_code(8, "students", "bind_code"))
+                      bind_code=auth.new_code(8, "students", "bind_code"),
+                      activation_code=auth.new_code(6, "students", "activation_code"))
             added += 1
         elif old["class_id"] in (None, class_id):
             db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
@@ -93,7 +94,7 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
 
 
 def class_students(class_id: int) -> list[dict]:
-    return db.q("""SELECT s.id, s.student_no, s.name, s.bind_code, s.user_id IS NOT NULL AS registered, u.login,
+    return db.q("""SELECT s.id, s.student_no, s.name, s.bind_code, s.activation_code, s.user_id IS NOT NULL AS registered, u.login,
                    (SELECT COUNT(*) FROM parent_links p WHERE p.student_id=s.id) AS parents,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id AND x.status='done') AS exams
                    FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE s.class_id=? ORDER BY s.student_no""", class_id)

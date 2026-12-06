@@ -23,7 +23,7 @@
 
 > 这是一个用来验证完整流程的**原型**，不是生产版本。“已知限制”一节列出了上线前需要补的工作。
 
-> 每个版本的改动见 **[CHANGELOG.md](CHANGELOG.md)**，已知问题和处理进度见 **[docs/产品与设计问题清单.md](docs/产品与设计问题清单.md)**。
+> 每个版本的改动见 **[CHANGELOG.md](CHANGELOG.md)**，最近一次安全修复说明见 **[docs/修复报告-v0.9.1.md](docs/修复报告-v0.9.1.md)**，已知问题和处理进度见 **[docs/产品与设计问题清单.md](docs/产品与设计问题清单.md)**。
 
 ## 需求对照
 
@@ -71,6 +71,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ```bash
 cp .env.example .env               # 填写密钥，务必设置 SUPER_ADMIN_PASSWORD
+# 前面有 Nginx 等反向代理时，在 .env 里设置 FORWARDED_ALLOW_IPS 为代理地址（不要设为 *），否则无法识别真实 IP 或会被伪造
 cp models.example.json models.json  # 配置模型（必须先创建，docker-compose 会挂载这个文件）
 docker compose up -d --build
 ```
