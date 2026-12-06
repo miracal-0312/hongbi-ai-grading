@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, sysconf
+from .. import auth, campus, db, staffing, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -269,6 +269,9 @@ async def overview(request: Request):
             "unassigned": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"],
             "unregistered": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND user_id IS NULL", sid)["n"],
             "orphan_exams": db.one("SELECT COUNT(*) AS n FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE e.school_id=? AND (u.id IS NULL OR u.status!='active')", sid)["n"],
+            "classes_without_head": db.one("""SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0
+                                              AND NOT EXISTS (SELECT 1 FROM class_teachers ct JOIN users u ON u.id=ct.user_id
+                                                              WHERE ct.class_id=c.id AND ct.is_head=1 AND u.status='active')""", sid)["n"],
             "classes_without_teacher": db.one("SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND NOT EXISTS (SELECT 1 FROM class_teachers ct WHERE ct.class_id=c.id)", sid)["n"],
             "to_review": db.one("SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id WHERE e.school_id=? AND x.status='done' AND x.needs_review=1 AND x.published=0", sid)["n"],
             "failed": db.one("SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id WHERE e.school_id=? AND x.status='error'", sid)["n"],
@@ -448,19 +451,31 @@ async def classes_patch(request: Request):
         if fields:
             db.update("classes", "id=?", (c["id"],), **fields)
         if "head_teacher_id" in b:
-            db.run("UPDATE class_teachers SET is_head=0 WHERE class_id=?", c["id"])
-            htid = b.get("head_teacher_id")
-            if htid:
-                t = _own_staff(request, htid, manage=False)
-                if t["role"] != "teacher" and not auth.staff_capabilities(t)["can_teach"]:
-                    raise ValueError("请先为该负责人开启兼任教师权限，再指派为班主任")
-                if db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], t["id"]):
-                    db.run("UPDATE class_teachers SET is_head=1 WHERE class_id=? AND user_id=?", c["id"], t["id"])
-                else:
-                    db.insert("class_teachers", class_id=c["id"], user_id=t["id"], subject="", is_head=1)
-                notes.append(f"班主任设为 {t['name']}")
-            else:
-                notes.append("取消班主任")
+            # 更换班主任：权限留在岗位上交给新班主任；原班主任只保留他在本班的学科任课（选择 leave 时完全离开本班）
+            changes: list[str] = []
+            with staffing.track(c["school_id"], me(request)["id"], str(b.get("reason") or "更换班主任"), class_ids=[c["id"]], out=changes):
+                old_heads = [r["user_id"] for r in db.q("SELECT user_id FROM class_teachers WHERE class_id=? AND is_head=1", c["id"])]
+                htid = b.get("head_teacher_id")
+                t = None
+                if htid:
+                    t = _own_staff(request, htid, manage=False)
+                    if t["status"] != "active":
+                        raise ValueError("这位老师已离职，不能指派为班主任")
+                    if t["role"] != "teacher" and not auth.staff_capabilities(t)["can_teach"]:
+                        raise ValueError("请先为该负责人开启兼任教师权限，再指派为班主任")
+                db.run("UPDATE class_teachers SET is_head=0 WHERE class_id=?", c["id"])
+                for oh in old_heads:
+                    if t and oh == t["id"]:
+                        continue
+                    row = db.one("SELECT subject FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], oh)
+                    if b.get("old_head_action") == "leave" or not (row and auth.parse_subjects(row["subject"])):
+                        db.run("DELETE FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], oh)
+                if t:
+                    if db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], t["id"]):
+                        db.run("UPDATE class_teachers SET is_head=1 WHERE class_id=? AND user_id=?", c["id"], t["id"])
+                    else:
+                        db.insert("class_teachers", class_id=c["id"], user_id=t["id"], subject="", is_head=1)
+            notes.append((f"班主任设为 {t['name']}" if t else "取消班主任") + (f"（{'；'.join(changes)}）" if changes else ""))
     if notes:
         sysconf.audit(request, "class_update", c["name"], "；".join(notes))
     return ok()
@@ -487,6 +502,7 @@ async def classes_delete(request: Request):
     with db.tx():
         if target:
             db.run("UPDATE students SET class_id=? WHERE class_id=?", target["id"], c["id"])
+        staffing.close_class(c["id"], me(request)["id"])
         db.run("DELETE FROM class_teachers WHERE class_id=?", c["id"])
         db.run("DELETE FROM classes WHERE id=?", c["id"])
     sysconf.audit(request, "class_delete", c["name"], f"{n} 名学生转入 {target['name']}" if target else "空班")
@@ -891,9 +907,23 @@ async def teachers_list(request: Request):
     return ok(out)
 
 
-def _set_classes(request: Request, tid: int, items: list) -> None:
+def _school_class_ids(sid: int) -> list[int]:
+    return [r["id"] for r in db.q("SELECT id FROM classes WHERE school_id=?", sid)]
+
+
+def _set_classes(request: Request, tid: int, items: list, reason: str = "调整任教", notes: list | None = None) -> None:
+    u = me(request)
+    sid = _sid(request)
+    with staffing.track(sid, me(request)["id"], reason, class_ids=_school_class_ids(sid), out=notes):
+        _set_classes_raw(request, tid, items)
+
+
+def _set_classes_raw(request: Request, tid: int, items: list) -> None:
     u = me(request)
     managed = auth.admin_manage_class_ids(u)
+    t = db.one("SELECT status FROM users WHERE id=?", tid)
+    if items and t and t["status"] != "active":
+        raise ValueError("这位老师已离职，不能分配班级")
     seen = {}
     for it in items:
         cid = int(it.get("class_id", 0))
@@ -991,10 +1021,11 @@ async def teachers_patch(request: Request):
                 )["n"]
                 if n == 0:
                     raise ValueError("学校至少要保留一名启用的校长")
-            db.update("users", "id=?", (t["id"],), status=b["status"])
             if b["status"] == "disabled":
-                db.run("DELETE FROM sessions WHERE user_id=?", t["id"])
-            notes.append("停用" if b["status"] == "disabled" else "启用")
+                notes += _offboard(request, t, b.get("successors") or {}, str(b.get("reason") or "离职"))
+            else:
+                db.update("users", "id=?", (t["id"],), status="active")
+                notes.append("复职（恢复在职）")
         if str(b.get("name", "")).strip() and b["name"].strip() != t["name"]:
             db.update("users", "id=?", (t["id"],), name=b["name"].strip()[:40])
             notes.append(f"姓名改为 {b['name'].strip()}")
@@ -1009,10 +1040,129 @@ async def teachers_patch(request: Request):
                 db.update("users", "id=?", (t["id"],), can_teach=ct_val)
                 notes.append("开启兼任教师权限" if ct_val else "关闭兼任教师权限")
         if isinstance(b.get("classes"), list):
-            _set_classes(request, t["id"], b["classes"])
-            notes.append("调整任教班级")
+            changes: list[str] = []
+            _set_classes(request, t["id"], b["classes"], str(b.get("reason") or "调整任教"), changes)
+            notes.append("调整任教班级" + (f"（{'；'.join(changes)}）" if changes else ""))
     if notes:
         sysconf.audit(request, "teacher_update", f'{t["name"]}（{t["login"]}）', "；".join(notes))
+    return ok()
+
+
+def _offboard(request: Request, t: dict, successors: dict, reason: str) -> list[str]:
+    """办理离职：逐个岗位交给接任者（未指定的岗位空出、考试待接手）→ 撤销职务与协同阅卷 → 停用账号并下线。
+
+    successors：{"<班级ID>:head": 接任班主任ID, "<班级ID>:<学科>": 接任任课老师ID}
+    """
+    sid = _sid(request)
+    if t["id"] == me(request)["id"]:
+        raise ValueError("不能为自己办理离职")
+    if auth.staff_capabilities(t)["is_principal"]:
+        n = db.one("SELECT COUNT(DISTINCT sr.user_id) AS n FROM staff_roles sr JOIN users u ON u.id=sr.user_id "
+                   "WHERE sr.school_id=? AND sr.role_type='principal' AND u.status='active' AND u.id!=?", sid, t["id"])["n"]
+        if n == 0:
+            raise ValueError("学校至少要保留一名在职的校长")
+    rows = db.q("SELECT class_id, subject, is_head FROM class_teachers WHERE user_id=?", t["id"])
+    plan = []   # (班级ID, 'head' 或学科, 接任者ID)
+    for r in rows:
+        keys = (["head"] if r["is_head"] else []) + sorted(auth.parse_subjects(r["subject"]))
+        for k in keys:
+            to = successors.get(f"{r['class_id']}:{k}")
+            if to:
+                st = _own_staff(request, to, manage=False)
+                if st["status"] != "active" or st["id"] == t["id"]:
+                    raise ValueError(f"接任者 {st['name']} 不可用（已离职或就是本人）")
+                if st["role"] != "teacher" and not auth.staff_capabilities(st)["can_teach"]:
+                    raise ValueError(f"请先为 {st['name']} 开启兼任教师权限")
+                plan.append((r["class_id"], k, st["id"]))
+    notes: list[str] = []
+    with staffing.track(sid, me(request)["id"], reason[:60] or "离职", class_ids=_school_class_ids(sid), out=notes):
+        for cid, k, to in plan:   # 先让接任者上岗，原任者离岗时考试即可直接移交
+            row = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", cid, to)
+            if k == "head":
+                db.run("UPDATE class_teachers SET is_head=0 WHERE class_id=?", cid)
+                if row:
+                    db.run("UPDATE class_teachers SET is_head=1 WHERE class_id=? AND user_id=?", cid, to)
+                else:
+                    db.insert("class_teachers", class_id=cid, user_id=to, subject="", is_head=1)
+            else:
+                if row:
+                    subs = auth.parse_subjects(row["subject"]) | {k}
+                    db.run("UPDATE class_teachers SET subject=? WHERE class_id=? AND user_id=?", "、".join(sorted(subs)), cid, to)
+                else:
+                    db.insert("class_teachers", class_id=cid, user_id=to, subject=k, is_head=0)
+            db.run("UPDATE users SET can_teach=1 WHERE id=?", to)
+        db.run("DELETE FROM class_teachers WHERE user_id=?", t["id"])
+    db.run("DELETE FROM exam_graders WHERE user_id=?", t["id"])
+    db.run("DELETE FROM staff_roles WHERE user_id=?", t["id"])
+    # 他名下其余考试（不涉及任何班级岗位的，如班级已删除）也变为待接手，由学校管理员指定
+    left = db.q("SELECT id FROM exams WHERE owner_id=?", t["id"])
+    if left:
+        db.run("UPDATE exams SET owner_id=NULL, owner_exclude='[]' WHERE owner_id=?", t["id"])
+        notes.append(f"其余 {len(left)} 场考试待接手")
+    db.update("users", "id=?", (t["id"],), status="disabled")
+    db.run("DELETE FROM sessions WHERE user_id=?", t["id"])
+    return ["办理离职" + (f"：{reason}" if reason and reason != "离职" else "")] + notes
+
+
+@auth.require("admin")
+async def teacher_offboard(request: Request):
+    """办理离职（向导提交）：body = {successors: {"班级ID:head"|"班级ID:学科": 接任者ID}, reason}"""
+    _require_manage(request)
+    t = _own_staff(request, pint(request), manage=True, need="full")
+    if t["status"] != "active":
+        raise ValueError("这位老师已经是离职状态")
+    b = await body(request)
+    with db.tx():
+        notes = _offboard(request, t, b.get("successors") or {}, str(b.get("reason") or "离职").strip()[:60])
+    sysconf.audit(request, "teacher_update", f'{t["name"]}（{t["login"]}）', "；".join(notes))
+    return ok({"notes": notes})
+
+
+@auth.require("admin")
+async def teacher_positions(request: Request):
+    """教师当前岗位（离职向导用）与任教履历。"""
+    t = _own_staff(request, pint(request), manage=False)
+    rows = db.q("""SELECT ct.class_id, ct.subject, ct.is_head, c.name AS class_name, c.division FROM class_teachers ct
+                   JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY c.name""", t["id"])
+    positions = []
+    for r in rows:
+        if r["is_head"]:
+            positions.append({"key": f"{r['class_id']}:head", "class_id": r["class_id"], "class_name": r["class_name"], "role": "班主任"})
+        for s in sorted(auth.parse_subjects(r["subject"])):
+            positions.append({"key": f"{r['class_id']}:{s}", "class_id": r["class_id"], "class_name": r["class_name"], "role": f"{s}任课"})
+    return ok({"positions": positions, "history": staffing.history(_sid(request), user_id=t["id"]),
+               "exams": db.one("SELECT COUNT(*) AS n FROM exams WHERE owner_id=?", t["id"])["n"]})
+
+
+@auth.require("admin")
+async def class_positions_history(request: Request):
+    c = _own_class(request, pint(request), manage=False)
+    return ok(staffing.history(_sid(request), class_id=c["id"]))
+
+
+@auth.require("admin")
+async def exam_assign_owner(request: Request):
+    """给待接手（出卷人已离职或调离）的考试指定负责老师。"""
+    _require_manage(request)
+    sid = _sid(request)
+    e = db.one("SELECT * FROM exams WHERE id=? AND school_id=?", pint(request), sid)
+    if not e:
+        raise LookupError("考试不存在")
+    managed = auth.admin_manage_class_ids(me(request))
+    if managed is not None and not set(e.get("class_ids") or []).issubset(set(managed)):
+        raise PermissionError("只能处理本学部范围内的考试")
+    owner = db.one("SELECT status FROM users WHERE id=?", e["owner_id"]) if e["owner_id"] else None
+    if owner and owner["status"] == "active":
+        raise ValueError("这场考试的出卷人在职，请用“移交考试”")
+    b = await body(request)
+    to = _own_teacher(request, b.get("to"))
+    if to["status"] != "active":
+        raise ValueError("只能指定在职老师")
+    db.update("exams", "id=?", (e["id"],), owner_id=to["id"], owner_exclude=[])
+    db.run("DELETE FROM exam_graders WHERE exam_id=? AND user_id=?", e["id"], to["id"])
+    campus.notify(to["id"], "exam_handover", f"考试已移交给你：{e['title']}", "学校管理员指定你负责这场考试的答卷、成绩和复核申请。",
+                  f"#/exam/{e['id']}/subs", sid)
+    sysconf.audit(request, "exam_transfer", e["title"], f"指定 {to['name']} 接手")
     return ok()
 
 
@@ -1243,6 +1393,10 @@ routes = [
     Route("/api/school/teachers/{id:int}", teachers_patch, methods=["PATCH"]),
     Route("/api/school/teachers/{id:int}/exams", teacher_exams),
     Route("/api/school/teachers/{id:int}/transfer", teachers_transfer, methods=["POST"]),
+    Route("/api/school/teachers/{id:int}/offboard", teacher_offboard, methods=["POST"]),
+    Route("/api/school/teachers/{id:int}/positions", teacher_positions),
+    Route("/api/school/classes/{id:int}/positions", class_positions_history),
+    Route("/api/school/exams/{id:int}/owner", exam_assign_owner, methods=["POST"]),
     Route("/api/school/staff/{id:int}/roles", staff_roles_put, methods=["PUT"]),
     Route("/api/school/users/{id:int}/password", reset_password, methods=["POST"]),
     Route("/api/school/audit", audit_list),

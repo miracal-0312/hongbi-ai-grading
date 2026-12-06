@@ -81,8 +81,10 @@ def create_demo() -> dict:
         t1 = auth.create_user("teacher", "demo_teacher", pw, "王老师", school)
         t2 = auth.create_user("teacher", "demo_teacher2", pw, "赵老师", school)
         cls = db.insert("classes", school_id=school, division="高中", name="高三（1）班", grade="高三", invite_code=auth.new_code(6, "classes", "invite_code"), created_at=db.now())
-        db.insert("class_teachers", class_id=cls, user_id=t1, subject="数学", is_head=1)
-        db.insert("class_teachers", class_id=cls, user_id=t2, subject="物理", is_head=0)
+        from . import staffing
+        with staffing.track(school, None, "演示数据", class_ids=[cls]):
+            db.insert("class_teachers", class_id=cls, user_id=t1, subject="数学", is_head=1)
+            db.insert("class_teachers", class_id=cls, user_id=t2, subject="物理", is_head=0)
         stu = {}
         for no, name in STUDENTS:
             uid = auth.create_user("student", f"s{no}", pw, name, school)

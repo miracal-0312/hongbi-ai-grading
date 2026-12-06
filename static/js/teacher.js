@@ -19,11 +19,20 @@ async function renderExams() {
     ${filters}
     ${exams.length ? `<div class="examcards">${exams.map(e => `<a class="examcard" href="#/exam/${e.id}/${e.nsub || e.owner_id !== ME.id ? 'subs' : 'key'}">
       <div class="row"><span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span><span class="pill">${esc(e.subject)}</span>${e.status === 'building' ? '<span class="pill warn">处理中</span>' : ''}</div>
-      <h3>${esc(e.title)}</h3><div class="small muted">${esc((e.class_names || []).join('、'))}${isSchool || e.owner_id !== ME.id ? ' · ' + esc(e.owner_name || '') : ''}</div>
+      <h3>${esc(e.title)}</h3><div class="small muted">${esc((e.class_names || []).join('、'))}${isSchool || e.owner_id !== ME.id ? ' · ' + esc(e.owner_name || '') : ''}${!e.owner_id || (e.owner_status && e.owner_status !== 'active') ? ' <span class="pill warn">待接手</span>' : ''}</div>
+      ${CAN_MANAGE_CLASSES() && (!e.owner_id || (e.owner_status && e.owner_status !== 'active')) ? `<button type="button" class="btn ghost sm" data-own="${e.id}" style="align-self:flex-start">指定负责老师</button>` : ''}
       <div class="stats4"><div><b>${e.nq}</b><span>题目</span></div><div><b>${e.ndone}/${e.nsub}</b><span>已批改</span></div>
       <div><b style="color:${e.nreview ? 'var(--warn)' : 'inherit'}">${e.nreview}</b><span>待复核</span></div><div><b>${e.npub}</b><span>已发布</span></div></div>
       ${e.status_msg ? `<div class="small muted">${esc(e.status_msg)}</div>` : ''}</a>`).join('')}</div>`
-      : `<div class="card empty"><b>${all.length ? '没有符合筛选条件的考试' : '还没有考试'}</b>${all.length ? '' : isT ? '点“新建考试”开始。还没有任教班级的话，先到“我的班级”用班级邀请码加入。' : '本校教师创建考试后会显示在这里。'}</div>`}`;
+      : `<div class="card empty"><b>${all.length ? '没有符合筛选条件的考试' : '还没有考试'}</b>${all.length ? '' : isT ? '点“新建考试”开始。还没有任教班级的话，请联系学校管理员分配。' : '本校教师创建考试后会显示在这里。'}</div>`}`;
+  main.onclick = guard(async ev => {
+    const eid = ev.target.dataset.own; if (!eid) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const ts = (await api('/api/school/teachers')).filter(x => x.status === 'active' && (x.role === 'teacher' || x.can_teach));
+    modal(`<h2>指定负责老师</h2><p class="small muted" style="margin:0">这场考试的出卷老师已离职或调离。指定后，该老师负责这场考试的答卷、成绩和复核申请。</p>
+      <div><label class="f">负责老师</label><select name="to">${ts.map(x => `<option value="${x.id}">${esc(x.name)}（${esc(x.login)}）</option>`).join('')}</select></div>`,
+      async d => { await api(`/api/school/exams/${eid}/owner`, { method: 'POST', json: { to: +d.to } }); toast('已指定'); renderExams(); });
+  });
   if (isT) $('#new').onclick = guard(newExamModal);
   const f = $('#exf'); if (f) { f.onchange = f.onsubmit = e => { e.preventDefault?.(); EXF = Object.fromEntries(new FormData(f)); renderExams(); }; f.q.oninput = () => { clearTimeout(f._t); f._t = setTimeout(() => { EXF.q = f.q.value; renderExams().then(() => { const q = $('#exf input[name=q]'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }); }, 300); }; }
   const busy = l => l.some(e => e.status === 'building' || e.ndone + (e.nerr || 0) < e.nsub);
@@ -577,17 +586,13 @@ async function renderReview(sid, opt = {}) {
 /* ---------------------------------------------------------------- 我的班级（教师） */
 async function renderMyClasses() {
   const list = await api('/api/teacher/classes');
-  main.innerHTML = `<div class="head"><h1>我的班级</h1><button class="btn red" id="join">＋ 用邀请码加入班级</button></div>
+  main.innerHTML = `<div class="head"><h1>我的班级</h1><span class="small muted">任教班级和班主任由学校管理员（校长或学部负责人）安排</span></div>
     ${list.length ? `<div class="examcards">${list.map(c => `<a class="examcard" href="#/class/${c.id}">
       <div class="row"><span class="pill">${esc(c.grade || '')}</span>${c.is_head ? '<span class="pill red">班主任</span>' : '<span class="pill">科任老师</span>'}${c.subject ? `<span class="pill ink">${esc(c.subject)}</span>` : ''}</div>
       <h3>${esc(c.name)}</h3>
       <div class="stats4" style="grid-template-columns:repeat(2,1fr)"><div><b>${c.students}</b><span>学生</span></div><div><b>${c.registered}</b><span>已注册账号</span></div></div>
       <div class="small muted">${c.is_head ? `班主任 · 可查看全科数据、管理名单与绑定码 · 班级码 <span class="code sm">${esc(c.invite_code)}</span>` : `科任老师 · 可查看本学科成绩与学生名单`}</div></a>`).join('')}</div>`
-      : `<div class="card empty"><b>还没有任教班级</b>向学校管理员要班级邀请码，点右上角加入（默认成为科任老师）；班主任身份由学校管理员指派。</div>`}`;
-  $('#join').onclick = () => modal(`<h2>加入班级（科任老师）</h2><div><label class="f">班级邀请码</label><input type="text" name="code" required style="text-transform:uppercase"></div>
-    <div><label class="f">任教学科</label><input type="text" name="subject" placeholder="如 数学（留空则仅可见本人出卷）"></div>
-    <p class="small muted" style="margin:0">通过邀请码加入默认为科任老师；如需担任班主任，请联系学校管理员指派。</p>`,
-    async d => { const r = await api('/api/teacher/classes/join', { method: 'POST', json: d }); toast(`已加入 ${r.class}`); renderMyClasses(); });
+      : `<div class="card empty"><b>还没有任教班级</b>请联系学校管理员（校长或学部负责人）为你分配任教班级和学科。</div>`}`;
 }
 
 const ENROLL_TXT = { active: '在读', withdrawn: '退学', graduated: '毕业' };
@@ -602,7 +607,7 @@ async function renderClass(id, refresh) {
     ${c.division ? `<span class="pill">${esc(c.division)}</span>` : ''}
     ${CAN_TEACH() ? (d.is_head ? '<span class="pill red">班主任</span>' : (d.subject ? `<span class="pill">科任老师 · ${esc(d.subject)}</span>` : '')) : ''}
     ${canMgr ? `<span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}` : ''}
-    ${isT ? (d.is_head ? '<span class="small muted" style="margin-left:auto">班主任需由学校管理员更换后再退出</span>' : '<button class="btn ghost sm" id="leave" style="margin-left:auto">退出这个班级</button>') : ''}</div>
+    ${isT ? '<span class="small muted" style="margin-left:auto">调整任教班级请联系学校管理员</span>' : ''}</div>
     <div class="split narrow"><div class="card" style="padding:6px 12px">
       ${canMgr && c.strict_roster ? `<div class="small" style="background:var(--warnsoft);border-radius:8px;padding:8px 10px;margin:6px 0">本班开启了“仅限名单内学生注册”：学生注册时除了学号和姓名，还要输入下表里<b>每人不同的注册激活码</b>。请单独发给每个学生（不要发到群里），这样同学之间无法冒用别人的学号注册。</div>` : ''}
       <div class="row" style="gap:6px;margin:8px 0 4px;flex-wrap:wrap" id="clsf">${[['active', '在读'], ['withdrawn', '退学'], ['graduated', '毕业'], ['all', '全部']].map(([k, v]) =>
@@ -636,7 +641,6 @@ async function renderClass(id, refresh) {
     if (r.conflicts.length) return importConflicts(r, text, url, !CAN_MANAGE_SCHOOL(), refresh);
     refresh();
   });
-  const lv = $('#leave'); if (lv) lv.onclick = guard(async () => { if (!confirm(`退出 ${c.name}？退出后你不能再查看这个班的学生，也不能给这个班新建考试；已建的考试不受影响。`)) return; await api(`/api/teacher/classes/${id}/leave`, { method: 'POST' }); toast('已退出'); location.hash = '#/myclasses'; });
   const addst = $('#addst');
   if (addst) addst.onclick = () => modal(`<h2>新增学生</h2>
       <div class="grid2"><div><label class="f">学号</label><input type="text" name="student_no" required maxlength="30"></div>

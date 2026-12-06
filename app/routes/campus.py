@@ -342,7 +342,7 @@ async def exam_graders_get(request: Request):
     )
     candidates = db.q(
         """SELECT id, name, login FROM users
-           WHERE school_id=? AND status='active' AND (role='teacher' OR can_teach=1) AND id!=?
+           WHERE school_id=? AND status='active' AND (role='teacher' OR can_teach=1) AND id!=COALESCE(?, -1)
            ORDER BY name""",
         e["school_id"], e["owner_id"],
     )
@@ -401,7 +401,8 @@ async def exam_graders_put(request: Request):
 
 
 def _check_can_grade_item(u: dict, e: dict, item: dict, sub: dict) -> None:
-    if not u.get("acting_super") and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]:
+    if not u.get("acting_super") and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"] \
+            and not auth.owner_blocked(u, e, sub.get("student_id")):
         return
     if not campus.is_exam_grader(u, e):
         raise PermissionError("只有出卷人或受邀协批教师可以修改本题分数")

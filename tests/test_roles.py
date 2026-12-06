@@ -147,10 +147,13 @@ def test_invite_flows(srv, world):
     s, d = call(srv, "POST", "/api/auth/register", {"role": "teacher", "code": code, "login": "newt", "password": "123456", "name": "新老师"})
     NT = d["token"]
     assert call(srv, "GET", "/api/exams", None, NT)[1] == []
-    assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "化学"}, NT)[0] == 200
+    # v1.0.3：老师不能凭班级邀请码自行加入、也不能自行退出，任教班级由学校管理员分配
+    assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "化学"}, NT)[0] == 403
+    nt_id = call(srv, "GET", "/api/auth/me", None, NT)[1]["id"]
+    assert call(srv, "PATCH", f"/api/school/teachers/{nt_id}", {"classes": [{"class_id": cls["id"], "subject": "化学"}]}, A)[0] == 200
     assert call(srv, "GET", "/api/exams", None, NT)[1] == []               # 化学科任看不到数学考试
-    assert call(srv, "POST", f"/api/teacher/classes/{cls['id']}/leave", None, NT)[0] == 200
-    assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "数学"}, NT)[0] == 200
+    assert call(srv, "POST", f"/api/teacher/classes/{cls['id']}/leave", None, NT)[0] == 403
+    assert call(srv, "PATCH", f"/api/school/teachers/{nt_id}", {"classes": [{"class_id": cls["id"], "subject": "数学"}]}, A)[0] == 200
     assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 2          # 同科数学老师可只读看到本班数学考试
 
 
@@ -534,8 +537,8 @@ def test_teacher_class_maintenance(srv, world):
     TT = call(srv, "POST", "/api/auth/login", {"login": "t_cls", "password": "123456"})[1]["token"]
     cid = _cls(srv, A, "教师维护班")
     code = [c for c in call(srv, "GET", "/api/school/classes", None, A)[1] if c["id"] == cid][0]["invite_code"]
-    call(srv, "POST", "/api/teacher/classes/join", {"code": code, "subject": "数学"}, TT)
-    # 凭邀请码加入默认为科任老师，不能导入或修改名单
+    call(srv, "PATCH", f"/api/school/teachers/{tid}", {"classes": [{"class_id": cid, "subject": "数学"}]}, A)
+    # 科任老师，不能导入或修改名单
     assert call(srv, "POST", f"/api/classes/{cid}/students/import", {"text": "206601,误导入"}, TT)[0] == 403
     # 管理员设为班主任后可管理名单
     assert call(srv, "PATCH", f"/api/school/classes/{cid}", {"head_teacher_id": tid}, A)[0] == 200
@@ -552,10 +555,11 @@ def test_teacher_class_maintenance(srv, world):
         assert False, "应该报错"
     except urllib.error.HTTPError as e:
         assert e.code == 400 and "名单" in json.loads(e.read())["detail"]
-    # 班主任不能直接退出班级；管理员取消班主任后可退出
-    assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 400
+    # v1.0.3：老师不能自行退出班级；管理员取消班主任后他仍是数学任课，调离后才失去访问
+    assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 403
     assert call(srv, "PATCH", f"/api/school/classes/{cid}", {"head_teacher_id": None}, A)[0] == 200
-    assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 200
+    assert call(srv, "GET", f"/api/classes/{cid}", None, TT)[0] == 200
+    assert call(srv, "PATCH", f"/api/school/teachers/{tid}", {"classes": []}, A)[0] == 200
     assert call(srv, "GET", f"/api/classes/{cid}", None, TT)[0] == 403
 
 
@@ -1307,3 +1311,79 @@ def test_v102_promotion_undo_restores_enroll_status(srv, world):
     assert call(srv, "POST", "/api/school/classes/promote/undo", {}, PA)[0] == 200
     assert st()["enroll_status"] == "active"
     assert "毕业" not in hist() and any("入学建档" in h for h in hist())
+
+
+def test_v103_positions_follow_post_not_person(srv, world):
+    """权限跟岗位走：更换班主任、调离班级、办理离职后，原任者什么权限都带不走；考试随岗位移交并留下任教履历。"""
+    A, T, T2 = world["A"], world["T"], world["T2"]
+    tid = call(srv, "GET", "/api/auth/me", None, T)[1]["id"]
+    t2id = call(srv, "GET", "/api/auth/me", None, T2)[1]["id"]
+    exams = [e["id"] for e in call(srv, "GET", "/api/exams", None, T)[1] if e["owner_id"] == tid and e["class_ids"] == [1]]
+    assert exams
+    # 1. 更换班主任：王老师（班主任+数学）→ 赵老师；王老师保留数学任课，但失去班主任权限
+    assert call(srv, "PATCH", "/api/school/classes/1", {"head_teacher_id": t2id}, A)[0] == 200
+    assert call(srv, "POST", "/api/classes/1/students/import", {"text": "277701,测试生"}, T)[0] == 403
+    assert call(srv, "POST", "/api/classes/1/students/import", {"text": "277701,测试生"}, T2)[0] == 200
+    assert call(srv, "GET", "/api/classes/1", None, T)[0] == 200           # 仍是数学任课
+    # 已离职或不存在的老师不能当班主任（下面办理离职后验证）
+    # 先把前面测试分配到 1 班的其他数学老师调走，确保 1 班数学岗位只有王老师
+    for h in call(srv, "GET", "/api/school/classes/1/positions", None, A)[1]:
+        if h["subject"] == "数学" and not h["end_ts"] and h["user_id"] != tid:
+            call(srv, "PATCH", f"/api/school/teachers/{h['user_id']}", {"classes": []}, A)
+    # 2. 调离班级：王老师完全离开 1 班 → 只考 1 班的数学考试变为待接手，他再也打不开
+    assert call(srv, "PATCH", f"/api/school/teachers/{tid}", {"classes": [], "reason": "调往初中部"}, A)[0] == 200
+    for eid in exams:
+        assert call(srv, "GET", f"/api/exams/{eid}/submissions", None, T)[0] == 403
+        assert call(srv, "GET", f"/api/exams/{eid}/roster", None, T)[0] == 403
+    assert call(srv, "GET", "/api/classes/1", None, T)[0] == 403
+    assert call(srv, "GET", "/api/school/overview", None, A)[1]["todo"]["orphan_exams"] >= len(exams)
+    # 3. 新数学老师接手 1 班数学岗位 → 待接手的考试自动交给他，可以处理答卷
+    s, d = call(srv, "POST", "/api/school/teachers", {"login": "v103_math", "password": "123456", "name": "钱老师"}, A)
+    mid = d["id"]
+    M = _staff_tok(srv, "v103_math")
+    assert call(srv, "PATCH", f"/api/school/teachers/{mid}", {"classes": [{"class_id": 1, "subject": "数学"}]}, A)[0] == 200
+    mine = {e["id"]: e for e in call(srv, "GET", "/api/exams", None, M)[1]}
+    assert all(mine[eid]["owner_id"] == mid for eid in exams)
+    assert call(srv, "GET", f"/api/exams/{exams[0]}/submissions", None, M)[0] == 200
+    assert call(srv, "POST", f"/api/exams/{exams[0]}/publish", {}, M)[0] == 200
+    # 4. 任教履历：王老师的两段岗位都已结束并记录原因
+    hist = call(srv, "GET", f"/api/school/teachers/{tid}/positions", None, A)[1]["history"]
+    ended = [h for h in hist if h["class_id"] == 1 and h["end_ts"]]
+    assert {h["position"] for h in ended} == {"head", "subject"}
+    assert any(h["end_reason"] == "调往初中部" for h in ended)
+    assert any(h["position"] == "head" and h["teacher_name"] for h in call(srv, "GET", "/api/school/classes/1/positions", None, A)[1])
+    # 5. 办理离职：钱老师的数学岗位交给王老师（重新分配回 1 班需先在职），考试随岗位移交，钱老师下线且不能登录
+    s, r = call(srv, "POST", f"/api/school/teachers/{mid}/offboard", {"successors": {"1:数学": tid}, "reason": "合同到期"}, A)
+    assert s == 200, r
+    assert call(srv, "GET", "/api/auth/me", None, M)[0] == 401
+    assert call(srv, "POST", "/api/auth/login", {"login": "v103_math", "password": "123456x"})[0] == 401
+    assert all(e["owner_id"] == tid for e in call(srv, "GET", "/api/exams", None, T)[1] if e["id"] in exams)
+    assert call(srv, "GET", f"/api/exams/{exams[0]}/submissions", None, T)[0] == 200
+    # 离职老师不能被指派为班主任或任课
+    assert call(srv, "PATCH", "/api/school/classes/1", {"head_teacher_id": mid}, A)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/teachers/{mid}", {"classes": [{"class_id": 1, "subject": "数学"}]}, A)[0] == 400
+    # 校长不能给自己办理离职；老师不能自行加入或退出班级
+    me_id = call(srv, "GET", "/api/auth/me", None, A)[1]["id"]
+    assert call(srv, "POST", f"/api/school/teachers/{me_id}/offboard", {}, A)[0] in (400, 403)
+    assert call(srv, "POST", "/api/teacher/classes/1/leave", None, T)[0] == 403
+
+
+def test_v103_cross_class_exam_split_by_post(srv, world):
+    """跨班考试：出卷人调离其中一个班后，只保留仍在任教的班；该班答卷交给该班现任数学老师。"""
+    A = world["A"]
+    c1, c2 = _cls(srv, A, "跨班岗位1班"), _cls(srv, A, "跨班岗位2班")
+    call(srv, "POST", f"/api/school/classes/{c1}/students/import", {"text": "288801,一班生"}, A)
+    call(srv, "POST", f"/api/school/classes/{c2}/students/import", {"text": "288802,二班生"}, A)
+    x = call(srv, "POST", "/api/school/teachers", {"login": "v103_x", "password": "123456", "name": "孔老师",
+                                                  "classes": [{"class_id": c1, "subject": "数学"}, {"class_id": c2, "subject": "数学"}]}, A)[1]["id"]
+    y = call(srv, "POST", "/api/school/teachers", {"login": "v103_y", "password": "123456", "name": "孟老师"}, A)[1]["id"]
+    X, Y = _staff_tok(srv, "v103_x"), _staff_tok(srv, "v103_y")
+    eid = call(srv, "POST", "/api/exams", {"title": "跨班数学", "kind": "A", "subject": "数学", "class_ids": [c1, c2]}, X)[1]["id"]
+    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, X)[1]} == {"288801", "288802"}
+    # 孟老师接 2 班数学，孔老师调离 2 班
+    call(srv, "PATCH", f"/api/school/teachers/{y}", {"classes": [{"class_id": c2, "subject": "数学"}]}, A)
+    call(srv, "PATCH", f"/api/school/teachers/{x}", {"classes": [{"class_id": c1, "subject": "数学"}]}, A)
+    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, X)[1]} == {"288801"}
+    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, Y)[1]} == {"288802"}
+    g = call(srv, "GET", f"/api/exams/{eid}/graders", None, X)[1]["graders"]
+    assert any(r["user_id"] == y and r["scope_type"] == "classes" and r["scope_values"] == [c2] for r in g)

@@ -20,7 +20,8 @@ async function renderSchool() {
   const canMgr = !!d.can_manage_classes;
   const todos = [
     [t.unassigned, `${t.unassigned} 名学生未分班`, '#/students?class=none'],
-    [t.orphan_exams, `${t.orphan_exams} 场考试的创建教师已停用，需要移交`, '#/teachers'],
+    [t.orphan_exams, `${t.orphan_exams} 场考试待接手（出卷老师已离职或调离），需要指定负责老师`, '#/exams'],
+    [canMgr ? t.classes_without_head : 0, `${t.classes_without_head} 个班级没有在职班主任`, '#/classes'],
     [canMgr ? t.classes_without_teacher : 0, `${t.classes_without_teacher} 个班级还没有任课教师`, '#/classes'],
     [t.to_review, `${t.to_review} 份答卷待教师复核`, '#/exams'],
     [t.failed, `${t.failed} 份答卷批改失败`, '#/exams'],
@@ -87,7 +88,8 @@ async function renderClasses() {
     <div><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">按年级自动推断</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${c.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
     <div><label class="f">年级（如 高三 / 初二）</label><input type="text" name="grade" value="${esc(c.grade || '')}" placeholder="如 高三"></div></div>
     <label class="small"><input type="checkbox" name="strict_roster" ${c.strict_roster ? 'checked' : ''}> 仅允许预导入名单内学生自助注册（防陌生人凭班级码冒名建档）</label>
-    ${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>` : ''}`;
+    ${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>
+    <label class="small"><input type="checkbox" name="old_head_leave"> 更换时原班主任完全离开本班（不勾选则保留他在本班的学科任课，只交出班主任权限）</label>` : ''}`;
   $('#new').onclick = () => modal(`<h2>新建班级</h2>${form()}`, async (d, f) => {
     await api('/api/school/classes', { method: 'POST', json: { ...d, strict_roster: !!f.elements.strict_roster?.checked } });
     toast('已创建'); renderClasses();
@@ -140,7 +142,7 @@ async function renderClasses() {
       await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { archived: !c.archived } }); toast(c.archived ? '已恢复' : '已归档'); renderClasses();
     }
     if (t.dataset.edit) modal(`<h2>修改班级</h2>${form(c, true)}`, async (d, f) => {
-      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, division: d.division, grade: d.grade, strict_roster: !!f.elements.strict_roster?.checked, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null } });
+      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, division: d.division, grade: d.grade, strict_roster: !!f.elements.strict_roster?.checked, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null, old_head_action: f.elements.old_head_leave?.checked ? 'leave' : '' } });
       toast('已保存'); renderClasses();
     });
     if (t.dataset.del) {
@@ -285,9 +287,9 @@ async function renderTeachers() {
       <td class="small">${formatStaffRoles(t.staff_roles) || '<span class="pill">教师</span>'}${t.staff_roles?.length && t.can_teach ? ' <span class="pill ok">兼任教师</span>' : ''}</td>
       <td class="small">${t.classes.map(c => `${esc(c.name)}${c.is_head ? ' <span class="pill red">班主任</span>' : ''}${c.subject ? `·${esc(c.subject)}` : ''}`).join('、') || (t.can_teach ? '<span class="pill warn">未分配</span>' : '<span class="muted">—</span>')}</td>
       <td class="n">${t.exams}${t.exams && t.status !== 'active' ? ' <span class="pill red">需移交</span>' : ''}</td><td class="small muted">${fmtT(t.last_login)}</td>
-      <td>${t.status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'}</td>
-      <td class="n" style="white-space:nowrap">${canEditStaff(t) ? `<button class="btn sm" data-roles="${t.id}">职务与权限</button> ${t.can_teach ? `<button class="btn ghost sm" data-assign="${t.id}">分配班级</button> ` : ''}<button class="btn ghost sm" data-edit="${t.id}">编辑</button> <button class="btn ghost sm" data-pw="${t.id}">重置密码</button>${t.exams ? ` <button class="btn ghost sm" data-transfer="${t.id}">移交考试</button>` : ''}${t.id === ME.id ? '' : ` <button class="btn ghost sm" data-status="${t.id}">${t.status === 'active' ? '停用' : '启用'}</button>`}` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">还没有教师</div>'}</div>
-    <p class="small muted">校长可任命学部负责人、年级负责人、备课组长并配置兼任教师权限；学部负责人仅可任命本学部下的年级负责人和备课组长。每班最多 1 位班主任，新指派会自动替换原班主任。</p>`;
+      <td>${t.status === 'active' ? '<span class="pill ok">在职</span>' : '<span class="pill red">离职</span>'}</td>
+      <td class="n" style="white-space:nowrap">${canEditStaff(t) ? `<button class="btn sm" data-roles="${t.id}">职务与权限</button> ${t.can_teach ? `<button class="btn ghost sm" data-assign="${t.id}">分配班级</button> ` : ''}<button class="btn ghost sm" data-edit="${t.id}">编辑</button> <button class="btn ghost sm" data-pw="${t.id}">重置密码</button>${t.exams ? ` <button class="btn ghost sm" data-transfer="${t.id}">移交考试</button>` : ''}${t.id === ME.id ? '' : ` <button class="btn ghost sm" data-status="${t.id}">${t.status === 'active' ? '办理离职' : '复职'}</button>`}` : ''} <button class="btn ghost sm" data-hist="${t.id}">任教履历</button></td></tr>`).join('')}</table>` : '<div class="empty">还没有教师</div>'}</div>
+    <p class="small muted">校长可任命学部负责人、年级负责人、备课组长并配置兼任教师权限；学部负责人仅可任命本学部下的年级负责人和备课组长。每班最多 1 位班主任，新指派会自动替换原班主任。<br><b>权限跟着岗位走</b>：调离班级、更换班主任、办理离职后，原老师不再能访问这个班的任何数据；他给这个班出的考试会自动移交给该班这门课的现任老师，暂时无人接任时显示为“待接手”。</p>`;
   const classPicker = (cur = {}) => `<div style="display:flex;flex-direction:column;gap:8px">${classes.map(c => `<div class="row" style="flex-wrap:nowrap">
       <label style="flex:1"><input type="checkbox" name="c${c.id}" ${c.id in cur ? 'checked' : ''}> ${esc(c.name)} <span class="small muted">${esc([c.division, c.grade].filter(Boolean).join('·'))}</span></label>
       <label class="small" style="white-space:nowrap"><input type="checkbox" name="h${c.id}" ${cur[c.id]?.is_head ? 'checked' : ''}> 班主任</label>
@@ -317,13 +319,36 @@ async function renderTeachers() {
       }
     }, { wide: true });
   main.onclick = guard(async ev => {
-    const t = ev.target, tid = +(t.dataset.roles || t.dataset.assign || t.dataset.pw || t.dataset.status || t.dataset.edit || t.dataset.transfer); const u = list.find(x => x.id === tid); if (!u) return;
+    const t = ev.target, tid = +(t.dataset.roles || t.dataset.assign || t.dataset.pw || t.dataset.status || t.dataset.edit || t.dataset.transfer || t.dataset.hist); const u = list.find(x => x.id === tid); if (!u) return;
     if (t.dataset.roles) return staffRolesModal(u, isP, classes, renderTeachers);
+    if (t.dataset.hist) {
+      const h = await api(`/api/school/teachers/${tid}/positions`);
+      const mm = modal(`<h2>${esc(u.name)} 的任教履历</h2>${h.history.length ? `<div class="tbl-wrap" style="max-height:360px;overflow:auto"><table class="small"><tr><th>班级</th><th>岗位</th><th>开始</th><th>结束</th><th>原因</th><th>操作人</th></tr>
+        ${h.history.map(r => `<tr><td>${esc(r.class_name || '已删除的班级')}</td><td>${r.position === 'head' ? '班主任' : esc(r.subject) + '任课'}</td><td>${fmtDate(r.start_ts)}</td>
+          <td>${r.end_ts ? fmtDate(r.end_ts) : '<span class="pill ok">在任</span>'}</td><td>${esc(r.end_ts ? r.end_reason : r.start_reason)}</td><td>${esc((r.end_ts ? r.end_by_name : r.start_by_name) || '—')}</td></tr>`).join('')}</table></div>` : '<div class="muted small">还没有任教记录</div>'}`, async () => { }, { wide: true });
+      $('.modal button.red', mm).remove(); $('.modal [data-x]', mm).textContent = '关闭';
+      return;
+    }
+    if (t.dataset.status && u.status !== 'active') {
+      if (!confirm(`为 ${u.name} 办理复职？复职后可以登录，但不会自动恢复原来的班级和职务，请再为他分配。`)) return;
+      await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { status: 'active' } }); toast('已复职'); return renderTeachers();
+    }
     if (t.dataset.status) {
-      const off = u.status === 'active';
-      const msg = off ? `停用 ${u.name}？\n\n停用后该教师立即下线、无法登录。${u.exams ? `\n名下还有 ${u.exams} 场考试，停用后无人能继续批改和发布，建议先“移交考试”。` : ''}` : `启用 ${u.name}？`;
-      if (!confirm(msg)) return;
-      await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { status: off ? 'disabled' : 'active' } }); toast(off ? '已停用' : '已启用'); renderTeachers();
+      const h = await api(`/api/school/teachers/${tid}/positions`);
+      const cands = active.filter(x => x.id !== tid);
+      return modal(`<h2>为 ${esc(u.name)} 办理离职</h2>
+        <p class="small muted" style="margin:0">权限跟着岗位走：请为他的每个岗位指定接任老师。接任者立即获得该岗位的全部权限，${esc(u.name)} 给这个班出的考试也会移交给接任者。暂不指定的岗位会空出，相关考试显示为“待接手”。</p>
+        ${h.positions.length ? `<table class="small"><tr><th>班级</th><th>岗位</th><th>接任老师</th></tr>${h.positions.map(p => `<tr><td>${esc(p.class_name)}</td><td>${esc(p.role)}</td>
+          <td><select name="s:${esc(p.key)}"><option value="">— 暂不指定（岗位空缺）—</option>${cands.map(x => `<option value="${x.id}">${esc(x.name)}（${esc(x.login)}）</option>`).join('')}</select></td></tr>`).join('')}</table>` : '<div class="small muted">他目前没有任教岗位。</div>'}
+        ${h.exams ? `<div class="small">名下共有 <b>${h.exams}</b> 场考试，会随岗位移交；不属于任何岗位的考试变为“待接手”。</div>` : ''}
+        <div><label class="f">离职原因（选填，记入任教履历）</label><input type="text" name="reason" maxlength="60" placeholder="如：合同到期"></div>
+        <p class="small" style="margin:0;color:var(--red)">办理后该老师立即下线、不能再登录，校内职务和协同阅卷任务一并撤销。</p>`,
+        async d => {
+          const successors = {};
+          Object.entries(d).forEach(([k, v]) => { if (k.startsWith('s:') && v) successors[k.slice(2)] = +v; });
+          const r = await api(`/api/school/teachers/${tid}/offboard`, { method: 'POST', json: { successors, reason: d.reason || '离职' } });
+          toast(r.notes.join('；')); renderTeachers();
+        }, { wide: true });
     }
     if (t.dataset.edit) modal(`<h2>编辑教师</h2><div class="small muted">登录名：${esc(u.login)}</div><div class="grid2"><div><label class="f">姓名</label><input type="text" name="name" value="${esc(u.name)}" required></div>
       <div><label class="f">手机号</label><input type="text" name="phone" value="${esc(u.phone || '')}"></div></div>`, async d => { await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: d }); toast('已保存'); renderTeachers(); });

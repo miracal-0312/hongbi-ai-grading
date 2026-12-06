@@ -39,15 +39,8 @@ async def my_classes(request: Request):
 
 @auth.require("teacher")
 async def leave_class(request: Request):
-    u = me(request)
-    cid = pint(request)
-    ct = db.one("SELECT is_head FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"])
-    if not ct:
-        raise LookupError("你没有任教这个班级")
-    if ct.get("is_head"):
-        raise ValueError("你是本班班主任，请先联系学校管理员更换或解除班主任后再退出班级")
-    db.run("DELETE FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"])
-    return ok()
+    # 任教变动只由校长、学部负责人办理（权限跟岗位走，老师不能自行带走或放弃岗位）
+    raise PermissionError("任教班级由学校管理员（校长或学部负责人）调整，请联系他们办理")
 
 
 @auth.require("teacher", "admin")
@@ -139,19 +132,8 @@ async def class_student_remove(request: Request):
 
 @auth.require("teacher")
 async def join_class(request: Request):
-    u = me(request)
-    ip = sysconf.client_ip(request)
-    if sysconf.rate_limited("join_fail", f"u:{u['id']}", 10) or sysconf.rate_limited("join_fail", f"ip:{ip}", 20):
-        return auth.err(429, "入班尝试次数过多，请 5 分钟后再试")
-    b = await body(request)
-    c = db.one("SELECT * FROM classes WHERE invite_code=? AND school_id=?", str(b.get("code", "")).strip().upper(), u["school_id"])
-    if not c:
-        sysconf.record_rate("join_fail", f"u:{u['id']}")
-        sysconf.record_rate("join_fail", f"ip:{ip}")
-        raise ValueError("班级邀请码不正确（只能加入本校班级）")
-    if not db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]):
-        db.insert("class_teachers", class_id=c["id"], user_id=u["id"], subject=str(b.get("subject", "")).strip()[:20], is_head=0)
-    return ok({"class": c["name"]})
+    # 班级邀请码是发给学生的；老师凭邀请码自行加入班级会绕过学校的任教安排，因此关闭，统一由学校管理员分配
+    raise PermissionError("老师不能凭班级邀请码自行加入班级，请联系学校管理员（校长或学部负责人）分配任教班级")
 
 
 @auth.require("teacher", "admin")
@@ -256,7 +238,7 @@ async def exams_list(request: Request):
     rows = db.q(f"""SELECT e.id, e.school_id, e.title, e.subject, e.kind, e.rule, e.status, e.status_msg, e.created_at, e.class_ids, e.owner_id,
                    e.term_id, e.group_id, COALESCE(e.blind_review,0) AS blind_review,
                    COALESCE(t.name,'') AS term_name, COALESCE(g.title,'') AS group_title,
-                   u.name AS owner_name,
+                   u.name AS owner_name, u.status AS owner_status,
                    (SELECT COUNT(*) FROM questions q WHERE q.exam_id=e.id) AS nq,
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub,
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done') AS ndone,
@@ -613,6 +595,8 @@ async def submission_patch(request: Request):
     if not sub:
         raise LookupError("答卷不存在")
     e = auth.check_exam(u, sub["exam_id"], write=True)
+    if auth.owner_blocked(u, e, sub.get("student_id")):
+        raise PermissionError("你已调离这名学生所在的班级，这份答卷由该班现任老师处理")
     b = await body(request)
     warn = {}
     if "student_id" in b:
@@ -687,7 +671,9 @@ async def submission_regrade(request: Request):
     sub = db.one("SELECT * FROM submissions WHERE id=?", pint(request))
     if not sub:
         raise LookupError("答卷不存在")
-    auth.check_exam(me(request), sub["exam_id"], write=True)
+    e = auth.check_exam(me(request), sub["exam_id"], write=True)
+    if auth.owner_blocked(me(request), e, sub.get("student_id")):
+        raise PermissionError("你已调离这名学生所在的班级，这份答卷由该班现任老师处理")
     db.update("submissions", "id=?", (sub["id"],), status="queued", status_msg="重新批改排队中")
     worker.enqueue(pipeline.process_submission, sub["id"])
     return ok()
@@ -698,7 +684,9 @@ async def submission_delete(request: Request):
     sub = db.one("SELECT * FROM submissions WHERE id=?", pint(request))
     if not sub:
         raise LookupError("答卷不存在")
-    auth.check_exam(me(request), sub["exam_id"], write=True)
+    e = auth.check_exam(me(request), sub["exam_id"], write=True)
+    if auth.owner_blocked(me(request), e, sub.get("student_id")):
+        raise PermissionError("你已调离这名学生所在的班级，这份答卷由该班现任老师处理")
     files = _collect_sub_files([sub["id"]])
     with db.tx():
         db.run("DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id=?)", sub["id"])
@@ -715,6 +703,11 @@ async def exam_publish(request: Request):
     b = await body(request)
     ids = [int(i) for i in (b.get("ids") or [])]
     idcond, idargs = (f" AND id IN ({','.join('?' * len(ids))})", ids) if ids else ("", [])
+    xc, xa = auth.owner_excluded_sql(e)   # 已调离班级的答卷不受出卷人批量操作影响
+    idcond, idargs = idcond + xc, idargs + xa
+    if ids:
+        ids = [r["id"] for r in db.q(f"SELECT id FROM submissions WHERE exam_id=?{idcond}", e["id"], *idargs)]
+        idcond, idargs = (f" AND id IN ({','.join('?' * len(ids))})", ids) if ids else (" AND 0", [])
     if b.get("unpublish"):
         n = db.one(f"SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1{idcond}", e["id"], *idargs)["c"]
         db.run(f"UPDATE submissions SET published=0 WHERE exam_id=?{idcond}", e["id"], *idargs)
@@ -749,13 +742,14 @@ async def exam_regrade(request: Request):
     """批量重新批改：ids 指定的答卷，或 scope=failed（全部失败的）/ all（全部）。会覆盖老师改过的分数。"""
     e = auth.check_exam(me(request), pint(request), write=True)
     b = await body(request)
+    xc, xa = auth.owner_excluded_sql(e)
     if b.get("ids"):
         ids = [int(i) for i in b["ids"]]
-        rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND id IN ({','.join('?' * len(ids))}) AND status IN ('done','error')", e["id"], *ids)
+        rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND id IN ({','.join('?' * len(ids))}) AND status IN ('done','error'){xc}", e["id"], *ids, *xa)
     elif b.get("scope") == "all":
-        rows = db.q("SELECT id FROM submissions WHERE exam_id=? AND status IN ('done','error')", e["id"])
+        rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status IN ('done','error'){xc}", e["id"], *xa)
     else:
-        rows = db.q("SELECT id FROM submissions WHERE exam_id=? AND status='error'", e["id"])
+        rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='error'{xc}", e["id"], *xa)
     for r in rows:
         db.update("submissions", "id=?", (r["id"],), status="queued", status_msg="重新批改排队中", published=0)
         worker.enqueue(pipeline.process_submission, r["id"])

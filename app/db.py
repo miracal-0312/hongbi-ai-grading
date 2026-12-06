@@ -257,6 +257,19 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
 CREATE TABLE IF NOT EXISTS file_refs (path TEXT PRIMARY KEY, kind TEXT, submission_id INTEGER, exam_id INTEGER);
 CREATE INDEX IF NOT EXISTS idx_items_crop ON items(crop);
 CREATE INDEX IF NOT EXISTS idx_tpl_image ON template_pages(image);
+-- 教师任教履历（v1.0.3）：班主任 / 学科任课岗位的每一段任期；end_ts=0 表示仍在任
+CREATE TABLE IF NOT EXISTS teacher_positions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  class_id INTEGER NOT NULL,
+  position TEXT NOT NULL,                            -- head / subject
+  subject TEXT DEFAULT '',
+  start_ts REAL, start_reason TEXT DEFAULT '', start_by INTEGER,
+  end_ts REAL DEFAULT 0, end_reason TEXT DEFAULT '', end_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tpos_user ON teacher_positions(user_id, end_ts);
+CREATE INDEX IF NOT EXISTS idx_tpos_class ON teacher_positions(class_id, end_ts);
 -- 班级改名历史（升学结转等）：旧考试按考试时间显示当时的班级名称
 CREATE TABLE IF NOT EXISTS class_history (id INTEGER PRIMARY KEY AUTOINCREMENT, class_id INTEGER, name TEXT, grade TEXT,
   until_ts REAL, reason TEXT);
@@ -273,7 +286,7 @@ CREATE INDEX IF NOT EXISTS idx_exams_school ON exams(school_id);
 
 JSON_FIELDS = {
     "class_ids", "layout", "extra", "bbox", "rubric", "solution", "pages",
-    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config",
+    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config", "owner_exclude",
 }
 
 _lock = threading.RLock()
@@ -384,6 +397,21 @@ def conn() -> sqlite3.Connection:
                 _conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0")
             if "login_alert" not in usr_cols:
                 _conn.execute("ALTER TABLE users ADD COLUMN login_alert TEXT DEFAULT ''")
+            ex_cols0 = {r["name"] for r in _conn.execute("PRAGMA table_info(exams)")}
+            if "owner_exclude" not in ex_cols0:   # 出卷人已调离、不能再访问的班级（跨班考试）
+                _conn.execute("ALTER TABLE exams ADD COLUMN owner_exclude TEXT DEFAULT '[]'")
+            # 任教履历：给现有任教关系补一段“在任”记录（起始时间未知，记为迁移时间）
+            if not _conn.execute("SELECT 1 FROM teacher_positions LIMIT 1").fetchone():
+                import time as _t
+                _now = _t.time()
+                for r in _conn.execute("""SELECT ct.class_id, ct.user_id, ct.subject, ct.is_head, c.school_id
+                                          FROM class_teachers ct JOIN classes c ON c.id=ct.class_id""").fetchall():
+                    if r["is_head"]:
+                        _conn.execute("INSERT INTO teacher_positions (school_id, user_id, class_id, position, subject, start_ts, start_reason, end_ts) VALUES (?,?,?,?,?,?,?,0)",
+                                      (r["school_id"], r["user_id"], r["class_id"], "head", "", _now, "系统迁移"))
+                    for sj in {x.strip() for x in str(r["subject"] or "").replace("，", ",").replace("、", ",").replace("/", ",").replace("；", ",").replace(";", ",").split(",") if x.strip()}:
+                        _conn.execute("INSERT INTO teacher_positions (school_id, user_id, class_id, position, subject, start_ts, start_reason, end_ts) VALUES (?,?,?,?,?,?,?,0)",
+                                      (r["school_id"], r["user_id"], r["class_id"], "subject", sj, _now, "系统迁移"))
             ses_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(sessions)")}
             if "last_seen" not in ses_cols:   # 闲置自动退出：最后一次有操作的时间
                 _conn.execute("ALTER TABLE sessions ADD COLUMN last_seen REAL DEFAULT 0")

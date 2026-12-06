@@ -465,11 +465,16 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
     if e["school_id"] != u.get("school_id") or u.get("role") not in ("admin", "teacher"):
         return []
     cap = staff_capabilities(u)
-    if cap["is_principal"] or (not u.get("acting_super") and e["owner_id"] == u["id"]):
+    if cap["is_principal"]:
         return None
     e_cids = set(e.get("class_ids") or [])
     e_subj = (e.get("subject") or "").strip()
     allowed: set[int] = set()
+    if not u.get("acting_super") and e["owner_id"] == u["id"]:
+        ex = owner_excluded_ids(e)
+        if not ex:
+            return None
+        allowed.update(e_cids - ex)   # 出卷人已调离的班级：权限留在岗位上，不再可见
     # 1. 学部负责人 / 年级负责人：管辖班级全科可见
     v = admin_view_class_ids(u)
     if v:
@@ -491,6 +496,35 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
                 return None
             allowed.update(e_cids & g_cids)
     return sorted(allowed)
+
+
+def owner_excluded_ids(e: dict) -> set[int]:
+    raw = e.get("owner_exclude") or []
+    if isinstance(raw, str):
+        import json as _j
+        try:
+            raw = _j.loads(raw or "[]")
+        except ValueError:
+            raw = []
+    return {int(x) for x in raw}
+
+
+def owner_blocked(u: dict, e: dict, student_id: int | None) -> bool:
+    """出卷人对已调离班级学生的答卷不能再修改（交给该班新任课老师）。"""
+    ex = owner_excluded_ids(e)
+    if not ex or e.get("owner_id") != u.get("id") or not student_id:
+        return False
+    st = db.one("SELECT class_id FROM students WHERE id=?", student_id)
+    return bool(st and st["class_id"] in ex)
+
+
+def owner_excluded_sql(e: dict, col: str = "id") -> tuple[str, list]:
+    """批量操作时排除出卷人已调离班级的答卷。"""
+    ex = sorted(owner_excluded_ids(e))
+    if not ex:
+        return "", []
+    return (f" AND {col} NOT IN (SELECT x.id FROM submissions x JOIN students st ON st.id=x.student_id "
+            f"WHERE x.exam_id=? AND st.class_id IN ({','.join('?' * len(ex))}))"), [e["id"], *ex]
 
 
 def student_profile_scope(u: dict, st: dict) -> dict:
