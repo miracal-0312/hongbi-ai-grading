@@ -94,4 +94,4 @@ register('teachers', ['admin'], () => renderTeachers());
 register('usage', ['admin'], () => renderUsage());
 // 管理员打开班级时，在教师端班级页基础上加“家长绑定情况”
 const _classRoute = ROUTES['class'];
-register('class', ['teacher', 'admin'], p => ME.role === 'admin' ? renderAdminClass(+p[0]) : _classRoute.render(p), 'myclasses');
+register('class', ['teacher', 'admin'], p => ROLE() === 'admin' ? renderAdminClass(+p[0]) : _classRoute.render(p), 'myclasses');

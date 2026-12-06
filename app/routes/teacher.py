@@ -10,7 +10,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, db, pipeline, stats, worker
+from .. import auth, db, pipeline, stats, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -144,6 +144,7 @@ async def exam_delete(request: Request):
         for t, col in (("items", "submission_id IN (SELECT id FROM submissions WHERE exam_id=?)"), ("submissions", "exam_id=?"),
                        ("questions", "exam_id=?"), ("regions", "exam_id=?"), ("template_pages", "exam_id=?"), ("exams", "id=?")):
             db.run(f"DELETE FROM {t} WHERE {col}", e["id"])
+    sysconf.audit(request, "exam_delete", e["title"], school_id=e["school_id"])
     return ok()
 
 

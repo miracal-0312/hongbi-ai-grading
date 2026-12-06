@@ -6,3 +6,4 @@ opencv-python-headless>=4.8
 pillow>=10.0
 pypdfium2>=4.20
 pytesseract>=0.3.10
+cryptography>=42

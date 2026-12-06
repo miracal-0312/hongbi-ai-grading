@@ -2,6 +2,11 @@
 let TOKEN = '';
 try { TOKEN = localStorage.getItem('hb_auth') || ''; } catch { }
 let ME = null, CFG = null, timer = null;
+/* 平台管理员“代管”的学校：设置后以该校管理员身份调用学校管理员接口（请求头 X-School） */
+let ACT = null;
+try { ACT = JSON.parse(sessionStorage.getItem('hb_act') || 'null'); } catch { }
+const ROLE = () => (ME && ME.role === 'super' && ACT) ? 'admin' : ME?.role;   // 页面上用于判断视角的身份
+function setAct(s) { ACT = s; try { s ? sessionStorage.setItem('hb_act', JSON.stringify(s)) : sessionStorage.removeItem('hb_act'); } catch { } }
 const main = $('#main');
 const ROLE_NAME = { super: '平台管理员', admin: '学校管理员', teacher: '教师', student: '学生', parent: '家长' };
 
@@ -10,6 +15,7 @@ function toLogin() { try { localStorage.removeItem('hb_auth'); } catch { } locat
 async function api(path, opt = {}) {
   const headers = Object.assign({}, opt.headers || {});
   if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
+  if (ME && ME.role === 'super' && ACT && !headers['X-School']) headers['X-School'] = String(ACT.id);
   if (opt.json !== undefined) { headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(opt.json); }
   const res = await fetch(path, { method: opt.method || 'GET', headers, body: opt.body });
   if (res.status === 401) { toLogin(); throw new Error('登录已过期，请重新登录'); }
@@ -26,7 +32,7 @@ async function download(path, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch (e) { toast(e.message, true); }
 }
-const withToken = p => `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
+const withToken = p => `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}${ME && ME.role === 'super' && ACT ? '&school=' + ACT.id : ''}`;
 const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleDateString() : '';
 function copyBtn(text) { return `<button class="btn ghost sm" type="button" data-copy="${esc(text)}">复制</button>`; }
@@ -34,9 +40,9 @@ document.addEventListener('click', async ev => {
   const t = ev.target.closest('[data-copy]'); if (!t) return;
   try { await navigator.clipboard.writeText(t.dataset.copy); toast('已复制'); } catch { toast('复制失败，请手动复制', true); }
 });
-function modal(html, onsubmit) {
+function modal(html, onsubmit, opt = {}) {
   const m = document.createElement('div'); m.className = 'modal';
-  m.innerHTML = `<form class="card" style="display:flex;flex-direction:column;gap:12px">${html}
+  m.innerHTML = `<form class="card ${opt.wide ? 'wide' : ''}" style="display:flex;flex-direction:column;gap:12px">${html}
     <div class="row" style="justify-content:flex-end"><button type="button" class="btn alt" data-x>取消</button><button class="btn red">确定</button></div></form>`;
   document.body.appendChild(m);
   const f = $('form', m);
@@ -48,7 +54,7 @@ function modal(html, onsubmit) {
 
 /* ---------------------------------------------------------------- 导航与路由 */
 const NAV = {
-  super: [['platform', '平台概览'], ['schools', '学校管理'], ['models', '模型设置']],
+  super: [['platform', '平台概览'], ['schools', '学校管理'], ['users', '用户管理'], ['models', '模型与厂商'], ['system', '系统设置'], ['audit', '操作日志']],
   admin: [['school', '学校概览'], ['classes', '班级管理'], ['teachers', '教师管理'], ['exams', '全校考试'], ['usage', '模型用量']],
   teacher: [['exams', '我的考试'], ['myclasses', '我的班级']],
   student: [['home', '我的试卷'], ['wrong', '错题本'], ['bind', '家长绑定']],
@@ -60,6 +66,9 @@ function drawNav(active) {
   $('#nav').innerHTML = `<div class="brand"><svg width="22" height="22" viewBox="0 0 26 26" aria-hidden="true"><path d="M4 22 L6 15 L18 3 L23 8 L11 20 Z" fill="#cf361d"/><path d="M4 22 L6 15 L11 20 Z" fill="#fff"/></svg>红笔阅卷</div>
     <div class="sect">${ROLE_NAME[ME.role]}</div>
     ${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
+    ${ME.role === 'super' && ACT ? `<div class="sect act">代管学校<b>${esc(ACT.name)}</b></div>
+      ${NAV.admin.filter(([k]) => k !== 'usage').map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
+      <a href="javascript:void 0" id="leaveact" class="small">↩ 退出代管</a>` : ''}
     <a href="#/account" class="${active === 'account' ? 'on' : ''}">账号设置</a>
     <div class="foot">${ME.role === 'teacher' || ME.role === 'admin' ? (CFG?.ai ? `批改模型：<b>${esc((CFG.models.grade || []).join(' → '))}</b>` : '<b>离线模式</b>：未配置大模型') : ''}</div>
     <div class="who"><b>${esc(ME.name)}</b>${esc(ME.school_name || ROLE_NAME[ME.role])}${ME.class_name ? ' · ' + esc(ME.class_name) : ''}</div>`;
@@ -73,9 +82,16 @@ async function route() {
   main.onclick = null;
   const parts = (location.hash.replace(/^#\/?/, '') || DEFAULT[ME.role]).split('/');
   const r = ROUTES[parts[0]];
-  if (!r || !r.roles.includes(ME.role)) { location.hash = '#/' + DEFAULT[ME.role]; return; }
+  if (!r || !(r.roles.includes(ME.role) || (ROLE() === 'admin' && r.roles.includes('admin')))) { location.hash = '#/' + DEFAULT[ME.role]; return; }
   drawNav(r.navKey);
+  const la = $('#leaveact'); if (la) la.onclick = () => { setAct(null); location.hash = '#/schools'; route(); };
   try { await r.render(parts.slice(1)); } catch (e) { main.innerHTML = `<div class="empty"><b>出错了</b>${esc(e.message)}</div>`; }
+  if (ME.role === 'super' && ACT && !r.roles.includes('super')) {
+    const bar = document.createElement('div'); bar.className = 'actbar';
+    bar.innerHTML = `<span>你正在以平台管理员身份代管 <b>${esc(ACT.name)}</b>，拥有该校管理员的全部权限，操作会记入操作日志。</span><button class="btn ghost sm" style="margin-left:auto">退出代管</button>`;
+    $('button', bar).onclick = () => { setAct(null); location.hash = '#/schools'; };
+    main.prepend(bar);
+  }
 }
 addEventListener('hashchange', () => ME && route());
 
@@ -84,6 +100,8 @@ async function boot() {
   try {
     [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config').then(r => r.json())]);
   } catch { return; }
+  if (ME.role !== 'super') setAct(null);
+  if (CFG.site_name) document.title = CFG.site_name;
   route();
 }
 

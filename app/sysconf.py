@@ -1,0 +1,159 @@
+"""系统级配置与操作日志。
+
+- 系统设置（站点名、注册开关、登录有效期）和模型配置存在 settings 表里，平台管理员在网页上修改。
+- 模型 API Key 用 Fernet（AES）加密后入库。加密密钥取环境变量 SECRET_KEY；没有设置时自动生成，
+  保存在数据目录的 secret.key 里（备份数据库时要一起备份这个文件，否则已保存的密钥无法解密）。
+- 操作日志 audit_logs 记录登录、开通/停用学校、账号变更、模型和系统配置修改等关键操作。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import threading
+
+from . import db
+
+log = logging.getLogger("hongbi.sysconf")
+
+SYSTEM_DEFAULTS = {
+    "site_name": "红笔 AI 阅卷",
+    "allow_register_teacher": True,
+    "allow_register_student": True,
+    "allow_register_parent": True,
+    "session_days": 14,
+    "notice": "",                      # 登录页公告，可留空
+}
+
+_cache: dict[str, object] = {}
+_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- settings 表
+def get(key: str, default=None):
+    with _lock:
+        if key in _cache:
+            return _cache[key]
+    row = db.one("SELECT value FROM settings WHERE key=?", key)
+    val = json.loads(row["value"]) if row else default
+    with _lock:
+        _cache[key] = val
+    return val
+
+
+def put(key: str, value, user_id: int | None = None) -> None:
+    db.run("INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?,?,?,?) "
+           "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+           key, json.dumps(value, ensure_ascii=False), db.now(), user_id)
+    with _lock:
+        _cache[key] = value
+
+
+def clear_cache() -> None:
+    with _lock:
+        _cache.clear()
+
+
+def system() -> dict:
+    return {**SYSTEM_DEFAULTS, **(get("system") or {})}
+
+
+def update_system(changes: dict, user_id: int) -> dict:
+    cur = system()
+    for k, v in changes.items():
+        if k not in SYSTEM_DEFAULTS:
+            continue
+        d = SYSTEM_DEFAULTS[k]
+        if isinstance(d, bool):
+            v = v in (True, 1, "1", "true", "on", "yes")
+        elif isinstance(d, int):
+            v = int(v)
+            if k == "session_days" and not 1 <= v <= 90:
+                raise ValueError("登录有效期请设为 1~90 天")
+        else:
+            v = str(v).strip()[:200 if k == "site_name" else 500]
+        cur[k] = v
+    if not cur["site_name"]:
+        raise ValueError("站点名称不能为空")
+    put("system", cur, user_id)
+    return cur
+
+
+# ---------------------------------------------------------------- 密钥加密
+_fernet = None
+
+
+def _cipher():
+    global _fernet
+    if _fernet is None:
+        from cryptography.fernet import Fernet
+        raw = os.getenv("SECRET_KEY", "").strip()
+        if not raw:
+            path = db.data_path("secret.key")
+            if not path.exists():
+                path.write_text(Fernet.generate_key().decode())
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            raw = path.read_text().strip()
+        try:
+            _fernet = Fernet(raw.encode())
+        except ValueError:   # 任意字符串作为口令：派生成 Fernet 密钥
+            _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()))
+    return _fernet
+
+
+def encrypt(text: str) -> str:
+    return "enc:" + _cipher().encrypt(text.encode()).decode() if text else ""
+
+
+def decrypt(text: str) -> str:
+    if not text or not text.startswith("enc:"):
+        return text or ""
+    try:
+        return _cipher().decrypt(text[4:].encode()).decode()
+    except Exception:   # 密钥文件丢失或被更换
+        log.error("模型 API Key 无法解密：SECRET_KEY 或 secret.key 与保存时不一致")
+        return ""
+
+
+def mask(key: str) -> str:
+    if not key:
+        return ""
+    if key.startswith("${"):
+        return key                       # 环境变量引用，原样显示
+    return (key[:4] + "…" + key[-4:]) if len(key) > 12 else "已设置"
+
+
+# ---------------------------------------------------------------- 操作日志
+ACTIONS = {
+    "login": "登录", "login_failed": "登录失败", "password_change": "修改密码", "register": "注册",
+    "school_create": "开通学校", "school_update": "修改学校", "school_admin_add": "添加学校管理员",
+    "user_update": "修改账号", "user_password_reset": "重置密码", "super_create": "新增平台管理员",
+    "model_save": "保存模型", "model_delete": "删除模型", "routes_save": "修改任务路由", "models_import": "导入模型配置",
+    "system_update": "修改系统设置", "demo_create": "生成演示学校",
+    "class_delete": "删除班级", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
+    "exam_delete": "删除考试", "school_enter": "进入学校管理",
+}
+
+
+def audit(request_or_user, action: str, target: str = "", detail: str = "", school_id: int | None = None, ok: bool = True) -> None:
+    """记录一条操作日志。第一个参数可以是 Request（取当前用户和 IP）或用户 dict。失败不影响业务。"""
+    try:
+        u, ip = request_or_user, ""
+        if hasattr(request_or_user, "state"):
+            req = request_or_user
+            u = getattr(req.state, "real_user", None) or getattr(req.state, "user", None) or {}
+            ip = req.headers.get("x-forwarded-for", "").split(",")[0].strip() or (req.client.host if req.client else "")
+            if school_id is None:
+                cur = getattr(req.state, "user", None) or {}
+                school_id = cur.get("school_id")
+        u = u or {}
+        db.insert("audit_logs", ts=db.now(), user_id=u.get("id"), user_name=u.get("name", ""), role=u.get("role", ""),
+                  school_id=school_id if school_id is not None else u.get("school_id"),
+                  action=action, target=str(target)[:200], detail=str(detail)[:1000], ip=ip, ok=1 if ok else 0)
+    except Exception as e:  # pragma: no cover
+        log.warning("操作日志写入失败：%s", e)

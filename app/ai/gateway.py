@@ -131,7 +131,15 @@ class Gateway:
 
     @classmethod
     def load(cls) -> "Gateway":
-        path = Path(os.getenv("MODELS_FILE", str(ROOT / "models.json")))
+        stored = stored_config()
+        if stored is not None:
+            try:
+                g = cls.from_dict(runtime_config(stored), "网页配置")
+                log.info("模型配置：网页配置（%d 个模型）", len(g.models))
+                return g
+            except (TypeError, ValueError) as e:
+                log.error("网页保存的模型配置无法使用：%s，改用 models.json / 环境变量", e)
+        path = models_file()
         if path.is_file():
             try:
                 g = cls.from_dict(json.loads(path.read_text(encoding="utf-8")), str(path))
@@ -273,6 +281,52 @@ def _record(task: str, name: str, cfg: ModelConfig, ok: bool, t0: float, tin: in
                   cost=round(cost, 6), error=error[:500])
     except Exception as e:  # noqa: BLE001  统计失败不影响批改
         log.debug("record llm call failed: %s", e)
+
+
+# ---------------------------------------------------------------- 网页配置（保存在数据库 settings 表）
+CONFIG_FIELDS = ("provider", "model", "api_key", "base_url", "vision", "json_mode", "timeout", "max_tokens", "temperature",
+                 "api_version", "price_in", "price_out", "response_path", "enabled", "note")
+
+
+def models_file() -> Path:
+    return Path(os.getenv("MODELS_FILE", str(ROOT / "models.json")))
+
+
+def stored_config() -> dict | None:
+    """网页上保存的模型配置；还没保存过时返回 None（继续使用 models.json 或环境变量）。"""
+    from ..config import settings
+    if not (settings.data_dir / "hongbi.db").exists():
+        return None
+    from .. import sysconf
+    data = sysconf.get("models")
+    return data if isinstance(data, dict) and isinstance(data.get("models"), dict) else None
+
+
+def runtime_config(stored: dict) -> dict:
+    """解密 API Key，得到可交给 Gateway.from_dict 的配置。"""
+    from .. import sysconf
+    models = {}
+    for name, m in stored.get("models", {}).items():
+        m = dict(m)
+        m["api_key"] = sysconf.decrypt(m.get("api_key", ""))
+        m.pop("note", None)
+        models[name] = m
+    return {"models": models, "routes": stored.get("routes") or {}}
+
+
+def current_raw_config() -> dict:
+    """当前生效的配置（来自 models.json 或环境变量，密钥为明文或 ${ENV} 引用），用于导入网页配置。"""
+    path = models_file()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return {"models": data.get("models") or {}, "routes": {t: (lambda r: [r] if isinstance(r, str) else list(r or []))(
+                (data.get("routes") or {}).get(t, data.get("default"))) for t in TASKS}}
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    g = Gateway.from_env()
+    return {"models": {n: {f: getattr(c, f) for f in CONFIG_FIELDS if hasattr(c, f)} for n, c in g.models.items()},
+            "routes": dict(g.routes)}
 
 
 gateway = Gateway.load()

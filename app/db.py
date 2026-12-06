@@ -127,6 +127,14 @@ CREATE TABLE IF NOT EXISTS llm_calls (
   latency_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cost REAL, error TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER, token_version INTEGER, created_at REAL, expires_at REAL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at REAL, updated_by INTEGER);
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL,
+  user_id INTEGER, user_name TEXT, role TEXT,       -- 操作人（平台管理员代管学校时记录真实身份）
+  school_id INTEGER,                                 -- 操作涉及的学校
+  action TEXT, target TEXT, detail TEXT, ip TEXT, ok INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_items_sub ON items(submission_id);
 CREATE INDEX IF NOT EXISTS idx_sub_exam ON submissions(exam_id);
 CREATE INDEX IF NOT EXISTS idx_sub_student ON submissions(student_id);

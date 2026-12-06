@@ -24,6 +24,7 @@ form{display:flex;flex-direction:column;gap:12px}
 .demo{background:var(--paper);border:1px dashed var(--line);border-radius:10px;padding:10px 12px;font-size:13px}
 .demo button{border:0;background:#eceae5;border-radius:6px;padding:3px 8px;margin:3px 4px 0 0;font-size:12px;cursor:pointer}
 @media(max-width:820px){body{grid-template-columns:1fr}.hero{padding:24px}.roles{display:none}}
+.notice{background:#fff7e6;border:1px solid #f3dca8;border-radius:10px;padding:10px 12px;font-size:14px;margin-bottom:12px;white-space:pre-wrap}
 </style>
 </head>
 <body>
@@ -44,6 +45,7 @@ form{display:flex;flex-direction:column;gap:12px}
     <button type="button" data-t="student" aria-selected="false">学生注册</button>
     <button type="button" data-t="parent" aria-selected="false">家长注册</button>
   </div>
+  <div class="notice" id="notice" hidden></div>
   <form id="f"></form>
   <div class="err" id="err" role="alert"></div>
   <div class="demo" id="demo" hidden></div>
@@ -85,6 +87,9 @@ $('#f').onsubmit = async e => {
 };
 draw();
 fetch('/api/config').then(r => r.json()).then(c => {
+  if (c.site_name) { document.title = c.site_name; const h = $('.hero h1'); h.lastChild.textContent = c.site_name; }
+  if (c.notice) { $('#notice').hidden = false; $('#notice').textContent = c.notice; }
+  Object.entries(c.register || {}).forEach(([r, on]) => { if (!on) { const b = $(`.tabs button[data-t="${r}"]`); b && b.remove(); } });
   if (!c.demo) return;
   const acc = [['学校管理员', 'demo_admin'], ['教师', 'demo_teacher'], ['学生', 's202602'], ['家长（两个孩子）', 'demo_parent']];
   $('#demo').hidden = false;

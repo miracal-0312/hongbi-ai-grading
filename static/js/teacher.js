@@ -4,9 +4,9 @@ async function renderExams() {
   const exams = await api('/api/exams');
   const isT = ME.role === 'teacher';
   main.innerHTML = `<div class="head"><h1>${isT ? '我的考试' : '全校考试'}</h1>${isT ? '<button class="btn red" id="new">＋ 新建考试</button>' : '<span class="small muted">学校管理员可查看本校所有考试的批改结果和成绩分析（只读）</span>'}</div>
-    ${exams.length ? `<div class="examcards">${exams.map(e => `<a class="examcard" href="#/exam/${e.id}/${e.nsub || ME.role === 'admin' || e.owner_id !== ME.id ? 'subs' : 'key'}">
+    ${exams.length ? `<div class="examcards">${exams.map(e => `<a class="examcard" href="#/exam/${e.id}/${e.nsub || ROLE() === 'admin' || e.owner_id !== ME.id ? 'subs' : 'key'}">
       <div class="row"><span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span><span class="pill">${esc(e.subject)}</span>${e.status === 'building' ? '<span class="pill warn">处理中</span>' : ''}</div>
-      <h3>${esc(e.title)}</h3><div class="small muted">${esc((e.class_names || []).join('、'))}${ME.role === 'admin' || e.owner_id !== ME.id ? ' · ' + esc(e.owner_name || '') : ''}</div>
+      <h3>${esc(e.title)}</h3><div class="small muted">${esc((e.class_names || []).join('、'))}${ROLE() === 'admin' || e.owner_id !== ME.id ? ' · ' + esc(e.owner_name || '') : ''}</div>
       <div class="stats4"><div><b>${e.nq}</b><span>题目</span></div><div><b>${e.ndone}/${e.nsub}</b><span>已批改</span></div>
       <div><b style="color:${e.nreview ? 'var(--warn)' : 'inherit'}">${e.nreview}</b><span>待复核</span></div><div><b>${e.npub}</b><span>已发布</span></div></div>
       ${e.status_msg ? `<div class="small muted">${esc(e.status_msg)}</div>` : ''}</a>`).join('')}</div>`
@@ -84,7 +84,7 @@ function tabKey(e) {
   QS = JSON.parse(JSON.stringify(e.questions));
   const T = $('#tab');
   T.innerHTML = `<div class="card" style="margin-bottom:14px"><div class="row">
-      <div style="flex:1;min-width:240px"><b>题目、标准答案与解析</b><div class="small muted">${CFG?.solve ? '上传原卷后，AI 会自动识别每道题、解出答案、生成得分点和解析。AI 的答案请老师审核后再批改。' : '当前没有配置解题模型，不能自动解题，请手动填写答案。在“模型设置”里配置后可自动生成。'}</div></div>
+      <div style="flex:1;min-width:240px"><b>题目、标准答案与解析</b><div class="small muted">${CFG?.solve ? '上传原卷后，AI 会自动识别每道题、解出答案、生成得分点和解析。AI 的答案请老师审核后再批改。' : '当前没有配置解题模型，不能自动解题，请手动填写答案。请平台管理员在“模型与厂商”里配置后可自动生成。'}</div></div>
       ${originalUploader(e.kind === 'B' ? (e.pages.length ? '重新上传原卷' : '上传原卷') : '上传原卷让 AI 解题')}
       <button class="btn" id="save">保存</button></div></div>
     ${e.kind === 'B' && !e.pages.length ? `<div class="card empty"><b>先上传原卷</b>“在试卷上作答”需要一份空白原卷（照片或 PDF）作为模板，系统会自动切题。</div>` : ''}

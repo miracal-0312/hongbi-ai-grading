@@ -58,7 +58,7 @@ async def lifespan(app):
     db.conn()
     auth.ensure_super_admin()
     worker.start()
-    g = gw.gateway
+    g = gw.reload()   # 数据库就绪后重新加载，优先使用网页上保存的模型配置
     log.info("模型配置：%s；批改：%s；解题：%s；数据目录：%s", g.source, g.routes.get("grade") or "离线",
              g.routes.get("solve") or "无", settings.data_dir)
     yield

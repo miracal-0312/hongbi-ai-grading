@@ -4,24 +4,36 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, worker
+from .. import auth, db, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
 
 
 async def config(request: Request):
     g = gw.gateway
-    return ok({"ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
+    sc = sysconf.system()
+    return ok({"site_name": sc["site_name"], "notice": sc["notice"],
+               "register": {r: sc[f"allow_register_{r}"] for r in ("teacher", "student", "parent")},
+               "ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
                "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%'"))})
 
 
 async def login(request: Request):
     b = await body(request)
+    name = str(b.get("login", "")).strip()
     try:
-        tok, user = auth.login(b.get("login", ""), b.get("password", ""))
+        tok, user = auth.login(name, b.get("password", ""))
     except PermissionError as e:
+        u = db.one("SELECT * FROM users WHERE login=?", name)
+        sysconf.audit(request if not u else _with_user(request, u), "login_failed", name, str(e), ok=False)
         return auth.err(401, str(e))
+    sysconf.audit(_with_user(request, db.one("SELECT * FROM users WHERE id=?", user["id"])), "login", user["login"])
     return ok({"token": tok, "user": user})
+
+
+def _with_user(request: Request, u: dict) -> Request:
+    request.state.user = u
+    return request
 
 
 async def register(request: Request):
@@ -29,6 +41,8 @@ async def register(request: Request):
     try:
         b = await body(request)
         role = b.get("role")
+        if role in ("teacher", "student", "parent") and not sysconf.system()[f"allow_register_{role}"]:
+            raise ValueError(f"暂未开放{auth.ROLES[role]}自助注册，请联系管理员")
         code = str(b.get("code", "")).strip().upper()
         name = str(b.get("name", "")).strip()
         if role == "teacher":
@@ -66,6 +80,7 @@ async def register(request: Request):
     except ValueError as e:
         return auth.err(400, str(e))
     u = db.one("SELECT * FROM users WHERE id=?", uid)
+    sysconf.audit(_with_user(request, u), "register", u["login"], auth.ROLES[u["role"]])
     return ok({"token": auth.issue_token(u), "user": auth.public_user(u)})
 
 
@@ -89,6 +104,7 @@ async def change_password(request: Request):
     auth.validate_password(b.get("new", ""))
     db.update("users", "id=?", (u["id"],), password_hash=auth.hash_password(b["new"]), token_version=u["token_version"] + 1)
     u = db.one("SELECT * FROM users WHERE id=?", u["id"])
+    sysconf.audit(request, "password_change", u["login"])
     return ok({"token": auth.issue_token(u)})   # 其他设备上的登录失效
 
 

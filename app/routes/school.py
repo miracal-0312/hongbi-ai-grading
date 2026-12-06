@@ -6,7 +6,7 @@ import statistics
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db
+from .. import auth, db, sysconf
 from .common import body, class_students, import_students, me, ok, pint
 
 
@@ -94,6 +94,7 @@ async def classes_delete(request: Request):
         db.run("UPDATE students SET class_id=NULL WHERE class_id=?", c["id"])
         db.run("DELETE FROM class_teachers WHERE class_id=?", c["id"])
         db.run("DELETE FROM classes WHERE id=?", c["id"])
+    sysconf.audit(request, "class_delete", c["name"])
     return ok()
 
 
@@ -142,6 +143,7 @@ async def teachers_patch(request: Request):
                 c = db.one("SELECT id FROM classes WHERE id=? AND school_id=?", int(it.get("class_id", 0)), _sid(request))
                 if c:
                     db.insert("class_teachers", class_id=c["id"], user_id=tid, subject=str(it.get("subject", "")))
+    sysconf.audit(request, "teacher_update", t["name"], ("状态：" + b["status"]) if b.get("status") else "调整任教班级")
     return ok()
 
 
@@ -155,6 +157,7 @@ async def reset_password(request: Request):
     b = await body(request)
     auth.validate_password(b.get("password", ""))
     db.update("users", "id=?", (uid,), password_hash=auth.hash_password(b["password"]), token_version=u["token_version"] + 1)
+    sysconf.audit(request, "user_password_reset", f'{u["name"]}（{u["login"]}）')
     return ok()
 
 
@@ -184,6 +187,7 @@ async def unlink_parent(request: Request):
     if not st:
         raise LookupError("学生不存在")
     db.run("DELETE FROM parent_links WHERE student_id=? AND parent_id=?", st["id"], int(b.get("parent_id", 0)))
+    sysconf.audit(request, "parent_unlink", f'学生 {st["id"]} / 家长 {b.get("parent_id")}')
     return ok()
 
 

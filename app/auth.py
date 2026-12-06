@@ -15,7 +15,7 @@ from functools import wraps
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import db
+from . import db, sysconf
 
 log = logging.getLogger("hongbi.auth")
 
@@ -104,7 +104,7 @@ def login(login_name: str, password: str) -> tuple[str, dict]:
 def issue_token(u: dict) -> str:
     tok = secrets.token_urlsafe(32)
     db.insert("sessions", token=tok, user_id=u["id"], token_version=u["token_version"], created_at=db.now(),
-              expires_at=db.now() + SESSION_DAYS * 86400)
+              expires_at=db.now() + int(sysconf.system().get("session_days") or SESSION_DAYS) * 86400)
     return tok
 
 
@@ -156,8 +156,13 @@ def require(*roles: str):
             u = user_from_token(token_of(request))
             if not u:
                 return err(401, "请先登录")
+            request.state.real_user = u
             if roles and u["role"] not in roles:
-                return err(403, "没有权限")
+                # 平台管理员拥有最高权限：带上 X-School 头即可以该校管理员的身份使用学校管理员的所有接口
+                acting = acting_admin(u, request) if "admin" in roles else None
+                if not acting:
+                    return err(403, "没有权限")
+                u = acting
             request.state.user = u
             try:
                 return await fn(request)
@@ -169,6 +174,20 @@ def require(*roles: str):
                 return err(400, str(e))
         return wrapper
     return deco
+
+
+def acting_admin(u: dict, request: Request) -> dict | None:
+    """平台管理员代管学校：返回一个以该校管理员身份行事的用户副本（id、姓名仍是平台管理员本人）。"""
+    if u["role"] != "super":
+        return None
+    raw = request.headers.get("x-school") or request.query_params.get("school")
+    try:
+        sid = int(raw or 0)
+    except ValueError:
+        return None
+    if not sid or not db.one("SELECT id FROM schools WHERE id=?", sid):
+        return None
+    return {**u, "role": "admin", "school_id": sid, "acting_super": True}
 
 
 # ---------------------------------------------------------------- 数据范围
