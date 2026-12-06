@@ -95,10 +95,18 @@ def test_admin_reads_but_cannot_create_exams(srv, world):
 
 def test_co_teacher_is_read_only(srv, world):
     eid = world["exams"][0]["id"]
-    s, d = call(srv, "GET", f"/api/exams/{eid}", None, world["T2"])
-    assert s == 200 and d["can_edit"] is False
+    # T2（物理科任，非班主任）不可查看同班数学老师的考试
+    assert call(srv, "GET", f"/api/exams/{eid}", None, world["T2"])[0] == 403
     assert call(srv, "PATCH", f"/api/exams/{eid}", {"title": "x"}, world["T2"])[0] == 403
     assert call(srv, "GET", f"/api/exams/{eid}", None, world["T"])[1]["can_edit"] is True
+    # 班主任 T（数学+班主任）查看同班物理老师 T2 创建的考试时为只读（全科可见）
+    cid = call(srv, "GET", "/api/teacher/classes", None, world["T"])[1][0]["id"]
+    s, pe = call(srv, "POST", "/api/exams", {"title": "高三物理测验", "subject": "物理", "kind": "A", "class_ids": [cid]}, world["T2"])
+    assert s == 200
+    s, d = call(srv, "GET", f"/api/exams/{pe['id']}", None, world["T"])
+    assert s == 200 and d["can_edit"] is False
+    assert call(srv, "PATCH", f"/api/exams/{pe['id']}", {"title": "改名"}, world["T"])[0] == 403
+    call(srv, "DELETE", f"/api/exams/{pe['id']}", None, world["T2"])
 
 
 def test_student_sees_only_own_published(srv, world):
@@ -140,7 +148,10 @@ def test_invite_flows(srv, world):
     NT = d["token"]
     assert call(srv, "GET", "/api/exams", None, NT)[1] == []
     assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "化学"}, NT)[0] == 200
-    assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 2
+    assert call(srv, "GET", "/api/exams", None, NT)[1] == []               # 化学科任看不到数学考试
+    assert call(srv, "POST", f"/api/teacher/classes/{cls['id']}/leave", None, NT)[0] == 200
+    assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "数学"}, NT)[0] == 200
+    assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 2          # 同科数学老师可只读看到本班数学考试
 
 
 def test_password_change_invalidates_old_token(srv, world):
@@ -518,12 +529,18 @@ def test_exam_edit_split_and_sheet_checks(srv, world):
 def test_teacher_class_maintenance(srv, world):
     A = world["A"]
     s, d = call(srv, "POST", "/api/school/teachers", {"login": "t_cls", "password": "123456", "name": "孙老师"}, A)
+    tid = d["id"]
     TT = call(srv, "POST", "/api/auth/login", {"login": "t_cls", "password": "123456"})[1]["token"]
     cid = _cls(srv, A, "教师维护班")
     code = [c for c in call(srv, "GET", "/api/school/classes", None, A)[1] if c["id"] == cid][0]["invite_code"]
     call(srv, "POST", "/api/teacher/classes/join", {"code": code, "subject": "数学"}, TT)
-    call(srv, "POST", f"/api/classes/{cid}/students/import", {"text": "206601,误导入"}, TT)
+    # 凭邀请码加入默认为科任老师，不能导入或修改名单
+    assert call(srv, "POST", f"/api/classes/{cid}/students/import", {"text": "206601,误导入"}, TT)[0] == 403
+    # 管理员设为班主任后可管理名单
+    assert call(srv, "PATCH", f"/api/school/classes/{cid}", {"head_teacher_id": tid}, A)[0] == 200
+    assert call(srv, "POST", f"/api/classes/{cid}/students/import", {"text": "206601,误导入"}, TT)[0] == 200
     st = [x for x in call(srv, "GET", f"/api/classes/{cid}", None, TT)[1]["students"] if x["student_no"] == "206601"][0]
+    assert st["bind_code"]
     assert call(srv, "PATCH", f"/api/classes/{cid}/students/{st['id']}", {"name": "改名后"}, TT)[0] == 200
     assert call(srv, "DELETE", f"/api/classes/{cid}/students/{st['id']}", None, TT)[0] == 200
     # 无名单时下载“每人一份”答题卡给出明确提示
@@ -534,8 +551,77 @@ def test_teacher_class_maintenance(srv, world):
         assert False, "应该报错"
     except urllib.error.HTTPError as e:
         assert e.code == 400 and "名单" in json.loads(e.read())["detail"]
+    # 班主任不能直接退出班级；管理员取消班主任后可退出
+    assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/classes/{cid}", {"head_teacher_id": None}, A)[0] == 200
     assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 200
     assert call(srv, "GET", f"/api/classes/{cid}", None, TT)[0] == 403
+
+
+def test_teacher_multi_role_head_vs_subject_and_joint_exam(srv, world):
+    """同一教师在 A 班为班主任+数学，在 B 班为数学科任：验证唯一班主任、名单/绑定码隔离、学科/全科视图与联考跨班隔离。"""
+    A = world["A"]
+    c1, c2 = _cls(srv, A, "多重身份1班"), _cls(srv, A, "多重身份2班")
+    call(srv, "POST", f"/api/school/classes/{c1}/students/import", {"text": "205101,一班甲"}, A)
+    call(srv, "POST", f"/api/school/classes/{c2}/students/import", {"text": "205201,二班乙"}, A)
+    st1 = call(srv, "GET", "/api/school/students?q=205101", None, A)[1]["rows"][0]
+    st2 = call(srv, "GET", "/api/school/students?q=205201", None, A)[1]["rows"][0]
+
+    # 创建两位教师：tm1（c1 班主任+数学，c2 数学科任）、tp1（c1/c2 物理科任）
+    t1_id = call(srv, "POST", "/api/school/teachers", {
+        "login": "t_multi1", "password": "123456", "name": "周数学",
+        "classes": [{"class_id": c1, "subject": "数学", "is_head": True}, {"class_id": c2, "subject": "数学", "is_head": False}],
+    }, A)[1]["id"]
+    t2_id = call(srv, "POST", "/api/school/teachers", {
+        "login": "t_multi2", "password": "123456", "name": "吴物理",
+        "classes": [{"class_id": c1, "subject": "物理", "is_head": False}, {"class_id": c2, "subject": "物理", "is_head": False}],
+    }, A)[1]["id"]
+    T1 = call(srv, "POST", "/api/auth/login", {"login": "t_multi1", "password": "123456"})[1]["token"]
+    T2 = call(srv, "POST", "/api/auth/login", {"login": "t_multi2", "password": "123456"})[1]["token"]
+
+    # 每班最多 1 位班主任：把 c1 班主任改指给 t2 再改回 t1，确认原班主任被自动替换
+    assert call(srv, "PATCH", f"/api/school/classes/{c1}", {"head_teacher_id": t2_id}, A)[0] == 200
+    c1_info = [x for x in call(srv, "GET", "/api/school/classes", None, A)[1] if x["id"] == c1][0]
+    assert c1_info["head_teacher"]["id"] == t2_id
+    assert sum(1 for x in c1_info["teachers"] if x["is_head"]) == 1
+    assert call(srv, "PATCH", f"/api/school/classes/{c1}", {"head_teacher_id": t1_id}, A)[0] == 200
+
+    # 名单与家长绑定码隔离：T1 在 c1（班主任）可见且可重置，在 c2（科任）看不到且不可重置
+    d1 = call(srv, "GET", f"/api/classes/{c1}", None, T1)[1]
+    d2 = call(srv, "GET", f"/api/classes/{c2}", None, T1)[1]
+    assert d1["can_manage"] is True and d1["is_head"] is True and d1["students"][0]["bind_code"]
+    assert d2["can_manage"] is False and d2["is_head"] is False and d2["students"][0]["bind_code"] == ""
+    assert call(srv, "POST", f"/api/students/{st1['id']}/bind-code/reset", None, T1)[0] == 200
+    assert call(srv, "POST", f"/api/students/{st2['id']}/bind-code/reset", None, T1)[0] == 403
+
+    # 跨班物理联考（T2 出卷，覆盖 c1 + c2）与 c2 单独物理考试
+    pe_joint = call(srv, "POST", "/api/exams", {"title": "物理联考", "subject": "物理", "kind": "A", "class_ids": [c1, c2]}, T2)[1]["id"]
+    pe_c2 = call(srv, "POST", "/api/exams", {"title": "二班物理", "subject": "物理", "kind": "A", "class_ids": [c2]}, T2)[1]["id"]
+    # T1 在 c2 只是数学科任：看不到 c2 物理考试；但在 c1 是班主任：能看到物理联考，且花名册/覆盖范围仅限 c1
+    assert call(srv, "GET", f"/api/exams/{pe_c2}", None, T1)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{pe_joint}", None, T1)[0] == 200
+    roster = call(srv, "GET", f"/api/exams/{pe_joint}/roster", None, T1)[1]
+    assert {r["student_no"] for r in roster} == {"205101"}
+    # 学生学情档案范围：T1 看 c1 学生为全科（scope_subjects=None），看 c2 学生仅数学
+    p1 = call(srv, "GET", f"/api/students/{st1['id']}/profile", None, T1)[1]
+    p2 = call(srv, "GET", f"/api/students/{st2['id']}/profile", None, T1)[1]
+    assert p1["is_head"] is True and p1["scope_subjects"] is None
+    assert p2["is_head"] is False and p2["scope_subjects"] == ["数学"]
+    # 同班同科老师可读：新增 c2 另一位数学老师 T3，可读 T1 在 c2 出的数学考试；空学科老师 T4 不可读
+    me_c2 = call(srv, "POST", "/api/exams", {"title": "二班数学", "subject": "数学", "kind": "A", "class_ids": [c2]}, T1)[1]["id"]
+    call(srv, "POST", "/api/school/teachers", {
+        "login": "t_math_co", "password": "123456", "name": "郑数学",
+        "classes": [{"class_id": c2, "subject": "数学", "is_head": False}],
+    }, A)
+    call(srv, "POST", "/api/school/teachers", {
+        "login": "t_nosubj", "password": "123456", "name": "空学科",
+        "classes": [{"class_id": c2, "subject": "", "is_head": False}],
+    }, A)
+    T3 = call(srv, "POST", "/api/auth/login", {"login": "t_math_co", "password": "123456"})[1]["token"]
+    T4 = call(srv, "POST", "/api/auth/login", {"login": "t_nosubj", "password": "123456"})[1]["token"]
+    assert call(srv, "GET", f"/api/exams/{me_c2}", None, T3)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{pe_c2}", None, T3)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{me_c2}", None, T4)[0] == 403
 
 
 def test_exam_stats_per_class(srv, world):
@@ -546,3 +632,185 @@ def test_exam_stats_per_class(srv, world):
     cid = s["classes"][0]["class_id"]
     s2 = call(srv, "GET", f"/api/exams/{ea['id']}/stats?class_id={cid}", None, T)[1]
     assert s2["class_id"] == cid and s2["count"] <= s["count"]
+
+
+# ---------------------------------------------------------------- v0.7 组织架构与多岗位 RBAC
+def test_v07_school_hierarchy_and_division_grade_subject_lead(srv, world):
+    """验证学部自动推断、校长/学部负责人/年级负责人/备课组长四层隔离及跨年级联考过滤。"""
+    A = world["A"]
+    # 1. 创建跨越高中（高三、高二）与初中（初二）的班级，验证学部自动推断
+    s, c_g3 = call(srv, "POST", "/api/school/classes", {"name": "v07高三A班", "grade": "高三"}, A)
+    s2, c_g2 = call(srv, "POST", "/api/school/classes", {"name": "v07高二A班", "grade": "高二"}, A)
+    s3, c_j2 = call(srv, "POST", "/api/school/classes", {"name": "v07初二A班", "grade": "初二"}, A)
+    s4, c_p5 = call(srv, "POST", "/api/school/classes", {"name": "v07五年级A班", "grade": "五年级"}, A)
+    assert (s, s2, s3, s4) == (200, 200, 200, 200)
+    cls_map = {c["id"]: c for c in call(srv, "GET", "/api/school/classes", None, A)[1]}
+    assert cls_map[c_g3["id"]]["division"] == "高中"
+    assert cls_map[c_g2["id"]]["division"] == "高中"
+    assert cls_map[c_j2["id"]]["division"] == "初中"
+    assert cls_map[c_p5["id"]]["division"] == "小学"
+
+    # 导入各班学生
+    call(srv, "POST", f"/api/school/classes/{c_g3['id']}/students/import", {"text": "207301,高三生"}, A)
+    call(srv, "POST", f"/api/school/classes/{c_g2['id']}/students/import", {"text": "207201,高二生"}, A)
+    call(srv, "POST", f"/api/school/classes/{c_j2['id']}/students/import", {"text": "207101,初二生"}, A)
+    st_g3 = call(srv, "GET", "/api/school/students?q=207301", None, A)[1]["rows"][0]
+    st_j2 = call(srv, "GET", "/api/school/students?q=207101", None, A)[1]["rows"][0]
+
+    # 创建一名普通出卷教师（带高三、高二、初二）并分别创建数学/物理及跨年级联考
+    t_ex_id = call(srv, "POST", "/api/school/teachers", {
+        "login": "v07_ex_t", "password": "123456", "name": "出卷师",
+        "classes": [
+            {"class_id": c_g3["id"], "subject": "数学"},
+            {"class_id": c_g2["id"], "subject": "数学"},
+            {"class_id": c_j2["id"], "subject": "数学"},
+        ],
+    }, A)[1]["id"]
+    TE = call(srv, "POST", "/api/auth/login", {"login": "v07_ex_t", "password": "123456"})[1]["token"]
+    ex_g3_math = call(srv, "POST", "/api/exams", {"title": "v07高三数学", "subject": "数学", "kind": "A", "class_ids": [c_g3["id"]]}, TE)[1]["id"]
+    ex_g3_phys = call(srv, "POST", "/api/exams", {"title": "v07高三物理", "subject": "物理", "kind": "A", "class_ids": [c_g3["id"]]}, TE)[1]["id"]
+    ex_g2_math = call(srv, "POST", "/api/exams", {"title": "v07高二数学", "subject": "数学", "kind": "A", "class_ids": [c_g2["id"]]}, TE)[1]["id"]
+    ex_j2_math = call(srv, "POST", "/api/exams", {"title": "v07初二数学", "subject": "数学", "kind": "A", "class_ids": [c_j2["id"]]}, TE)[1]["id"]
+    ex_joint = call(srv, "POST", "/api/exams", {
+        "title": "v07跨学部年级联考", "subject": "数学", "kind": "A",
+        "class_ids": [c_g3["id"], c_g2["id"], c_j2["id"]],
+    }, TE)[1]["id"]
+
+    # 2. 创建并任命三位负责人（通过教师账号提拔，暂不分配任教班级以测试纯管理视角）
+    div_uid = call(srv, "POST", "/api/school/teachers", {"login": "v07_div_hs", "password": "123456", "name": "高中部主任"}, A)[1]["id"]
+    gr_uid = call(srv, "POST", "/api/school/teachers", {"login": "v07_gr_g3", "password": "123456", "name": "高三年级长"}, A)[1]["id"]
+    sl_uid = call(srv, "POST", "/api/school/teachers", {"login": "v07_sl_g3m", "password": "123456", "name": "高三数学备课组长"}, A)[1]["id"]
+    assert call(srv, "PUT", f"/api/school/staff/{div_uid}/roles", {"roles": [{"role_type": "division_head", "division": "高中"}]}, A)[0] == 200
+    assert call(srv, "PUT", f"/api/school/staff/{gr_uid}/roles", {"roles": [{"role_type": "grade_head", "division": "高中", "grade": "高三"}]}, A)[0] == 200
+    assert call(srv, "PUT", f"/api/school/staff/{sl_uid}/roles", {"roles": [{"role_type": "subject_lead", "division": "高中", "grade": "高三", "subject": "数学"}]}, A)[0] == 200
+
+    DIV = call(srv, "POST", "/api/auth/login", {"login": "v07_div_hs", "password": "123456"})[1]["token"]
+    GR = call(srv, "POST", "/api/auth/login", {"login": "v07_gr_g3", "password": "123456"})[1]["token"]
+    SL = call(srv, "POST", "/api/auth/login", {"login": "v07_sl_g3m", "password": "123456"})[1]["token"]
+
+    # 3. 验证高中部负责人（division_head）
+    ov_div = call(srv, "GET", "/api/school/overview", None, DIV)[1]
+    assert ov_div["school"]["teacher_code"] == "" and ov_div["can_manage_classes"] is True
+    assert call(srv, "POST", "/api/school/teacher-code/reset", {}, DIV)[0] == 403
+    assert call(srv, "GET", "/api/models/usage", None, DIV)[0] == 403
+    # 只能管理高中班级，不可建初中班或修改初中学生
+    assert call(srv, "POST", "/api/school/classes", {"name": "v07高中部自建班", "grade": "高一"}, DIV)[0] == 200
+    assert call(srv, "POST", "/api/school/classes", {"name": "v07越权初中班", "grade": "初一", "division": "初中"}, DIV)[0] == 403
+    assert call(srv, "PATCH", f"/api/school/classes/{c_j2['id']}", {"name": "越权改名"}, DIV)[0] == 403
+    assert call(srv, "PATCH", f"/api/school/students/{st_j2['id']}", {"name": "越权改生"}, DIV)[0] == 403
+    # 可任命本学部下的年级负责人，但不可任命初中或校长/学部负责人
+    assert call(srv, "PUT", f"/api/school/staff/{gr_uid}/roles", {"roles": [{"role_type": "grade_head", "division": "高中", "grade": "高三"}]}, DIV)[0] == 200
+    assert call(srv, "PUT", f"/api/school/staff/{gr_uid}/roles", {"roles": [{"role_type": "grade_head", "division": "初中", "grade": "初二"}]}, DIV)[0] == 403
+    assert call(srv, "PUT", f"/api/school/staff/{gr_uid}/roles", {"roles": [{"role_type": "division_head", "division": "高中"}]}, DIV)[0] == 403
+    assert call(srv, "PUT", f"/api/school/staff/{gr_uid}/roles", {"roles": [{"role_type": "principal"}]}, DIV)[0] == 403
+    # 联考花名册只见高中（高三+高二），不见初二；不可查看初二单考
+    assert call(srv, "GET", f"/api/exams/{ex_j2_math}", None, DIV)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{ex_g3_phys}", None, DIV)[0] == 200
+    div_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, DIV)[1]
+    assert {r["student_no"] for r in div_roster} == {"207301", "207201"}
+
+    # 4. 验证高三年级负责人（grade_head：只读）
+    ov_gr = call(srv, "GET", "/api/school/overview", None, GR)[1]
+    assert ov_gr["can_manage_classes"] is False and ov_gr["school"]["teacher_code"] == ""
+    gr_classes = call(srv, "GET", "/api/school/classes", None, GR)[1]
+    assert all(c["grade"] == "高三" and c["invite_code"] == "" for c in gr_classes)
+    gr_students = call(srv, "GET", "/api/school/students", None, GR)[1]["rows"]
+    assert all(s_["bind_code"] == "" for s_ in gr_students)
+    # 写操作与日志/模型用量一律 403
+    assert call(srv, "POST", "/api/school/classes", {"name": "年级长违规建班", "grade": "高三"}, GR)[0] == 403
+    assert call(srv, "POST", "/api/school/students", {"student_no": "207999", "name": "x", "class_id": c_g3["id"]}, GR)[0] == 403
+    assert call(srv, "PUT", f"/api/school/staff/{sl_uid}/roles", {"roles": []}, GR)[0] == 403
+    assert call(srv, "GET", "/api/school/audit", None, GR)[0] == 403
+    assert call(srv, "GET", "/api/models/usage", None, GR)[0] == 403
+    # 考试视角：看高三全科（数学+物理），不可看高二/初二；联考只见高三生
+    assert call(srv, "GET", f"/api/exams/{ex_g3_math}", None, GR)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{ex_g3_phys}", None, GR)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{ex_g2_math}", None, GR)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{ex_j2_math}", None, GR)[0] == 403
+    gr_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, GR)[1]
+    assert {r["student_no"] for r in gr_roster} == {"207301"}
+    p_gr = call(srv, "GET", f"/api/students/{st_g3['id']}/profile", None, GR)[1]
+    assert p_gr["scope_subjects"] is None and "年级" in p_gr["scope_label"]
+
+    # 5. 验证高三数学备课组长（subject_lead：本年级本学科只读）
+    assert call(srv, "GET", f"/api/exams/{ex_g3_math}", None, SL)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{ex_g3_phys}", None, SL)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{ex_g2_math}", None, SL)[0] == 403
+    sl_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, SL)[1]
+    assert {r["student_no"] for r in sl_roster} == {"207301"}
+    p_sl = call(srv, "GET", f"/api/students/{st_g3['id']}/profile", None, SL)[1]
+    assert p_sl["scope_subjects"] == ["数学"]
+    assert call(srv, "POST", "/api/school/classes", {"name": "组长违规建班", "grade": "高三"}, SL)[0] == 403
+    assert call(srv, "GET", "/api/school/audit", None, SL)[0] == 403
+
+
+def test_v07_leader_concurrent_teaching_and_principal_guard(srv, world):
+    """验证负责人兼任教师（管理∪教学权限并集，可出卷可管理）及学校至少保留 1 名启用的校长保护。"""
+    A = world["A"]
+    c_g3 = _cls(srv, A, "兼任测试高三班", "高三")
+    c_g2 = _cls(srv, A, "兼任测试高二班", "高二")
+    call(srv, "POST", f"/api/school/classes/{c_g3}/students/import", {"text": "208301,兼高三生"}, A)
+    call(srv, "POST", f"/api/school/classes/{c_g2}/students/import", {"text": "208201,兼高二生"}, A)
+    st_g2 = call(srv, "GET", "/api/school/students?q=208201", None, A)[1]["rows"][0]
+
+    # 1. 创建一位高二其他学科老师（物理），出高二物理考试
+    tp_id = call(srv, "POST", "/api/school/teachers", {
+        "login": "v07_g2_phys", "password": "123456", "name": "高二物理师",
+        "classes": [{"class_id": c_g2, "subject": "物理"}],
+    }, A)[1]["id"]
+    TP = call(srv, "POST", "/api/auth/login", {"login": "v07_g2_phys", "password": "123456"})[1]["token"]
+    ex_g2_phys = call(srv, "POST", "/api/exams", {"title": "高二物理测试", "subject": "物理", "kind": "A", "class_ids": [c_g2]}, TP)[1]["id"]
+
+    # 2. 创建一位老师任高二数学，同时任命为高三年级负责人（管理高三全科 ∪ 教学高二数学）
+    combo_id = call(srv, "POST", "/api/school/teachers", {
+        "login": "v07_combo", "password": "123456", "name": "高三年级长兼高二数学",
+        "classes": [{"class_id": c_g2, "subject": "数学"}],
+    }, A)[1]["id"]
+    assert call(srv, "PUT", f"/api/school/staff/{combo_id}/roles", {
+        "roles": [{"role_type": "grade_head", "division": "高中", "grade": "高三"}],
+    }, A)[0] == 200
+    COMBO = call(srv, "POST", "/api/auth/login", {"login": "v07_combo", "password": "123456"})[1]["token"]
+    me_combo = call(srv, "GET", "/api/auth/me", None, COMBO)[1]
+    assert me_combo["has_school_panel"] is True and me_combo["can_teach"] is True
+
+    # 可看学校管理概览（高三范围）
+    assert call(srv, "GET", "/api/school/overview", None, COMBO)[0] == 200
+    # 也可作为教师创建、编辑、删除自己的高二数学考试
+    s, my_ex = call(srv, "POST", "/api/exams", {"title": "兼任高二数学考", "subject": "数学", "kind": "A", "class_ids": [c_g2]}, COMBO)
+    assert s == 200
+    assert call(srv, "GET", f"/api/exams/{my_ex['id']}", None, COMBO)[1]["can_edit"] is True
+    assert call(srv, "PATCH", f"/api/exams/{my_ex['id']}", {"title": "兼任高二数学考（改）"}, COMBO)[0] == 200
+    # 看不到高二物理考试（既不在高三管理范围，也不在高二数学任教范围）
+    assert call(srv, "GET", f"/api/exams/{ex_g2_phys}", None, COMBO)[0] == 403
+    # 看高二学生档案仅限数学学科
+    p_g2 = call(srv, "GET", f"/api/students/{st_g2['id']}/profile", None, COMBO)[1]
+    assert p_g2["scope_subjects"] == ["数学"]
+    assert call(srv, "DELETE", f"/api/exams/{my_ex['id']}", None, COMBO)[0] == 200
+
+    # 3. 校长本人开启兼任教师权限（can_teach=True）后也可直接建卷批改；关闭后恢复只读
+    me_a = call(srv, "GET", "/api/auth/me", None, A)[1]
+    assert me_a["can_teach"] is False
+    assert call(srv, "POST", "/api/exams", {"title": "校长未开教学权限", "kind": "A", "class_ids": [c_g3]}, A)[0] == 403
+    assert call(srv, "PUT", f"/api/school/staff/{me_a['id']}/roles", {
+        "roles": [{"role_type": "principal"}], "can_teach": True,
+    }, A)[0] == 200
+    assert call(srv, "PATCH", f"/api/school/teachers/{me_a['id']}", {
+        "classes": [{"class_id": c_g3, "subject": "数学"}],
+    }, A)[0] == 200
+    assert call(srv, "GET", "/api/auth/me", None, A)[1]["can_teach"] is True
+    s, p_ex = call(srv, "POST", "/api/exams", {"title": "校长兼任出卷", "subject": "数学", "kind": "A", "class_ids": [c_g3]}, A)
+    assert s == 200 and call(srv, "GET", f"/api/exams/{p_ex['id']}", None, A)[1]["can_edit"] is True
+    assert call(srv, "DELETE", f"/api/exams/{p_ex['id']}", None, A)[0] == 200
+    # 关闭兼任教师权限，恢复原状
+    assert call(srv, "PUT", f"/api/school/staff/{me_a['id']}/roles", {
+        "roles": [{"role_type": "principal"}], "can_teach": False,
+    }, A)[0] == 200
+    assert call(srv, "POST", "/api/exams", {"title": "关闭后不可建卷", "kind": "A", "class_ids": [c_g3]}, A)[0] == 403
+
+    # 4. 保护：不能撤销唯一启用校长的校长职务
+    s_rm, d_rm = call(srv, "PUT", f"/api/school/staff/{me_a['id']}/roles", {"roles": []}, A)
+    assert s_rm == 400 and "至少" in d_rm["detail"]
+    # 任命第二位校长后可停用或撤销第二位校长，但始终保底至少 1 名
+    assert call(srv, "PUT", f"/api/school/staff/{combo_id}/roles", {"roles": [{"role_type": "principal"}]}, A)[0] == 200
+    assert call(srv, "PUT", f"/api/school/staff/{combo_id}/roles", {"roles": [{"role_type": "grade_head", "division": "高中", "grade": "高三"}]}, A)[0] == 200
+

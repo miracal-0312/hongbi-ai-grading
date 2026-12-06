@@ -142,6 +142,7 @@ ACTIONS = {
     "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "students_import": "导入名单",
     "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生",
     "teacher_create": "新增教师", "exam_transfer": "移交考试", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
+    "staff_roles_update": "调整校内职务",
     "exam_delete": "删除考试", "school_enter": "进入学校管理",
 }
 

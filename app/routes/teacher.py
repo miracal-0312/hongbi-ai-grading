@@ -19,9 +19,9 @@ from .common import body, class_students, import_students, me, ok, pint, save_up
 @auth.require("teacher")
 async def my_classes(request: Request):
     u = me(request)
-    rows = db.q("""SELECT c.*, ct.subject, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
+    rows = db.q("""SELECT c.*, ct.subject, ct.is_head, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL) AS registered
-                   FROM class_teachers ct JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY c.grade, c.name""", u["id"])
+                   FROM class_teachers ct JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY ct.is_head DESC, c.grade, c.name""", u["id"])
     return ok(rows)
 
 
@@ -29,16 +29,19 @@ async def my_classes(request: Request):
 async def leave_class(request: Request):
     u = me(request)
     cid = pint(request)
-    if not db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"]):
+    ct = db.one("SELECT is_head FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"])
+    if not ct:
         raise LookupError("你没有任教这个班级")
+    if ct.get("is_head"):
+        raise ValueError("你是本班班主任，请先联系学校管理员更换或解除班主任后再退出班级")
     db.run("DELETE FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"])
     return ok()
 
 
 @auth.require("teacher", "admin")
 async def class_student_patch(request: Request):
-    """教师修改任教班级学生的姓名（学号、转班仍由学校管理员处理）。"""
-    c = auth.check_class(me(request), pint(request))
+    """班主任或学校管理员修改本班学生姓名（学号、转班仍由学校管理员处理）。"""
+    c = auth.check_class(me(request), pint(request), manage=True)
     st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
     if not st:
         raise LookupError("学生不在这个班级")
@@ -54,8 +57,8 @@ async def class_student_patch(request: Request):
 
 @auth.require("teacher", "admin")
 async def class_student_remove(request: Request):
-    """移出误导入的学生：只允许还没注册账号、也没有答卷的学生；其余情况请学校管理员处理。"""
-    c = auth.check_class(me(request), pint(request))
+    """移出误导入的学生：仅本班班主任或学校管理员可操作；只允许还没注册账号、也没有答卷的学生。"""
+    c = auth.check_class(me(request), pint(request), manage=True)
     st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
     if not st:
         raise LookupError("学生不在这个班级")
@@ -74,26 +77,40 @@ async def join_class(request: Request):
     if not c:
         raise ValueError("班级邀请码不正确（只能加入本校班级）")
     if not db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]):
-        db.insert("class_teachers", class_id=c["id"], user_id=u["id"], subject=str(b.get("subject", "")))
+        db.insert("class_teachers", class_id=c["id"], user_id=u["id"], subject=str(b.get("subject", "")).strip()[:20], is_head=0)
     return ok({"class": c["name"]})
 
 
 @auth.require("teacher", "admin")
 async def class_detail(request: Request):
-    c = auth.check_class(me(request), pint(request))
-    return ok({"class": c, "students": class_students(c["id"])})
+    u = me(request)
+    c = auth.check_class(u, pint(request))
+    can_manage = auth.is_class_manager(u, c["id"])
+    ct = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]) if (not u.get("acting_super") and u["role"] in ("teacher", "admin")) else None
+    students = class_students(c["id"])
+    if not can_manage:
+        for s in students:
+            s["bind_code"] = ""
+    return ok({"class": c, "students": students, "can_manage": can_manage,
+               "is_head": bool(ct and ct.get("is_head")), "subject": (ct["subject"] if ct else "")})
 
 
 @auth.require("teacher")
 async def class_import(request: Request):
-    c = auth.check_class(me(request), pint(request))
+    c = auth.check_class(me(request), pint(request), manage=True)
     b = await body(request)
     return ok(import_students(c["school_id"], c["id"], b.get("text", "")))
 
 
 @auth.require("teacher", "admin")
 async def reset_bind_code(request: Request):
-    st = auth.check_student(me(request), pint(request))
+    u = me(request)
+    st = auth.check_student(u, pint(request))
+    if not st.get("class_id"):
+        if not auth.staff_capabilities(u)["is_principal"]:
+            raise PermissionError("只有本班班主任或学校管理员可以重置家长绑定码")
+    else:
+        auth.check_class(u, st["class_id"], manage=True)
     db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
     return ok()
 
@@ -102,34 +119,36 @@ async def reset_bind_code(request: Request):
 async def student_profile(request: Request):
     u = me(request)
     st = auth.check_student(u, pint(request))
-    return ok(stats.student_profile(st["id"], published_only=u["role"] in ("student", "parent")))
+    scope = auth.student_profile_scope(u, st)
+    prof = stats.student_profile(st["id"], published_only=scope["published_only"],
+                                 subjects=scope["subjects"], owner_id=scope["owner_id"])
+    prof["is_head"] = scope["is_head"]
+    prof["scope_label"] = scope.get("scope_label", "")
+    return ok(prof)
 
 
 # ---------------------------------------------------------------- 考试
-def _exam_scope(u: dict) -> tuple[str, list]:
-    if u["role"] == "admin":
-        return "e.school_id=?", [u["school_id"]]
-    cids = auth.teacher_class_ids(u["id"])
-    conds = ["e.owner_id=?"] + ["EXISTS (SELECT 1 FROM json_each(e.class_ids) j WHERE j.value=?)" for _ in cids]
-    return f"e.school_id=? AND ({' OR '.join(conds)})", [u["school_id"], u["id"], *cids]
-
-
 @auth.require("teacher", "admin")
 async def exams_list(request: Request):
-    where, args = _exam_scope(me(request))
-    rows = db.q(f"""SELECT e.id, e.title, e.subject, e.kind, e.rule, e.status, e.status_msg, e.created_at, e.class_ids, e.owner_id,
-                    u.name AS owner_name,
-                    (SELECT COUNT(*) FROM questions q WHERE q.exam_id=e.id) AS nq,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done') AS ndone,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='error') AS nerr,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.needs_review=1 AND s.status='done') AS nreview,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.published=1) AS npub
-                    FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE {where} ORDER BY e.id DESC""", *args)
-    names = {c["id"]: c["name"] for c in db.q("SELECT id, name FROM classes WHERE school_id=?", me(request)["school_id"])}
+    u = me(request)
+    rows = db.q("""SELECT e.id, e.school_id, e.title, e.subject, e.kind, e.rule, e.status, e.status_msg, e.created_at, e.class_ids, e.owner_id,
+                   u.name AS owner_name,
+                   (SELECT COUNT(*) FROM questions q WHERE q.exam_id=e.id) AS nq,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done') AS ndone,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='error') AS nerr,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.needs_review=1 AND s.status='done') AS nreview,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.published=1) AS npub
+                   FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE e.school_id=? ORDER BY e.id DESC""", u["school_id"])
+    names = {c["id"]: c["name"] for c in db.q("SELECT id, name FROM classes WHERE school_id=?", u["school_id"])}
+    out = []
     for r in rows:
-        r["class_names"] = [names.get(c, "已删除的班级") for c in r["class_ids"] or []]
-    return ok(rows)
+        allowed = auth.exam_visible_class_ids(u, r)
+        if allowed is not None and not allowed:
+            continue
+        r["class_names"] = [names.get(c, "已删除的班级") for c in (r["class_ids"] or []) if allowed is None or c in allowed]
+        out.append(r)
+    return ok(out)
 
 
 @auth.require("teacher")
@@ -156,7 +175,7 @@ async def exam_get(request: Request):
     u = me(request)
     e = auth.check_exam(u, pint(request))
     out = pipeline.load_exam(e["id"])
-    out["can_edit"] = u["role"] == "teacher" and e["owner_id"] == u["id"]
+    out["can_edit"] = (not u.get("acting_super")) and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     return ok(out)
 
 
@@ -223,7 +242,7 @@ def exam_students(e: dict) -> list[dict]:
     cids = e["class_ids"] or []
     if not cids:
         return []
-    return db.q(f"""SELECT s.id, s.student_no, s.name, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
+    return db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                     WHERE s.class_id IN ({','.join('?' * len(cids))}) ORDER BY c.name, s.student_no""", *cids)
 
 
@@ -249,7 +268,14 @@ async def sheet_pdf(request: Request):
 
 @auth.require("teacher", "admin")
 async def exam_roster(request: Request):
-    return ok(exam_students(auth.check_exam(me(request), pint(request))))
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    allowed = auth.exam_visible_class_ids(u, e)
+    rows = exam_students(e)
+    if allowed is not None:
+        allow_set = set(allowed)
+        rows = [r for r in rows if r["class_id"] in allow_set]
+    return ok(rows)
 
 
 # ---------------------------------------------------------------- 答卷
@@ -285,11 +311,16 @@ async def submissions_upload(request: Request):
 
 @auth.require("teacher", "admin")
 async def submissions_list(request: Request):
-    e = auth.check_exam(me(request), pint(request))
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    allowed = auth.exam_visible_class_ids(u, e)
     rows = db.q("""SELECT s.id, s.source_name, s.status, s.status_msg, s.total, s.max_total, s.needs_review, s.published,
                    s.identify, s.issues, s.student_id, s.created_at, st.name, st.student_no, st.class_id, c.name AS class_name
                    FROM submissions s LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
                    WHERE s.exam_id=? ORDER BY s.id""", e["id"])
+    if allowed is not None:
+        allow_set = set(allowed)
+        rows = [r for r in rows if r["class_id"] in allow_set]
     latest = {}
     for r in rows:
         if r["student_id"]:
@@ -306,17 +337,24 @@ async def submissions_list(request: Request):
 
 @auth.require("teacher", "admin")
 async def exam_coverage(request: Request):
-    """应交 / 实交 / 缺考 / 重复：按本场考试适用班级的名单对照。"""
-    e = auth.check_exam(me(request), pint(request))
+    """应交 / 实交 / 缺考 / 重复：按当前用户可见班级的名单对照。"""
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    allowed = auth.exam_visible_class_ids(u, e)
     roster = exam_students(e)
+    if allowed is not None:
+        allow_set = set(allowed)
+        roster = [st for st in roster if st["class_id"] in allow_set]
+    roster_ids = {st["id"] for st in roster}
     subs = db.q("SELECT id, student_id FROM submissions WHERE exam_id=? AND student_id IS NOT NULL ORDER BY id", e["id"])
     got: dict = {}
     for x in subs:
-        got.setdefault(x["student_id"], []).append(x["id"])
+        if allowed is None or x["student_id"] in roster_ids:
+            got.setdefault(x["student_id"], []).append(x["id"])
     missing = [st for st in roster if st["id"] not in got]
     dups = [{"student": next((st for st in roster if st["id"] == k), {"id": k, "name": "?"}), "ids": v} for k, v in got.items() if len(v) > 1]
-    unknown = db.one("SELECT COUNT(*) AS n FROM submissions WHERE exam_id=? AND student_id IS NULL AND status='done'", e["id"])["n"]
-    return ok({"expected": len(roster), "submitted": len([k for k in got if any(st["id"] == k for st in roster)]),
+    unknown = 0 if allowed is not None else db.one("SELECT COUNT(*) AS n FROM submissions WHERE exam_id=? AND student_id IS NULL AND status='done'", e["id"])["n"]
+    return ok({"expected": len(roster), "submitted": len([k for k in got if k in roster_ids]),
                "missing": missing, "duplicates": dups, "unidentified": unknown})
 
 
@@ -340,7 +378,7 @@ async def submission_get(request: Request):
     u = me(request)
     sub = auth.check_submission_view(u, pint(request))
     p = submission_payload(sub["id"], for_family=u["role"] in ("student", "parent"))
-    p["can_edit"] = u["role"] == "teacher" and p["exam"]["owner_id"] == u["id"]
+    p["can_edit"] = (not u.get("acting_super")) and p["exam"]["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     return ok(p)
 
 
@@ -470,17 +508,25 @@ async def submission_pdf(request: Request):
 
 @auth.require("teacher", "admin")
 async def exam_stats(request: Request):
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    allowed = auth.exam_visible_class_ids(u, e)
     cid = request.query_params.get("class_id")
-    return ok(stats.exam_stats(auth.check_exam(me(request), pint(request))["id"], int(cid) if cid else None))
+    return ok(stats.exam_stats(e["id"], int(cid) if cid else None, allowed_class_ids=allowed))
 
 
 @auth.require("teacher", "admin")
 async def exam_csv(request: Request):
-    e = auth.check_exam(me(request), pint(request))
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    allowed = auth.exam_visible_class_ids(u, e)
     qs = db.q("SELECT qno, score FROM questions WHERE exam_id=? ORDER BY sort", e["id"])
-    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no, c.name AS class_name FROM submissions s
+    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no, st.class_id, c.name AS class_name FROM submissions s
                    LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
                    WHERE s.exam_id=? AND s.status='done' ORDER BY st.student_no""", e["id"])
+    if allowed is not None:
+        allow_set = set(allowed)
+        subs = [s for s in subs if s["class_id"] in allow_set]
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["学号", "姓名", "班级", "总分", "满分"] + [f"第{q['qno']}题({q['score']:g})" for q in qs])

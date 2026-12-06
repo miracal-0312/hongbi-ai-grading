@@ -32,8 +32,13 @@ def _is_correct(it: dict) -> bool:
     return bool(it.get("correct")) and (sc >= mx - 1e-6 if mx > 0 else True)
 
 
-def exam_stats(exam_id: int, class_id: int | None = None) -> dict:
+def exam_stats(exam_id: int, class_id: int | None = None, allowed_class_ids: list[int] | None = None) -> dict:
     all_subs = _exam_subs(exam_id)
+    if allowed_class_ids is not None:
+        allow_set = set(allowed_class_ids)
+        all_subs = [r for r in all_subs if r["class_id"] in allow_set]
+        if class_id is not None and class_id not in allow_set:
+            class_id = None
     qs = db.q("SELECT qno, qtype, score, knowledge FROM questions WHERE exam_id=? ORDER BY sort", exam_id)
     # 分班对比（始终基于全部答卷）
     classes = []
@@ -88,14 +93,16 @@ def exam_stats(exam_id: int, class_id: int | None = None) -> dict:
     }
 
 
-def student_profile(student_id: int, published_only: bool = False) -> dict:
+def student_profile(student_id: int, published_only: bool = False, subjects: set[str] | None = None, owner_id: int | None = None) -> dict:
     st = db.one("""SELECT s.id, s.name, s.student_no, s.class_id, c.name AS class_name, sc.name AS school_name FROM students s
                    LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN schools sc ON sc.id=s.school_id WHERE s.id=?""", student_id)
     if not st:
         return {}
     cond = " AND s.published=1" if published_only else ""
-    subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.created_at, e.title, e.subject FROM submissions s
+    subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.created_at, e.title, e.subject, e.owner_id FROM submissions s
                     JOIN exams e ON e.id = s.exam_id WHERE s.student_id=? AND s.status='done'{cond} ORDER BY s.created_at""", student_id)
+    if subjects is not None:
+        subs = [s for s in subs if (s["subject"] or "").strip() in subjects or (owner_id is not None and s["owner_id"] == owner_id)]
     kn = defaultdict(lambda: [0.0, 0.0, 0])
     errs: dict[str, int] = defaultdict(int)
     wrong = []
@@ -123,6 +130,7 @@ def student_profile(student_id: int, published_only: bool = False) -> dict:
         "weak": [k for k in knowledge if k["rate"] < 0.6][:5],
         "error_types": sorted(errs.items(), key=lambda x: -x[1]),
         "wrong": wrong[-50:],
+        "scope_subjects": sorted(subjects) if subjects is not None else None,
     }
 
 

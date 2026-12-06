@@ -435,9 +435,11 @@ async def models_usage(request: Request):
         acting = auth.acting_admin(u, request)
         if acting:
             u = acting
+    elif not auth.staff_capabilities(u)["is_principal"]:
+        raise PermissionError("仅校长或平台管理员可以查看模型用量和费用")
     days = max(1, min(3650, int(request.query_params.get("days") or 30)))
     since = db.now() - 86400 * days
-    cond, args = ("AND school_id=?", [u["school_id"]]) if u["role"] == "admin" else ("", [])
+    cond, args = ("AND school_id=?", [u["school_id"]]) if u["role"] != "super" else ("", [])
     rows = db.q(f"""SELECT model_name, task, COUNT(*) AS calls, SUM(ok) AS ok_calls, AVG(latency_ms) AS avg_ms,
                    SUM(input_tokens) AS tin, SUM(output_tokens) AS tout, SUM(cost) AS cost
                    FROM llm_calls WHERE ts>=? AND task!='test' {cond} GROUP BY model_name, task ORDER BY calls DESC""", since, *args)

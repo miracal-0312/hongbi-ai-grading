@@ -9,6 +9,12 @@ const ROLE = () => (ME && ME.role === 'super' && ACT) ? 'admin' : ME?.role;   //
 function setAct(s) { ACT = s; try { s ? sessionStorage.setItem('hb_act', JSON.stringify(s)) : sessionStorage.removeItem('hb_act'); } catch { } }
 const main = $('#main');
 const ROLE_NAME = { super: '平台管理员', admin: '学校管理员', teacher: '教师', student: '学生', parent: '家长' };
+const STAFF_ROLE_NAME = { principal: '校长', division_head: '学部负责人', grade_head: '年级负责人', subject_lead: '备课组长' };
+const DIVISIONS = ['小学', '初中', '高中'];
+const HAS_SCHOOL = () => !!(ME && (ME.has_school_panel || (ME.role === 'super' && ACT)));
+const CAN_TEACH = () => !!(ME && ME.can_teach && !(ME.role === 'super' && ACT));
+const CAN_MANAGE_SCHOOL = () => !!(ME && (ME.can_manage_school || (ME.role === 'super' && ACT)));
+const CAN_MANAGE_CLASSES = () => !!(ME && (ME.can_manage_classes || (ME.role === 'super' && ACT)));
 
 function toLogin() { try { localStorage.removeItem('hb_auth'); } catch { } location.href = '/login'; }
 
@@ -62,13 +68,53 @@ const NAV = {
 };
 const DEFAULT = { super: 'platform', admin: 'school', teacher: 'exams', student: 'home', parent: 'kids' };
 
+function schoolNavItems() {
+  if (CAN_MANAGE_SCHOOL()) {
+    return [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']];
+  }
+  if (CAN_MANAGE_CLASSES()) {
+    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试'], ['saudit', '操作日志']];
+  }
+  if (ME?.admin_level === 'grade_head') {
+    return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['exams', '年级考试']];
+  }
+  if (ME?.admin_level === 'subject_lead') {
+    return [['school', '学科概览'], ['exams', '学科考试']];
+  }
+  return NAV.admin;
+}
+
+function defaultPage() {
+  if (ME?.role === 'teacher' && ME.has_school_panel) return 'school';
+  return DEFAULT[ME?.role] || 'account';
+}
+
 function drawNav(active) {
+  let links = '';
+  if (ME.role === 'super') {
+    links = `<div class="sect">${ROLE_NAME.super}</div>${NAV.super.map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}`;
+    if (ACT) {
+      links += `<div class="sect act">代管学校<b>${esc(ACT.name)}</b></div>
+        ${schoolNavItems().filter(([k]) => k !== 'usage' && k !== 'saudit').map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
+        <a href="javascript:void 0" id="leaveact" class="small">↩ 退出代管</a>`;
+    }
+  } else if (ME.role === 'admin' || ME.role === 'teacher') {
+    if (ME.has_school_panel) {
+      const sItems = schoolNavItems();
+      links += `<div class="sect">${esc(ME.role_name || ROLE_NAME[ME.role])}</div>${sItems.map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}`;
+      if (ME.can_teach) {
+        links += `<div class="sect">教学工作</div>
+          <a href="#/myclasses" class="${active === 'myclasses' ? 'on' : ''}">我的班级</a>
+          ${sItems.some(([k]) => k === 'exams') ? '' : `<a href="#/exams" class="${active === 'exams' ? 'on' : ''}">我的考试</a>`}`;
+      }
+    } else {
+      links = `<div class="sect">${ROLE_NAME[ME.role]}</div>${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}`;
+    }
+  } else {
+    links = `<div class="sect">${ROLE_NAME[ME.role]}</div>${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}`;
+  }
   $('#nav').innerHTML = `<div class="brand"><svg width="22" height="22" viewBox="0 0 26 26" aria-hidden="true"><path d="M4 22 L6 15 L18 3 L23 8 L11 20 Z" fill="#cf361d"/><path d="M4 22 L6 15 L11 20 Z" fill="#fff"/></svg>红笔阅卷</div>
-    <div class="sect">${ROLE_NAME[ME.role]}</div>
-    ${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
-    ${ME.role === 'super' && ACT ? `<div class="sect act">代管学校<b>${esc(ACT.name)}</b></div>
-      ${NAV.admin.filter(([k]) => k !== 'usage' && k !== 'saudit').map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
-      <a href="javascript:void 0" id="leaveact" class="small">↩ 退出代管</a>` : ''}
+    ${links}
     <a href="#/account" class="${active === 'account' ? 'on' : ''}">账号设置</a>
     <div class="foot">${ME.role === 'teacher' || ME.role === 'admin' ? (CFG?.ai ? `批改模型：<b>${esc((CFG.models.grade || []).join(' → '))}</b>` : '<b>离线模式</b>：未配置大模型') : ''}</div>
     <div class="who"><b>${esc(ME.name)}</b>${esc(ME.school_name || ROLE_NAME[ME.role])}${ME.class_name ? ' · ' + esc(ME.class_name) : ''}</div>`;
@@ -103,10 +149,11 @@ async function route() {
   LEAVE_GUARD = null; CUR_HASH = location.hash;
   clearTimeout(timer);
   main.onclick = null;
-  const parts = (location.hash.replace(/^#\/?/, '').split('?')[0] || DEFAULT[ME.role]).split('/');
+  const parts = (location.hash.replace(/^#\/?/, '').split('?')[0] || defaultPage()).split('/');
   const r = ROUTES[parts[0]];
-  if (!r || !(r.roles.includes(ME.role) || (ROLE() === 'admin' && r.roles.includes('admin')))) { location.hash = '#/' + DEFAULT[ME.role]; return; }
-  drawNav(typeof r.navKey === 'function' ? r.navKey(ROLE()) : r.navKey);
+  const allowed = r && (r.roles.includes(ME.role) || (HAS_SCHOOL() && r.roles.includes('admin')) || (CAN_TEACH() && r.roles.includes('teacher')));
+  if (!allowed) { location.hash = '#/' + defaultPage(); return; }
+  drawNav(typeof r.navKey === 'function' ? r.navKey(HAS_SCHOOL() ? 'admin' : ROLE()) : r.navKey);
   const la = $('#leaveact'); if (la) la.onclick = () => { setAct(null); location.hash = '#/schools'; route(); };
   try { await r.render(parts.slice(1)); } catch (e) { main.innerHTML = `<div class="empty"><b>出错了</b>${esc(e.message)}</div>`; }
   if (ME.role === 'super' && ACT && !r.roles.includes('super')) {

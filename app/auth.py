@@ -20,6 +20,8 @@ from . import db, sysconf
 log = logging.getLogger("hongbi.auth")
 
 ROLES = {"super": "平台管理员", "admin": "学校管理员", "teacher": "教师", "student": "学生", "parent": "家长"}
+DIVISIONS = ("小学", "初中", "高中")
+STAFF_ROLES = {"principal": "校长", "division_head": "学部负责人", "grade_head": "年级负责人", "subject_lead": "备课组长"}
 SESSION_DAYS = 14
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # 去掉容易混淆的 0/O、1/I
 
@@ -62,13 +64,19 @@ def validate_login(login: str) -> str:
     return login
 
 
-def create_user(role: str, login: str, password: str, name: str, school_id: int | None = None, phone: str = "") -> int:
+def create_user(role: str, login: str, password: str, name: str, school_id: int | None = None, phone: str = "",
+                can_teach: bool | None = None, auto_principal: bool = True) -> int:
     validate_password(password)
     login = validate_login(login)
     if not (name or "").strip():
         raise ValueError("请填写姓名")
-    return db.insert("users", role=role, login=login, password_hash=hash_password(password), name=name.strip(),
-                     school_id=school_id, phone=phone, created_at=db.now())
+    teach_flag = 1 if (can_teach if can_teach is not None else role == "teacher") else 0
+    uid = db.insert("users", role=role, login=login, password_hash=hash_password(password), name=name.strip(),
+                    school_id=school_id, phone=phone, can_teach=teach_flag, created_at=db.now())
+    if role == "admin" and school_id and auto_principal:
+        db.insert("staff_roles", school_id=school_id, user_id=uid, role_type="principal",
+                  division="", grade="", subject="", created_at=db.now())
+    return uid
 
 
 def ensure_super_admin() -> None:
@@ -137,6 +145,19 @@ def public_user(u: dict) -> dict:
     if u["school_id"]:
         sch = db.one("SELECT name FROM schools WHERE id=?", u["school_id"])
         out["school_name"] = sch["name"] if sch else ""
+    if u["role"] in ("admin", "teacher"):
+        cap = staff_capabilities(u)
+        out.update(
+            staff_roles=cap["roles"],
+            admin_level=cap["admin_level"],
+            has_school_panel=cap["has_school_panel"],
+            can_manage_school=cap["can_manage_school"],
+            can_manage_classes=cap["can_manage_classes"],
+            manage_divisions=sorted(cap["manage_divisions"]),
+            can_teach=cap["can_teach"],
+        )
+        if cap["admin_level"]:
+            out["role_name"] = STAFF_ROLES.get(cap["admin_level"], out["role_name"])
     if u["role"] == "student":
         st = db.one("SELECT s.*, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id WHERE s.user_id=?", u["id"])
         if st:
@@ -148,6 +169,16 @@ def err(status: int, msg: str) -> JSONResponse:
     return JSONResponse({"detail": msg}, status_code=status)
 
 
+def _role_allowed(u: dict, roles: tuple[str, ...]) -> bool:
+    if not roles or u["role"] in roles:
+        return True
+    if "admin" in roles and u["role"] == "teacher" and staff_capabilities(u)["has_school_panel"]:
+        return True
+    if "teacher" in roles and u["role"] == "admin" and not u.get("acting_super") and staff_capabilities(u)["can_teach"]:
+        return True
+    return False
+
+
 def require(*roles: str):
     """接口装饰器：校验登录和身份，把当前用户放到 request.state.user。"""
     def deco(fn):
@@ -157,8 +188,8 @@ def require(*roles: str):
             if not u:
                 return err(401, "请先登录")
             request.state.real_user = u
-            if roles and u["role"] not in roles:
-                # 平台管理员拥有最高权限：带上 X-School 头即可以该校管理员的身份使用学校管理员的所有接口
+            if not _role_allowed(u, roles):
+                # 平台管理员拥有最高权限：带上 X-School 头即可以该校校长身份使用学校管理员的全部接口
                 acting = acting_admin(u, request) if "admin" in roles else None
                 if not acting:
                     return err(403, "没有权限")
@@ -190,9 +221,212 @@ def acting_admin(u: dict, request: Request) -> dict | None:
     return {**u, "role": "admin", "school_id": sid, "acting_super": True}
 
 
-# ---------------------------------------------------------------- 数据范围
+# ---------------------------------------------------------------- 数据范围（统一多岗位 RBAC）
+def teacher_classes(user_id: int) -> list[dict]:
+    return db.q("SELECT class_id, subject, is_head FROM class_teachers WHERE user_id=?", user_id)
+
+
 def teacher_class_ids(user_id: int) -> list[int]:
-    return [r["class_id"] for r in db.q("SELECT class_id FROM class_teachers WHERE user_id=?", user_id)]
+    return [r["class_id"] for r in teacher_classes(user_id)]
+
+
+def teacher_head_class_ids(user_id: int) -> list[int]:
+    return [r["class_id"] for r in teacher_classes(user_id) if r.get("is_head")]
+
+
+def parse_subjects(raw: str | None) -> set[str]:
+    text = str(raw or "")
+    for sep in ("，", "、", "/", ";", "；"):
+        text = text.replace(sep, ",")
+    return {p.strip() for p in text.split(",") if p.strip()}
+
+
+def user_staff_roles(u: dict) -> list[dict]:
+    if not u or not u.get("school_id"):
+        return []
+    if u.get("acting_super"):
+        return [{"role_type": "principal", "division": "", "grade": "", "subject": ""}]
+    rows = db.q(
+        "SELECT id, role_type, division, grade, subject FROM staff_roles WHERE user_id=? AND school_id=? ORDER BY id",
+        u["id"], u["school_id"],
+    )
+    if not rows and u.get("role") == "admin":
+        return [{"role_type": "principal", "division": "", "grade": "", "subject": ""}]
+    return rows
+
+
+def staff_capabilities(u: dict) -> dict:
+    """统一计算教职工的校内管理层级与教学能力（支持一岗多责与负责人兼任教师）。"""
+    roles = user_staff_roles(u) if u.get("role") in ("admin", "teacher") else []
+    is_principal = bool(u.get("acting_super")) or any(r["role_type"] == "principal" for r in roles)
+    manage_divisions = {r["division"] for r in roles if r["role_type"] == "division_head" and r.get("division")}
+    grade_scopes = [(r.get("division") or "", r.get("grade") or "") for r in roles if r["role_type"] == "grade_head" and r.get("grade")]
+    subject_lead_scopes = [
+        (r.get("division") or "", r.get("grade") or "", r.get("subject") or "")
+        for r in roles if r["role_type"] == "subject_lead" and r.get("subject")
+    ]
+    admin_level = (
+        "principal" if is_principal
+        else "division_head" if manage_divisions
+        else "grade_head" if grade_scopes
+        else "subject_lead" if subject_lead_scopes
+        else ""
+    )
+    can_teach = False if u.get("acting_super") else (
+        u.get("role") == "teacher" or bool(u.get("can_teach"))
+    )
+    return {
+        "roles": roles,
+        "admin_level": admin_level,
+        "is_principal": is_principal,
+        "manage_divisions": manage_divisions,
+        "grade_scopes": grade_scopes,
+        "subject_lead_scopes": subject_lead_scopes,
+        "has_school_panel": bool(admin_level),
+        "can_manage_school": is_principal,
+        "can_manage_classes": is_principal or bool(manage_divisions),
+        "can_teach": can_teach,
+    }
+
+
+def _match_div_grade(c_div: str, c_grade: str, s_div: str, s_grade: str) -> bool:
+    if s_div and c_div != s_div:
+        return False
+    if s_grade and c_grade != s_grade:
+        return False
+    return bool(s_div or s_grade)
+
+
+def admin_manage_class_ids(u: dict) -> list[int] | None:
+    """校内管理写权限覆盖的班级：校长返回 None（全校）；学部负责人返回本学部班级；年级负责人/备课组长返回 []。"""
+    cap = staff_capabilities(u)
+    if cap["is_principal"]:
+        return None
+    if not cap["manage_divisions"]:
+        return []
+    divs = sorted(cap["manage_divisions"])
+    marks = ",".join("?" * len(divs))
+    return [r["id"] for r in db.q(f"SELECT id FROM classes WHERE school_id=? AND division IN ({marks})", u["school_id"], *divs)]
+
+
+def admin_view_class_ids(u: dict) -> list[int] | None:
+    """校内管理全科只读权限覆盖的班级（校长/学部负责人/年级负责人）：校长返回 None（全校）。"""
+    cap = staff_capabilities(u)
+    if cap["is_principal"]:
+        return None
+    if not cap["manage_divisions"] and not cap["grade_scopes"]:
+        return []
+    rows = db.q("SELECT id, division, grade FROM classes WHERE school_id=?", u["school_id"])
+    out = []
+    for c in rows:
+        div, gr = c.get("division") or "", c.get("grade") or ""
+        if div and div in cap["manage_divisions"]:
+            out.append(c["id"])
+        elif any(_match_div_grade(div, gr, sd, sg) for sd, sg in cap["grade_scopes"]):
+            out.append(c["id"])
+    return sorted(set(out))
+
+
+def subject_lead_class_ids(u: dict, subject: str | None = None) -> list[int]:
+    """备课组长覆盖的班级（按学部/年级与可选学科过滤）。"""
+    cap = staff_capabilities(u)
+    if not cap["subject_lead_scopes"]:
+        return []
+    rows = db.q("SELECT id, division, grade FROM classes WHERE school_id=?", u["school_id"])
+    out = []
+    subj = (subject or "").strip()
+    for c in rows:
+        div, gr = c.get("division") or "", c.get("grade") or ""
+        for sd, sg, ss in cap["subject_lead_scopes"]:
+            if not _match_div_grade(div, gr, sd, sg):
+                continue
+            if not subj or subj in parse_subjects(ss):
+                out.append(c["id"])
+                break
+    return sorted(set(out))
+
+
+def school_panel_class_ids(u: dict) -> list[int] | None:
+    """学校管理面板可见的所有班级（校长返回 None；其余返回管理范围 ∪ 备课组长范围）。"""
+    v = admin_view_class_ids(u)
+    if v is None:
+        return None
+    return sorted(set(v) | set(subject_lead_class_ids(u)))
+
+
+def is_class_manager(u: dict, class_id: int) -> bool:
+    """是否有权管理该班学生名单与家长绑定码：校长、该班所在学部负责人、或该班班主任。"""
+    c = db.one("SELECT school_id, division FROM classes WHERE id=?", class_id)
+    if not c or c["school_id"] != u.get("school_id"):
+        return False
+    cap = staff_capabilities(u)
+    if cap["is_principal"]:
+        return True
+    if c.get("division") and c["division"] in cap["manage_divisions"]:
+        return True
+    if not u.get("acting_super") and db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=? AND is_head=1", class_id, u["id"]):
+        return True
+    return False
+
+
+def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
+    """计算当前用户在这场考试中可见的班级 ID 列表（管理范围 ∪ 备课组长 ∪ 班主任 ∪ 科任）。
+
+    返回 None 表示不按班级限制（校长、或考试创建人）；
+    返回非空列表表示只读且仅限这些班级的学生数据；
+    返回空列表表示无权查看这场考试。
+    """
+    if e["school_id"] != u.get("school_id") or u.get("role") not in ("admin", "teacher"):
+        return []
+    cap = staff_capabilities(u)
+    if cap["is_principal"] or (not u.get("acting_super") and e["owner_id"] == u["id"]):
+        return None
+    e_cids = set(e.get("class_ids") or [])
+    e_subj = (e.get("subject") or "").strip()
+    allowed: set[int] = set()
+    # 1. 学部负责人 / 年级负责人：管辖班级全科可见
+    v = admin_view_class_ids(u)
+    if v:
+        allowed.update(e_cids & set(v))
+    # 2. 备课组长：管辖学部/年级内对应学科可见
+    if e_subj and cap["subject_lead_scopes"]:
+        allowed.update(e_cids & set(subject_lead_class_ids(u, e_subj)))
+    # 3. 教学身份：班主任全科可见 / 科任本学科可见
+    if not u.get("acting_super"):
+        for r in teacher_classes(u["id"]):
+            cid = r["class_id"]
+            if cid not in e_cids:
+                continue
+            if r.get("is_head") or (e_subj and e_subj in parse_subjects(r.get("subject"))):
+                allowed.add(cid)
+    return sorted(allowed)
+
+
+def student_profile_scope(u: dict, st: dict) -> dict:
+    """计算查看学生学情档案时的数据过滤范围。"""
+    if u["role"] in ("student", "parent"):
+        return {"published_only": True, "subjects": None, "owner_id": None, "is_head": False, "scope_label": ""}
+    cap = staff_capabilities(u)
+    cid = st.get("class_id")
+    if cap["is_principal"]:
+        return {"published_only": False, "subjects": None, "owner_id": None, "is_head": True, "scope_label": "校长视角 · 全科数据"}
+    v = admin_view_class_ids(u)
+    if v is not None and cid in v:
+        lbl = "学部负责人视角 · 全科数据" if cap["manage_divisions"] else "年级负责人视角 · 全科数据"
+        return {"published_only": False, "subjects": None, "owner_id": None, "is_head": True, "scope_label": lbl}
+    ct = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"]) if not u.get("acting_super") else None
+    if ct and ct.get("is_head"):
+        return {"published_only": False, "subjects": None, "owner_id": None, "is_head": True, "scope_label": "班主任视角 · 全科数据"}
+    subjs: set[str] = set()
+    if ct:
+        subjs.update(parse_subjects(ct.get("subject")))
+    if cid and cap["subject_lead_scopes"]:
+        c = db.one("SELECT division, grade FROM classes WHERE id=?", cid)
+        if c:
+            for sd, sg, ss in cap["subject_lead_scopes"]:
+                if _match_div_grade(c.get("division") or "", c.get("grade") or "", sd, sg):
+                    subjs.update(parse_subjects(ss))
+    return {"published_only": False, "subjects": subjs, "owner_id": u["id"], "is_head": False, "scope_label": ""}
 
 
 def child_ids(parent_id: int) -> list[int]:
@@ -205,27 +439,34 @@ def student_id_of(user_id: int) -> int | None:
 
 
 def check_exam(u: dict, exam_id: int, write: bool = False) -> dict:
-    """教师：只能操作自己创建的考试，或适用班级里有自己任教班级的考试（只读）；学校管理员：本校考试只读。"""
+    """出卷人可读写；校长、学部/年级负责人、备课组长、班主任与同科老师在各自权限范围内只读。"""
     e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
     if not e:
         raise LookupError("考试不存在")
-    if u["role"] == "teacher" and e["school_id"] == u["school_id"]:
-        if e["owner_id"] == u["id"]:
+    if u.get("role") in ("teacher", "admin") and e["school_id"] == u.get("school_id"):
+        if not u.get("acting_super") and e["owner_id"] == u["id"] and staff_capabilities(u)["can_teach"]:
             return e
-        if not write and set(e["class_ids"] or []) & set(teacher_class_ids(u["id"])):
-            return e
-    if u["role"] == "admin" and e["school_id"] == u["school_id"] and not write:
-        return e
+        if not write:
+            allowed = exam_visible_class_ids(u, e)
+            if allowed is None or allowed:
+                return e
     raise PermissionError("没有权限访问这场考试")
 
 
-def check_class(u: dict, class_id: int) -> dict:
+def check_class(u: dict, class_id: int, manage: bool = False) -> dict:
     c = db.one("SELECT * FROM classes WHERE id=?", class_id)
     if not c:
         raise LookupError("班级不存在")
-    if u["role"] == "admin" and c["school_id"] == u["school_id"]:
+    if c["school_id"] != u.get("school_id"):
+        raise PermissionError("没有权限访问这个班级")
+    if manage:
+        if is_class_manager(u, class_id):
+            return c
+        raise PermissionError("只有校长、本学部负责人或本班班主任可以管理该班级名单和绑定码")
+    p_cids = school_panel_class_ids(u)
+    if p_cids is None or class_id in p_cids:
         return c
-    if u["role"] == "teacher" and class_id in teacher_class_ids(u["id"]):
+    if not u.get("acting_super") and class_id in teacher_class_ids(u["id"]):
         return c
     raise PermissionError("没有权限访问这个班级")
 
@@ -235,24 +476,31 @@ def check_student(u: dict, student_id: int) -> dict:
     if not s:
         raise LookupError("学生不存在")
     r = u["role"]
-    if r == "admin" and s["school_id"] == u["school_id"]:
-        return s
-    if r == "teacher" and s["class_id"] in teacher_class_ids(u["id"]):
-        return s
     if r == "student" and s["user_id"] == u["id"]:
         return s
     if r == "parent" and student_id in child_ids(u["id"]):
         return s
+    if r in ("admin", "teacher") and s["school_id"] == u.get("school_id"):
+        p_cids = school_panel_class_ids(u)
+        if p_cids is None or s["class_id"] in p_cids:
+            return s
+        if not u.get("acting_super") and s["class_id"] in teacher_class_ids(u["id"]):
+            return s
     raise PermissionError("没有权限查看这名学生")
 
 
 def check_submission_view(u: dict, sid: int) -> dict:
-    """查看答卷：教师/管理员按考试权限；学生/家长只能看已发布的、属于自己或孩子的答卷。"""
+    """查看答卷：教职工按考试及可见班级权限；学生/家长只能看已发布的、属于自己或孩子的答卷。"""
     sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
     if not sub:
         raise LookupError("答卷不存在")
     if u["role"] in ("teacher", "admin"):
-        check_exam(u, sub["exam_id"])
+        e = check_exam(u, sub["exam_id"])
+        allowed = exam_visible_class_ids(u, e)
+        if allowed is not None:
+            st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub["student_id"] else None
+            if not st or st["class_id"] not in allowed:
+                raise PermissionError("没有权限查看其他班级的答卷")
         return sub
     if u["role"] in ("student", "parent") and sub["published"] and sub["student_id"]:
         check_student(u, sub["student_id"])

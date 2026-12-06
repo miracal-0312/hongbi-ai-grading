@@ -1,6 +1,6 @@
-"""学校管理员：全校概览、班级、学生与家长、教师、本校操作日志。所有查询都限定在本校。
+"""学校管理：校长（全校）、学部负责人（本学部管理+看成绩）、年级负责人（本年级只读）、备课组长（本年级本学科只读）。
 
-平台管理员带 X-School 头时也会走到这里（以该校管理员身份），见 auth.acting_admin。
+平台管理员带 X-School 头时以该校校长（principal）身份行事，见 auth.acting_admin。
 """
 from __future__ import annotations
 
@@ -15,30 +15,92 @@ def _sid(request: Request) -> int:
     return me(request)["school_id"]
 
 
-def _own_class(request: Request, class_id) -> dict:
+def _cap(request: Request) -> dict:
+    return auth.staff_capabilities(me(request))
+
+
+def _require_principal(request: Request) -> None:
+    if not _cap(request)["is_principal"]:
+        raise PermissionError("仅校长或平台管理员可执行此操作")
+
+
+def _require_manage(request: Request) -> dict:
+    cap = _cap(request)
+    if not cap["can_manage_classes"]:
+        raise PermissionError("年级负责人和备课组长仅支持查看数据，不可执行管理修改")
+    return cap
+
+
+def _scope_sql(cids: list[int] | None, col: str) -> tuple[str, list]:
+    if cids is None:
+        return "", []
+    if not cids:
+        return " AND 1=0", []
+    return f" AND {col} IN ({','.join('?' * len(cids))})", list(cids)
+
+
+def _own_class(request: Request, class_id, manage: bool = False) -> dict:
+    u = me(request)
     c = db.one("SELECT * FROM classes WHERE id=? AND school_id=?", int(class_id or 0), _sid(request))
     if not c:
         raise LookupError("班级不存在")
+    allowed = auth.admin_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
+    if allowed is not None and c["id"] not in allowed:
+        raise PermissionError("没有权限操作或查看该学部/年级的班级")
     return c
 
 
-def _own_student(request: Request, student_id) -> dict:
+def _own_student(request: Request, student_id, manage: bool = False) -> dict:
+    u = me(request)
     st = db.one("SELECT * FROM students WHERE id=? AND school_id=?", int(student_id or 0), _sid(request))
     if not st:
         raise LookupError("学生不存在")
+    allowed = auth.admin_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
+    if allowed is not None and st["class_id"] not in allowed:
+        raise PermissionError("没有权限操作或查看其他学部/年级的学生")
     return st
 
 
-def _own_teacher(request: Request, uid) -> dict:
-    t = db.one("SELECT * FROM users WHERE id=? AND school_id=? AND role='teacher'", int(uid or 0), _sid(request))
+def _own_staff(request: Request, uid, manage: bool = False) -> dict:
+    """获取本校教职工（教师或管理员）。manage=True 时校验层级（学部负责人不可修改校长或其他学部负责人）。"""
+    u = me(request)
+    t = db.one("SELECT * FROM users WHERE id=? AND school_id=? AND role IN ('teacher','admin')", int(uid or 0), _sid(request))
     if not t:
-        raise LookupError("教师不存在")
+        raise LookupError("教职工不存在")
+    if manage:
+        cap = _require_manage(request)
+        if not cap["is_principal"]:
+            tcap = auth.staff_capabilities(t)
+            if tcap["is_principal"] or tcap["manage_divisions"]:
+                raise PermissionError("学部负责人不能修改校长或其他学部负责人的账号")
     return t
+
+
+def _own_teacher(request: Request, uid) -> dict:
+    t = _own_staff(request, uid, manage=True)
+    if t["role"] != "teacher" and not auth.staff_capabilities(t)["can_teach"]:
+        raise ValueError("该账号未开启教师权限")
+    return t
+
+
+def _check_division_value(div: str, cap: dict) -> str:
+    d = str(div or "").strip()
+    if d and d not in auth.DIVISIONS:
+        raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+    if not cap["is_principal"]:
+        if not d:
+            if len(cap["manage_divisions"]) == 1:
+                d = next(iter(cap["manage_divisions"]))
+            else:
+                raise ValueError("请选择所属学部")
+        if d not in cap["manage_divisions"]:
+            raise PermissionError("只能在自己负责的学部内操作班级")
+    return d
 
 
 # ---------------------------------------------------------------- 概览
 def _filters(request: Request, alias_exam: str = "e") -> tuple[str, list]:
-    """概览筛选：时间范围（天）、年级、学科。返回附加到 submissions/exams 查询上的条件。"""
+    """概览筛选：时间范围（天）、学科。"""
     p = request.query_params
     conds, args = [], []
     days = int(p.get("days") or 0)
@@ -53,56 +115,129 @@ def _filters(request: Request, alias_exam: str = "e") -> tuple[str, list]:
 
 @auth.require("admin")
 async def overview(request: Request):
+    u = me(request)
     sid = _sid(request)
+    cap = _cap(request)
+    division = request.query_params.get("division", "")
     grade = request.query_params.get("grade", "")
     school = db.one("SELECT * FROM schools WHERE id=?", sid)
-    counts = {r["role"]: r["n"] for r in db.q("SELECT role, COUNT(*) AS n FROM users WHERE school_id=? GROUP BY role", sid)}
-    parents = db.one("""SELECT COUNT(DISTINCT p.parent_id) AS n FROM parent_links p JOIN students s ON s.id=p.student_id
-                        WHERE s.school_id=?""", sid)["n"]
+    panel_cids = auth.school_panel_class_ids(u)
+    ccond, cargs = _scope_sql(panel_cids, "c.id")
+    scond, sargs = _scope_sql(panel_cids, "s.class_id")
+
     fcond, fargs = _filters(request)
+    dcond, dargs = (" AND c.division=?", [division]) if division else ("", [])
     gcond, gargs = (" AND c.grade=?", [grade]) if grade else ("", [])
-    # 按答卷加权：每份已批改且已关联学生的答卷权重相同
-    classes = db.q(f"""SELECT c.id, c.name, c.grade,
+
+    # 备课组长仅统计所负责学科的答卷；校长/学部/年级负责人统计全科
+    sl_cond, sl_args = "", []
+    if not cap["is_principal"] and not cap["manage_divisions"] and not cap["grade_scopes"] and cap["subject_lead_scopes"]:
+        subjs = sorted({s for _, _, ss in cap["subject_lead_scopes"] for s in auth.parse_subjects(ss)})
+        if subjs:
+            sl_cond = f" AND e.subject IN ({','.join('?' * len(subjs))})"
+            sl_args = subjs
+        else:
+            sl_cond = " AND 1=0"
+
+    ex_fcond = fcond + sl_cond
+    ex_fargs = fargs + sl_args
+
+    classes = db.q(f"""SELECT c.id, c.division, c.name, c.grade,
                       (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                       (SELECT COUNT(*) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
-                       WHERE s.class_id=c.id AND x.status='done'{fcond}) AS graded,
+                       WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS graded,
                       (SELECT AVG(x.total / NULLIF(x.max_total, 0)) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
-                       WHERE s.class_id=c.id AND x.status='done'{fcond}) AS rate
-                      FROM classes c WHERE c.school_id=?{gcond} ORDER BY c.grade, c.name""", *fargs, *fargs, sid, *gargs)
+                       WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS rate
+                      FROM classes c WHERE c.school_id=?{ccond}{dcond}{gcond} ORDER BY c.division, c.grade, c.name""",
+                   *ex_fargs, *ex_fargs, sid, *cargs, *dargs, *gargs)
     overall = db.one(f"""SELECT AVG(x.total / NULLIF(x.max_total, 0)) AS rate, COUNT(*) AS n FROM submissions x
                         JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id LEFT JOIN classes c ON c.id=s.class_id
-                        WHERE s.school_id=? AND x.status='done'{fcond}{gcond}""", sid, *fargs, *gargs)
-    exams = db.q(f"""SELECT e.id, e.title, e.subject, e.created_at, u.name AS teacher, u.status AS teacher_status,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done') AS graded,
-                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done' AND s.needs_review=1 AND s.published=0) AS review,
-                    (SELECT AVG(s.total / NULLIF(s.max_total, 0)) FROM submissions s WHERE s.exam_id=e.id AND s.status='done' AND s.student_id IS NOT NULL) AS rate
-                    FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE e.school_id=?{fcond} ORDER BY e.id DESC LIMIT 10""", sid, *fargs)
-    todo = {
-        "unassigned": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"],
-        "unregistered": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND user_id IS NULL", sid)["n"],
-        "orphan_exams": db.one("""SELECT COUNT(*) AS n FROM exams e LEFT JOIN users u ON u.id=e.owner_id
-                                  WHERE e.school_id=? AND (u.id IS NULL OR u.status!='active')""", sid)["n"],
-        "classes_without_teacher": db.one("""SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND NOT EXISTS
-                                             (SELECT 1 FROM class_teachers ct WHERE ct.class_id=c.id)""", sid)["n"],
-        "to_review": db.one("""SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id
-                               WHERE e.school_id=? AND x.status='done' AND x.needs_review=1 AND x.published=0""", sid)["n"],
-        "failed": db.one("""SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id
-                            WHERE e.school_id=? AND x.status='error'""", sid)["n"],
-    }
-    return ok({"school": {"id": school["id"], "name": school["name"], "teacher_code": school["teacher_code"]},
-               "teachers": counts.get("teacher", 0), "admins": counts.get("admin", 0),
-               "students": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=?", sid)["n"],
-               "student_accounts": counts.get("student", 0), "parents": parents,
-               "exam_count": db.one("SELECT COUNT(*) AS n FROM exams WHERE school_id=?", sid)["n"],
-               "avg_rate": round(overall["rate"], 3) if overall and overall["rate"] is not None else None,
-               "graded": overall["n"] if overall else 0,
-               "recent_exams": exams, "classes": classes, "todo": todo,
-               "grades": [r["grade"] for r in db.q("SELECT DISTINCT grade FROM classes WHERE school_id=? AND grade!='' ORDER BY grade", sid)],
-               "subjects": [r["subject"] for r in db.q("SELECT DISTINCT subject FROM exams WHERE school_id=? AND subject!='' ORDER BY subject", sid)]})
+                        WHERE s.school_id=? AND x.status='done'{scond}{ex_fcond}{dcond}{gcond}""",
+                     sid, *sargs, *ex_fargs, *dargs, *gargs)
+
+    # 近期考试：仅展示当前用户权限可见的考试，并按可见班级统计已批改与得分率
+    all_exams = db.q(f"""SELECT e.id, e.school_id, e.title, e.subject, e.created_at, e.class_ids, e.owner_id,
+                        u.name AS teacher, u.status AS teacher_status
+                        FROM exams e LEFT JOIN users u ON u.id=e.owner_id
+                        WHERE e.school_id=?{ex_fcond} ORDER BY e.id DESC LIMIT 60""", sid, *ex_fargs)
+    recent_exams = []
+    exam_count = 0
+    for e in all_exams:
+        vis = auth.exam_visible_class_ids(u, e)
+        if vis is not None and not vis:
+            continue
+        exam_count += 1
+        if len(recent_exams) >= 10:
+            continue
+        if vis is None:
+            st_row = db.one("""SELECT COUNT(*) AS graded,
+                               SUM(CASE WHEN needs_review=1 AND published=0 THEN 1 ELSE 0 END) AS review,
+                               AVG(CASE WHEN student_id IS NOT NULL THEN total / NULLIF(max_total, 0) END) AS rate
+                               FROM submissions WHERE exam_id=? AND status='done'""", e["id"])
+        else:
+            vc, va = _scope_sql(vis, "st.class_id")
+            st_row = db.one(f"""SELECT COUNT(*) AS graded,
+                                SUM(CASE WHEN s.needs_review=1 AND s.published=0 THEN 1 ELSE 0 END) AS review,
+                                AVG(s.total / NULLIF(s.max_total, 0)) AS rate
+                                FROM submissions s JOIN students st ON st.id=s.student_id
+                                WHERE s.exam_id=? AND s.status='done'{vc}""", e["id"], *va)
+        recent_exams.append({
+            "id": e["id"], "title": e["title"], "subject": e["subject"], "created_at": e["created_at"],
+            "teacher": e["teacher"], "teacher_status": e["teacher_status"],
+            "graded": st_row["graded"] or 0, "review": st_row["review"] or 0, "rate": st_row["rate"],
+        })
+
+    if cap["is_principal"]:
+        teacher_cnt = db.one("SELECT COUNT(*) AS n FROM users WHERE school_id=? AND role='teacher'", sid)["n"]
+        admin_cnt = db.one("SELECT COUNT(*) AS n FROM users WHERE school_id=? AND role='admin'", sid)["n"]
+        student_cnt = db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=?", sid)["n"]
+        stu_acc_cnt = db.one("SELECT COUNT(*) AS n FROM users WHERE school_id=? AND role='student'", sid)["n"]
+        parents = db.one("SELECT COUNT(DISTINCT p.parent_id) AS n FROM parent_links p JOIN students s ON s.id=p.student_id WHERE s.school_id=?", sid)["n"]
+        exam_count = db.one("SELECT COUNT(*) AS n FROM exams WHERE school_id=?", sid)["n"]
+        todo = {
+            "unassigned": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"],
+            "unregistered": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND user_id IS NULL", sid)["n"],
+            "orphan_exams": db.one("SELECT COUNT(*) AS n FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE e.school_id=? AND (u.id IS NULL OR u.status!='active')", sid)["n"],
+            "classes_without_teacher": db.one("SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND NOT EXISTS (SELECT 1 FROM class_teachers ct WHERE ct.class_id=c.id)", sid)["n"],
+            "to_review": db.one("SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id WHERE e.school_id=? AND x.status='done' AND x.needs_review=1 AND x.published=0", sid)["n"],
+            "failed": db.one("SELECT COUNT(*) AS n FROM submissions x JOIN exams e ON e.id=x.exam_id WHERE e.school_id=? AND x.status='error'", sid)["n"],
+        }
+    else:
+        tc, ta = _scope_sql(panel_cids, "ct.class_id")
+        teacher_cnt = db.one(f"SELECT COUNT(DISTINCT ct.user_id) AS n FROM class_teachers ct JOIN classes c ON c.id=ct.class_id WHERE c.school_id=?{tc}", sid, *ta)["n"]
+        admin_cnt = 0
+        student_cnt = db.one(f"SELECT COUNT(*) AS n FROM students s WHERE s.school_id=?{scond}", sid, *sargs)["n"]
+        stu_acc_cnt = db.one(f"SELECT COUNT(*) AS n FROM students s WHERE s.school_id=? AND s.user_id IS NOT NULL{scond}", sid, *sargs)["n"]
+        parents = db.one(f"SELECT COUNT(DISTINCT p.parent_id) AS n FROM parent_links p JOIN students s ON s.id=p.student_id WHERE s.school_id=?{scond}", sid, *sargs)["n"]
+        todo = {
+            "unassigned": 0,
+            "unregistered": db.one(f"SELECT COUNT(*) AS n FROM students s WHERE s.school_id=? AND s.user_id IS NULL{scond}", sid, *sargs)["n"],
+            "orphan_exams": 0,
+            "classes_without_teacher": db.one(f"SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=?{ccond} AND NOT EXISTS (SELECT 1 FROM class_teachers ct WHERE ct.class_id=c.id)", sid, *cargs)["n"],
+            "to_review": db.one(f"SELECT COUNT(*) AS n FROM submissions x JOIN students s ON s.id=x.student_id WHERE s.school_id=?{scond} AND x.status='done' AND x.needs_review=1 AND x.published=0", sid, *sargs)["n"],
+            "failed": 0,
+        }
+
+    return ok({
+        "school": {"id": school["id"], "name": school["name"], "teacher_code": school["teacher_code"] if cap["is_principal"] else ""},
+        "scope_level": cap["admin_level"],
+        "can_manage_school": cap["can_manage_school"],
+        "can_manage_classes": cap["can_manage_classes"],
+        "teachers": teacher_cnt, "admins": admin_cnt,
+        "students": student_cnt, "student_accounts": stu_acc_cnt, "parents": parents,
+        "exam_count": exam_count,
+        "avg_rate": round(overall["rate"], 3) if overall and overall["rate"] is not None else None,
+        "graded": overall["n"] if overall else 0,
+        "recent_exams": recent_exams, "classes": classes, "todo": todo,
+        "divisions": [r["division"] for r in db.q(f"SELECT DISTINCT c.division FROM classes c WHERE c.school_id=?{ccond} AND COALESCE(c.division,'')!='' ORDER BY c.division", sid, *cargs)],
+        "grades": [r["grade"] for r in db.q(f"SELECT DISTINCT c.grade FROM classes c WHERE c.school_id=?{ccond} AND c.grade!='' ORDER BY c.grade", sid, *cargs)],
+        "subjects": [r["subject"] for r in db.q("SELECT DISTINCT subject FROM exams WHERE school_id=? AND subject!='' ORDER BY subject", sid)],
+    })
 
 
 @auth.require("admin")
 async def reset_teacher_code(request: Request):
+    _require_principal(request)
     db.update("schools", "id=?", (_sid(request),), teacher_code=auth.new_code(6, "schools", "teacher_code"))
     sysconf.audit(request, "school_update", "教师邀请码", "重置")
     return ok()
@@ -111,12 +246,19 @@ async def reset_teacher_code(request: Request):
 # ---------------------------------------------------------------- 班级
 @auth.require("admin")
 async def classes_list(request: Request):
-    rows = db.q("""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
+    u = me(request)
+    panel_cids = auth.school_panel_class_ids(u)
+    ccond, cargs = _scope_sql(panel_cids, "c.id")
+    rows = db.q(f"""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL) AS registered
-                   FROM classes c WHERE c.school_id=? ORDER BY c.grade, c.name""", _sid(request))
+                   FROM classes c WHERE c.school_id=?{ccond} ORDER BY c.division, c.grade, c.name""", _sid(request), *cargs)
+    can_mgr = _cap(request)["can_manage_classes"]
     for r in rows:
-        r["teachers"] = db.q("""SELECT u.id, u.name, u.status, ct.subject FROM class_teachers ct JOIN users u ON u.id=ct.user_id
-                                WHERE ct.class_id=? ORDER BY u.id""", r["id"])
+        r["teachers"] = db.q("""SELECT u.id, u.name, u.status, ct.subject, ct.is_head FROM class_teachers ct JOIN users u ON u.id=ct.user_id
+                                WHERE ct.class_id=? ORDER BY ct.is_head DESC, u.id""", r["id"])
+        r["head_teacher"] = next((t for t in r["teachers"] if t["is_head"]), None)
+        if not can_mgr:
+            r["invite_code"] = ""
     return ok(rows)
 
 
@@ -131,35 +273,63 @@ def _check_class_name(sid: int, name: str, exclude: int = 0) -> str:
 
 @auth.require("admin")
 async def classes_create(request: Request):
+    cap = _require_manage(request)
     b = await body(request)
     name = _check_class_name(_sid(request), str(b.get("name", "")))
-    cid = db.insert("classes", school_id=_sid(request), name=name, grade=str(b.get("grade", "")).strip()[:20],
+    grade = str(b.get("grade", "")).strip()[:20]
+    raw_div = str(b.get("division", "")).strip() or db.infer_division(grade)
+    division = _check_division_value(raw_div, cap)
+    cid = db.insert("classes", school_id=_sid(request), division=division, name=name, grade=grade,
                     invite_code=auth.new_code(6, "classes", "invite_code"), created_at=db.now())
-    sysconf.audit(request, "class_create", name)
+    sysconf.audit(request, "class_create", name, division)
     return ok({"id": cid})
 
 
 @auth.require("admin")
 async def classes_patch(request: Request):
-    c = _own_class(request, pint(request))
+    cap = _require_manage(request)
+    c = _own_class(request, pint(request), manage=True)
     b = await body(request)
-    fields = {}
+    fields, notes = {}, []
     if "name" in b:
         fields["name"] = _check_class_name(c["school_id"], str(b["name"]), c["id"])
+        notes.append(f"name={fields['name']}")
     if "grade" in b:                       # 允许清空年级
         fields["grade"] = str(b["grade"] or "").strip()[:20]
+        notes.append(f"grade={fields['grade']}")
+    if "division" in b:
+        fields["division"] = _check_division_value(b.get("division", ""), cap)
+        notes.append(f"division={fields['division']}")
     if b.get("reset_code"):
         fields["invite_code"] = auth.new_code(6, "classes", "invite_code")
-    db.update("classes", "id=?", (c["id"],), **fields)
-    if fields:
-        sysconf.audit(request, "class_update", c["name"], "；".join("重置邀请码" if k == "invite_code" else f"{k}={v}" for k, v in fields.items()))
+        notes.append("重置邀请码")
+    with db.tx():
+        if fields:
+            db.update("classes", "id=?", (c["id"],), **fields)
+        if "head_teacher_id" in b:
+            db.run("UPDATE class_teachers SET is_head=0 WHERE class_id=?", c["id"])
+            htid = b.get("head_teacher_id")
+            if htid:
+                t = _own_staff(request, htid, manage=False)
+                if t["role"] != "teacher" and not auth.staff_capabilities(t)["can_teach"]:
+                    raise ValueError("请先为该负责人开启兼任教师权限，再指派为班主任")
+                if db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], t["id"]):
+                    db.run("UPDATE class_teachers SET is_head=1 WHERE class_id=? AND user_id=?", c["id"], t["id"])
+                else:
+                    db.insert("class_teachers", class_id=c["id"], user_id=t["id"], subject="", is_head=1)
+                notes.append(f"班主任设为 {t['name']}")
+            else:
+                notes.append("取消班主任")
+    if notes:
+        sysconf.audit(request, "class_update", c["name"], "；".join(notes))
     return ok()
 
 
 @auth.require("admin")
 async def classes_delete(request: Request):
     """删除班级。班里还有学生时，必须指定 move_to（转入的班级），避免学生变成无人能管的“孤儿”。"""
-    c = _own_class(request, pint(request))
+    _require_manage(request)
+    c = _own_class(request, pint(request), manage=True)
     b = {}
     try:
         b = await body(request)
@@ -170,7 +340,7 @@ async def classes_delete(request: Request):
     if n:
         if not b.get("move_to"):
             raise ValueError(f"{c['name']} 还有 {n} 名学生，请先选择把他们转入哪个班级")
-        target = _own_class(request, b["move_to"])
+        target = _own_class(request, b["move_to"], manage=True)
         if target["id"] == c["id"]:
             raise ValueError("不能转入被删除的班级本身")
     with db.tx():
@@ -191,9 +361,12 @@ def _mask_phone(phone: str | None) -> str:
 
 @auth.require("admin")
 async def class_students_list(request: Request):
-    c = _own_class(request, pint(request))
+    c = _own_class(request, pint(request), manage=False)
+    can_mgr = auth.is_class_manager(me(request), c["id"])
     rows = class_students(c["id"])
     for r in rows:
+        if not can_mgr:
+            r["bind_code"] = ""
         plist = db.q("""SELECT u.id, u.name, u.phone, p.relation FROM parent_links p JOIN users u ON u.id=p.parent_id
                         WHERE p.student_id=?""", r["id"])
         for p in plist:
@@ -204,9 +377,12 @@ async def class_students_list(request: Request):
 
 @auth.require("admin")
 async def class_students_import(request: Request):
-    c = _own_class(request, pint(request))
+    cap = _require_manage(request)
+    c = _own_class(request, pint(request), manage=True)
     b = await body(request)
-    r = import_students(c["school_id"], c["id"], b.get("text", ""), move=bool(b.get("move")))
+    # 学部负责人仅允许在自己负责的学部内转班，不能跨学部抢学生
+    move = bool(b.get("move")) and cap["is_principal"]
+    r = import_students(c["school_id"], c["id"], b.get("text", ""), move=move)
     sysconf.audit(request, "students_import", c["name"], f'新增 {r["added"]}，更新 {r["updated"]}，转入 {r["moved"]}，冲突 {len(r["conflicts"])}')
     return ok(r)
 
@@ -214,8 +390,16 @@ async def class_students_import(request: Request):
 # ---------------------------------------------------------------- 学生与家长
 @auth.require("admin")
 async def students_list(request: Request):
+    u = me(request)
     sid, p = _sid(request), request.query_params
+    cap = _cap(request)
+    panel_cids = auth.school_panel_class_ids(u)
     conds, args = ["s.school_id=?"], [sid]
+    if panel_cids is not None:
+        if not panel_cids:
+            return ok({"rows": [], "total": 0, "page": 1, "size": 50, "unassigned": 0})
+        conds.append(f"s.class_id IN ({','.join('?' * len(panel_cids))})")
+        args += list(panel_cids)
     if p.get("q"):
         conds.append("(s.student_no LIKE ? OR s.name LIKE ? OR u.login LIKE ?)")
         args += [f"%{p['q'].strip()}%"] * 3
@@ -233,26 +417,31 @@ async def students_list(request: Request):
     where = " AND ".join(conds)
     size, page = 50, max(1, int(p.get("page") or 1))
     total = db.one(f"SELECT COUNT(*) AS n FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE {where}", *args)["n"]
-    rows = db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name, s.bind_code, s.user_id,
+    rows = db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name, c.division, s.bind_code, s.user_id,
                    u.login, u.status AS account_status,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=s.user_id) AS last_login,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id) AS exams
                    FROM students s LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN users u ON u.id=s.user_id
-                   WHERE {where} ORDER BY c.name IS NULL DESC, c.grade, c.name, s.student_no LIMIT ? OFFSET ?""", *args, size, (page - 1) * size)
+                   WHERE {where} ORDER BY c.name IS NULL DESC, c.division, c.grade, c.name, s.student_no LIMIT ? OFFSET ?""",
+                *args, size, (page - 1) * size)
     for r in rows:
+        if not cap["can_manage_classes"]:
+            r["bind_code"] = ""
         plist = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at FROM parent_links p
                         JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", r["id"])
-        for p in plist:
-            p["phone"] = _mask_phone(p.get("phone"))
+        for pr in plist:
+            pr["phone"] = _mask_phone(pr.get("phone"))
         r["parents"] = plist
-    return ok({"rows": rows, "total": total, "page": page, "size": size,
-               "unassigned": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"]})
+    unassigned = db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"] if cap["is_principal"] else 0
+    return ok({"rows": rows, "total": total, "page": page, "size": size, "unassigned": unassigned,
+               "can_manage": cap["can_manage_classes"]})
 
 
 @auth.require("admin")
 async def students_create(request: Request):
+    _require_manage(request)
     b = await body(request)
-    c = _own_class(request, b.get("class_id"))
+    c = _own_class(request, b.get("class_id"), manage=True)
     no, name = str(b.get("student_no", "")).strip()[:30], str(b.get("name", "")).strip()[:30]
     if not no or not name:
         raise ValueError("请填写学号和姓名")
@@ -266,11 +455,12 @@ async def students_create(request: Request):
 
 @auth.require("admin")
 async def student_patch(request: Request):
-    st = _own_student(request, pint(request))
+    _require_manage(request)
+    st = _own_student(request, pint(request), manage=True)
     b = await body(request)
     fields, notes = {}, []
     if b.get("class_id"):
-        c = _own_class(request, b["class_id"])
+        c = _own_class(request, b["class_id"], manage=True)
         if c["id"] != st["class_id"]:
             fields["class_id"] = c["id"]
             notes.append(f"转入 {c['name']}")
@@ -303,16 +493,19 @@ async def student_patch(request: Request):
 
 @auth.require("admin")
 async def students_move(request: Request):
+    _require_manage(request)
     b = await body(request)
-    c = _own_class(request, b.get("class_id"))
+    c = _own_class(request, b.get("class_id"), manage=True)
     raw_ids = b.get("ids")
     if not isinstance(raw_ids, list) or not raw_ids:
         raise ValueError("请选择学生")
     ids = [int(i) for i in raw_ids][:500]
+    allowed_src = auth.admin_manage_class_ids(me(request))
     n = 0
     with db.tx():
         for i in ids:
-            if db.one("SELECT id FROM students WHERE id=? AND school_id=?", i, c["school_id"]):
+            st = db.one("SELECT id, class_id FROM students WHERE id=? AND school_id=?", i, c["school_id"])
+            if st and (allowed_src is None or st["class_id"] in allowed_src):
                 db.run("UPDATE students SET class_id=? WHERE id=?", c["id"], i)
                 n += 1
     sysconf.audit(request, "student_update", f"{n} 名学生", f"批量转入 {c['name']}")
@@ -322,7 +515,8 @@ async def students_move(request: Request):
 @auth.require("admin")
 async def student_delete(request: Request):
     """删除误导入的学生档案（连同学生账号和家长绑定）。已经有答卷的学生不能删除，只能转班或停用账号。"""
-    st = _own_student(request, pint(request))
+    _require_manage(request)
+    st = _own_student(request, pint(request), manage=True)
     n = db.one("SELECT COUNT(*) AS n FROM submissions WHERE student_id=?", st["id"])["n"]
     if n:
         raise ValueError(f"{st['name']} 已有 {n} 份答卷，不能删除；可以转班或停用账号")
@@ -338,41 +532,77 @@ async def student_delete(request: Request):
 
 @auth.require("admin")
 async def unlink_parent(request: Request):
+    _require_manage(request)
     b = await body(request)
-    st = _own_student(request, b.get("student_id"))
+    st = _own_student(request, b.get("student_id"), manage=True)
     parent = db.one("SELECT name FROM users WHERE id=?", int(b.get("parent_id", 0))) or {"name": "?"}
     db.run("DELETE FROM parent_links WHERE student_id=? AND parent_id=?", st["id"], int(b.get("parent_id", 0)))
     sysconf.audit(request, "parent_unlink", f'{st["name"]} ↔ {parent["name"]}')
     return ok()
 
 
-# ---------------------------------------------------------------- 教师
+# ---------------------------------------------------------------- 教师与校内负责人
 @auth.require("admin")
 async def teachers_list(request: Request):
-    rows = db.q("""SELECT id, role, login, name, phone, status, created_at,
+    u = me(request)
+    sid = _sid(request)
+    cap = _cap(request)
+    panel_cids = auth.school_panel_class_ids(u)
+    rows = db.q("""SELECT id, role, login, name, phone, status, can_teach, created_at,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=users.id) AS last_login
-                   FROM users WHERE school_id=? AND role IN ('teacher','admin') ORDER BY role DESC, status, id""", _sid(request))
+                   FROM users WHERE school_id=? AND role IN ('teacher','admin') ORDER BY role, status, id""", sid)
+    out = []
     for r in rows:
-        r["classes"] = db.q("""SELECT c.id, c.name, ct.subject FROM class_teachers ct JOIN classes c ON c.id=ct.class_id
-                               WHERE ct.user_id=? ORDER BY c.name""", r["id"])
+        r["school_id"] = sid
+        tcap = auth.staff_capabilities(r)
+        r["staff_roles"] = tcap["roles"]
+        r["admin_level"] = tcap["admin_level"]
+        r["can_teach"] = tcap["can_teach"]
+        r["classes"] = db.q("""SELECT c.id, c.division, c.grade, c.name, ct.subject, ct.is_head FROM class_teachers ct
+                               JOIN classes c ON c.id=ct.class_id
+                               WHERE ct.user_id=? ORDER BY ct.is_head DESC, c.division, c.name""", r["id"])
         r["exams"] = db.one("SELECT COUNT(*) AS n FROM exams WHERE owner_id=?", r["id"])["n"]
-    return ok(rows)
+        if panel_cids is not None:
+            # 非校长：展示与本学部/本年级相关的教职工（在本范围任课、或在范围持有职务、或无任何班级的本校教师便于分配）
+            in_cls = any(c["id"] in panel_cids for c in r["classes"])
+            in_div = bool(cap["manage_divisions"] and any(sr.get("division") in cap["manage_divisions"] for sr in r["staff_roles"]))
+            no_cls_teacher = cap["can_manage_classes"] and r["role"] == "teacher" and not r["classes"]
+            if not (in_cls or in_div or no_cls_teacher or r["id"] == u["id"]):
+                continue
+        out.append(r)
+    return ok(out)
 
 
 def _set_classes(request: Request, tid: int, items: list) -> None:
+    u = me(request)
+    managed = auth.admin_manage_class_ids(u)
     seen = {}
     for it in items:
-        c = db.one("SELECT id FROM classes WHERE id=? AND school_id=?", int(it.get("class_id", 0)), _sid(request))
-        if c and c["id"] not in seen:                       # 同一班级只保留一条
-            seen[c["id"]] = str(it.get("subject", "")).strip()[:20]
-    db.run("DELETE FROM class_teachers WHERE user_id=?", tid)
-    for cid, subj in seen.items():
-        db.insert("class_teachers", class_id=cid, user_id=tid, subject=subj)
+        cid = int(it.get("class_id", 0))
+        c = db.one("SELECT id FROM classes WHERE id=? AND school_id=?", cid, _sid(request))
+        if not c or c["id"] in seen:
+            continue
+        if managed is not None and c["id"] not in managed:
+            raise PermissionError("只能为自己负责的学部内班级分配任课教师")
+        seen[c["id"]] = (str(it.get("subject", "")).strip()[:20], 1 if it.get("is_head") else 0)
+    # 学部负责人仅替换自己所管学部内的任教关系，保留该教师在其他学部的任课记录
+    if managed is None:
+        db.run("DELETE FROM class_teachers WHERE user_id=?", tid)
+    elif managed:
+        marks = ",".join("?" * len(managed))
+        db.run(f"DELETE FROM class_teachers WHERE user_id=? AND class_id IN ({marks})", tid, *managed)
+    for cid, (subj, is_head) in seen.items():
+        if is_head:                                         # 每班最多 1 位班主任：指派新班主任自动替换原班主任
+            db.run("UPDATE class_teachers SET is_head=0 WHERE class_id=?", cid)
+        db.insert("class_teachers", class_id=cid, user_id=tid, subject=subj, is_head=is_head)
+    if seen:
+        db.run("UPDATE users SET can_teach=1 WHERE id=?", tid)
 
 
 @auth.require("admin")
 async def teachers_create(request: Request):
-    """学校管理员直接创建教师账号（不必等教师用邀请码注册）。"""
+    """校长或学部负责人直接创建教师账号（不必等教师用邀请码注册）。"""
+    _require_manage(request)
     b = await body(request)
     with db.tx():
         uid = auth.create_user("teacher", b.get("login"), b.get("password"), str(b.get("name", "")).strip(), _sid(request), b.get("phone", ""))
@@ -384,11 +614,22 @@ async def teachers_create(request: Request):
 
 @auth.require("admin")
 async def teachers_patch(request: Request):
-    t = _own_teacher(request, pint(request))
+    cap = _require_manage(request)
+    t = _own_staff(request, pint(request), manage=True)
     b = await body(request)
     notes = []
     with db.tx():
         if b.get("status") in ("active", "disabled") and b["status"] != t["status"]:
+            if t["id"] == me(request)["id"] and b["status"] == "disabled":
+                raise ValueError("不能停用自己的账号")
+            if b["status"] == "disabled" and auth.staff_capabilities(t)["is_principal"]:
+                n = db.one(
+                    "SELECT COUNT(DISTINCT sr.user_id) AS n FROM staff_roles sr JOIN users u ON u.id=sr.user_id "
+                    "WHERE sr.school_id=? AND sr.role_type='principal' AND u.status='active' AND u.id!=?",
+                    _sid(request), t["id"],
+                )["n"]
+                if n == 0:
+                    raise ValueError("学校至少要保留一名启用的校长")
             db.update("users", "id=?", (t["id"],), status=b["status"])
             if b["status"] == "disabled":
                 db.run("DELETE FROM sessions WHERE user_id=?", t["id"])
@@ -399,6 +640,13 @@ async def teachers_patch(request: Request):
         if "phone" in b and str(b["phone"] or "").strip() != (t["phone"] or ""):
             db.update("users", "id=?", (t["id"],), phone=str(b["phone"] or "").strip()[:20])
             notes.append("修改手机号")
+        if "can_teach" in b and cap["is_principal"]:
+            ct_val = 1 if b["can_teach"] else 0
+            if t["role"] == "teacher":
+                ct_val = 1
+            if ct_val != int(t.get("can_teach") or 0):
+                db.update("users", "id=?", (t["id"],), can_teach=ct_val)
+                notes.append("开启兼任教师权限" if ct_val else "关闭兼任教师权限")
         if isinstance(b.get("classes"), list):
             _set_classes(request, t["id"], b["classes"])
             notes.append("调整任教班级")
@@ -408,9 +656,103 @@ async def teachers_patch(request: Request):
 
 
 @auth.require("admin")
+async def staff_roles_put(request: Request):
+    """设置教职工的校内管理职务（校长 / 学部负责人 / 年级负责人 / 备课组长）及兼任教师开关。"""
+    cap = _require_manage(request)
+    sid = _sid(request)
+    target = _own_staff(request, pint(request), manage=True)
+    b = await body(request)
+    raw_roles = b.get("roles")
+    if not isinstance(raw_roles, list):
+        raise ValueError("请提供职务列表 roles")
+
+    cleaned = []
+    seen = set()
+    for r in raw_roles:
+        if not isinstance(r, dict):
+            continue
+        rt = str(r.get("role_type", "")).strip()
+        if rt not in auth.STAFF_ROLES:
+            raise ValueError(f"不支持的职务类型：{rt}")
+        div = str(r.get("division", "")).strip()
+        gr = str(r.get("grade", "")).strip()[:20]
+        subj = str(r.get("subject", "")).strip()[:20]
+        if rt == "principal":
+            div, gr, subj = "", "", ""
+        elif rt == "division_head":
+            if div not in auth.DIVISIONS:
+                raise ValueError(f"学部负责人必须指定学部（{' / '.join(auth.DIVISIONS)}）")
+            gr, subj = "", ""
+        elif rt == "grade_head":
+            if not gr:
+                raise ValueError("年级负责人必须填写年级（如 高三）")
+            div = div or db.infer_division(gr)
+            if div and div not in auth.DIVISIONS:
+                raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+            subj = ""
+        elif rt == "subject_lead":
+            if not subj:
+                raise ValueError("备课组长必须填写学科（如 数学）")
+            if not gr and not div:
+                raise ValueError("备课组长至少需指定学部或年级")
+            div = div or db.infer_division(gr)
+            if div and div not in auth.DIVISIONS:
+                raise ValueError(f"学部只能是：{' / '.join(auth.DIVISIONS)}")
+
+        if not cap["is_principal"]:
+            if rt in ("principal", "division_head"):
+                raise PermissionError("仅校长或平台管理员可以任命校长或学部负责人")
+            if not div or div not in cap["manage_divisions"]:
+                raise PermissionError("学部负责人只能在自己负责的学部内任命年级负责人或备课组长")
+
+        key = (rt, div, gr, subj)
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+
+    with db.tx():
+        if cap["is_principal"]:
+            # 保护：学校至少保留 1 名启用的校长
+            had_p = any(r["role_type"] == "principal" for r in auth.user_staff_roles(target))
+            has_p = any(k[0] == "principal" for k in cleaned)
+            if had_p and not has_p:
+                others = db.one(
+                    "SELECT COUNT(DISTINCT sr.user_id) AS n FROM staff_roles sr JOIN users u ON u.id=sr.user_id "
+                    "WHERE sr.school_id=? AND sr.role_type='principal' AND u.status='active' AND u.id!=?",
+                    sid, target["id"],
+                )["n"]
+                if others == 0:
+                    raise ValueError("学校至少要保留一名启用的校长")
+            db.run("DELETE FROM staff_roles WHERE school_id=? AND user_id=?", sid, target["id"])
+        else:
+            # 学部负责人仅更新本学部下的年级负责人/备课组长记录，保留对方在其他学部的职务
+            divs = sorted(cap["manage_divisions"])
+            marks = ",".join("?" * len(divs))
+            db.run(
+                f"DELETE FROM staff_roles WHERE school_id=? AND user_id=? AND role_type IN ('grade_head','subject_lead') AND division IN ({marks})",
+                sid, target["id"], *divs,
+            )
+        now = db.now()
+        for rt, div, gr, subj in cleaned:
+            db.insert("staff_roles", school_id=sid, user_id=target["id"], role_type=rt,
+                      division=div, grade=gr, subject=subj, created_at=now)
+        if "can_teach" in b and cap["is_principal"]:
+            ct_val = 1 if (b["can_teach"] or target["role"] == "teacher") else 0
+            db.update("users", "id=?", (target["id"],), can_teach=ct_val)
+
+    desc = "、".join(
+        f"{auth.STAFF_ROLES[rt]}" + (f"({''.join([div, gr, subj])})" if (div or gr or subj) else "")
+        for rt, div, gr, subj in cleaned
+    ) or "无管理职务"
+    sysconf.audit(request, "staff_roles_update", f'{target["name"]}（{target["login"]}）', desc)
+    return ok({"roles": auth.user_staff_roles(target)})
+
+
+@auth.require("admin")
 async def teachers_transfer(request: Request):
     """把一位教师名下的考试移交给本校另一位在职教师（用于离职、调岗）。"""
-    src = _own_teacher(request, pint(request))
+    _require_manage(request)
+    src = _own_staff(request, pint(request), manage=True)
     b = await body(request)
     dst = _own_teacher(request, b.get("to"))
     if dst["id"] == src["id"]:
@@ -434,7 +776,7 @@ async def teachers_transfer(request: Request):
 
 @auth.require("admin")
 async def teacher_exams(request: Request):
-    t = _own_teacher(request, pint(request))
+    t = _own_staff(request, pint(request), manage=False)
     return ok(db.q("""SELECT e.id, e.title, e.subject, e.created_at,
                       (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub
                       FROM exams e WHERE e.owner_id=? ORDER BY e.id DESC""", t["id"]))
@@ -443,10 +785,23 @@ async def teacher_exams(request: Request):
 @auth.require("admin")
 async def reset_password(request: Request):
     """重置本校教师或学生的密码。"""
+    cap = _require_manage(request)
     uid = pint(request)
-    u = db.one("SELECT * FROM users WHERE id=? AND school_id=? AND role IN ('teacher','student')", uid, _sid(request))
+    u = db.one("SELECT * FROM users WHERE id=? AND school_id=? AND role IN ('teacher','student','admin')", uid, _sid(request))
     if not u:
         raise LookupError("账号不存在")
+    if u["role"] == "admin":
+        if not cap["is_principal"]:
+            raise PermissionError("仅校长或平台管理员可以重置学校管理员密码")
+    elif u["role"] == "teacher" and not cap["is_principal"]:
+        tcap = auth.staff_capabilities(u)
+        if tcap["is_principal"] or tcap["manage_divisions"]:
+            raise PermissionError("学部负责人不能重置校长或其他学部负责人的密码")
+    elif u["role"] == "student" and not cap["is_principal"]:
+        st = db.one("SELECT class_id FROM students WHERE user_id=?", u["id"])
+        managed = auth.admin_manage_class_ids(me(request)) or []
+        if not st or st["class_id"] not in managed:
+            raise PermissionError("只能重置自己负责学部内学生的密码")
     b = await body(request)
     auth.validate_password(b.get("password", ""))
     db.update("users", "id=?", (uid,), password_hash=auth.hash_password(b["password"]), token_version=u["token_version"] + 1)
@@ -463,6 +818,7 @@ _PLATFORM_ONLY_AUDIT = (
 
 @auth.require("admin")
 async def audit_list(request: Request):
+    _require_manage(request)
     p = request.query_params
     marks = ",".join("?" * len(_PLATFORM_ONLY_AUDIT))
     conds, args = ["a.school_id=?", f"a.action NOT IN ({marks})"], [_sid(request), *_PLATFORM_ONLY_AUDIT]
@@ -501,6 +857,7 @@ routes = [
     Route("/api/school/teachers/{id:int}", teachers_patch, methods=["PATCH"]),
     Route("/api/school/teachers/{id:int}/exams", teacher_exams),
     Route("/api/school/teachers/{id:int}/transfer", teachers_transfer, methods=["POST"]),
+    Route("/api/school/staff/{id:int}/roles", staff_roles_put, methods=["PUT"]),
     Route("/api/school/users/{id:int}/password", reset_password, methods=["POST"]),
     Route("/api/school/audit", audit_list),
 ]

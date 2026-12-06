@@ -33,20 +33,35 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL,
   phone TEXT DEFAULT '',
   status TEXT DEFAULT 'active',                      -- active / disabled
+  can_teach INTEGER DEFAULT 0,                       -- 学校负责人是否兼任教师（teacher 默认为 1）
   token_version INTEGER DEFAULT 0,                   -- 修改密码后递增，使旧令牌失效
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS classes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   school_id INTEGER NOT NULL,
+  division TEXT DEFAULT '',                          -- 学部：小学 / 初中 / 高中
   name TEXT NOT NULL, grade TEXT DEFAULT '',
   invite_code TEXT UNIQUE NOT NULL,                  -- 学生、教师入班邀请码
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS class_teachers (
-  class_id INTEGER, user_id INTEGER, subject TEXT DEFAULT '',
+  class_id INTEGER, user_id INTEGER, subject TEXT DEFAULT '', is_head INTEGER DEFAULT 0,
   PRIMARY KEY (class_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS staff_roles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  role_type TEXT NOT NULL,                           -- principal / division_head / grade_head / subject_lead
+  division TEXT DEFAULT '',                          -- 小学 / 初中 / 高中
+  grade TEXT DEFAULT '',                             -- 如 高三
+  subject TEXT DEFAULT '',                           -- 如 数学（仅 subject_lead）
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_role_uniq
+  ON staff_roles(school_id, user_id, role_type, division, grade, subject);
+CREATE INDEX IF NOT EXISTS idx_staff_role_user ON staff_roles(user_id);
 CREATE TABLE IF NOT EXISTS students (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   school_id INTEGER NOT NULL,
@@ -164,6 +179,20 @@ def file_abs(rel: str) -> Path:
     return settings.data_dir / rel
 
 
+def infer_division(grade: str | None) -> str:
+    """按年级名自动推断学部（小学 / 初中 / 高中）。"""
+    g = str(grade or "").strip()
+    if not g:
+        return ""
+    if "高" in g:
+        return "高中"
+    if "初" in g or any(x in g for x in ("七", "八", "九", "7", "8", "9")):
+        return "初中"
+    if "小" in g or any(x in g for x in ("一", "二", "三", "四", "五", "六", "1", "2", "3", "4", "5", "6")):
+        return "小学"
+    return ""
+
+
 def conn() -> sqlite3.Connection:
     global _conn
     with _lock:
@@ -173,6 +202,29 @@ def conn() -> sqlite3.Connection:
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL")
             _conn.executescript(SCHEMA)
+            # 平滑迁移旧库
+            if "is_head" not in {r["name"] for r in _conn.execute("PRAGMA table_info(class_teachers)")}:
+                _conn.execute("ALTER TABLE class_teachers ADD COLUMN is_head INTEGER DEFAULT 0")
+            _conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_class_head ON class_teachers(class_id) WHERE is_head=1")
+            if "division" not in {r["name"] for r in _conn.execute("PRAGMA table_info(classes)")}:
+                _conn.execute("ALTER TABLE classes ADD COLUMN division TEXT DEFAULT ''")
+            for row in _conn.execute("SELECT id, grade FROM classes WHERE COALESCE(division,'')='' AND COALESCE(grade,'')!=''").fetchall():
+                div = infer_division(row["grade"])
+                if div:
+                    _conn.execute("UPDATE classes SET division=? WHERE id=?", (div, row["id"]))
+            if "can_teach" not in {r["name"] for r in _conn.execute("PRAGMA table_info(users)")}:
+                _conn.execute("ALTER TABLE users ADD COLUMN can_teach INTEGER DEFAULT 0")
+                _conn.execute("UPDATE users SET can_teach=1 WHERE role='teacher'")
+            # 为尚无 staff_roles 的旧学校管理员补齐校长（principal）岗位
+            for row in _conn.execute(
+                "SELECT id, school_id FROM users WHERE role='admin' AND school_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM staff_roles sr WHERE sr.user_id=users.id AND sr.school_id=users.school_id)"
+            ).fetchall():
+                _conn.execute(
+                    "INSERT OR IGNORE INTO staff_roles (school_id, user_id, role_type, division, grade, subject, created_at) "
+                    "VALUES (?, ?, 'principal', '', '', '', ?)",
+                    (row["school_id"], row["id"], now()),
+                )
         return _conn
 
 
