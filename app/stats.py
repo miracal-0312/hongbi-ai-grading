@@ -99,47 +99,126 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
     if not st:
         return {}
     cond = " AND s.published=1" if published_only else ""
-    subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.created_at, e.title, e.subject, e.owner_id FROM submissions s
-                    JOIN exams e ON e.id = s.exam_id WHERE s.student_id=? AND s.status='done'{cond} ORDER BY s.created_at""", student_id)
+    raw_subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.student_read_at,
+                        s.parent_ack_at, s.parent_ack_by, s.parent_ack_note, s.created_at,
+                        e.title, e.subject, e.owner_id FROM submissions s
+                        JOIN exams e ON e.id = s.exam_id WHERE s.student_id=? AND s.status='done'{cond} ORDER BY s.id""", student_id)
+    # 同一场考试若有重复答卷，只取最新一份
+    latest_by_exam: dict[int, int] = {}
+    for s in raw_subs:
+        latest_by_exam[s["exam_id"]] = s["id"]
+    subs = [s for s in raw_subs if latest_by_exam[s["exam_id"]] == s["id"]]
+    subs.sort(key=lambda s: (s.get("created_at") or 0, s["id"]))
     if subjects is not None:
         subs = [s for s in subs if (s["subject"] or "").strip() in subjects or (owner_id is not None and s["owner_id"] == owner_id)]
+
+    mastery = {
+        r["item_id"]: bool(r["mastered"])
+        for r in db.q("SELECT item_id, mastered FROM wrong_mastery WHERE student_id=?", student_id)
+    }
     kn = defaultdict(lambda: [0.0, 0.0, 0])
     errs: dict[str, int] = defaultdict(int)
     wrong = []
+    sub_weak_kps: dict[int, list[str]] = {}
     for s in subs:
-        items = db.q("""SELECT i.qno, i.score, i.max_score, i.correct, i.error_type, q.knowledge, q.stem FROM items i
-                        LEFT JOIN questions q ON q.exam_id=? AND q.qno=i.qno WHERE i.submission_id=?""", s["exam_id"], s["id"])
+        items = db.q("""SELECT i.id, i.qno, i.score, i.max_score, i.correct, i.error_type, q.knowledge, q.stem FROM items i
+                        LEFT JOIN questions q ON q.exam_id=? AND q.qno=i.qno WHERE i.submission_id=? ORDER BY i.id""", s["exam_id"], s["id"])
+        sub_kp_loss: dict[str, float] = defaultdict(float)
         for it in items:
             ok = _is_correct(it)
+            sc = float(it["score"] or 0)
+            mx = float(it["max_score"] or 0)
             for k in [x.strip() for x in (it["knowledge"] or "未标注").replace("，", "、").split("、") if x.strip()]:
-                kn[k][0] += float(it["score"] or 0)
-                kn[k][1] += float(it["max_score"] or 0)
+                kn[k][0] += sc
+                kn[k][1] += mx
                 kn[k][2] += 0 if ok else 1
+                if not ok and mx > sc:
+                    sub_kp_loss[k] += (mx - sc)
             if not ok:
                 if it["error_type"] and it["error_type"] != "无错误":
                     errs[it["error_type"]] += 1
-                wrong.append({"exam": s["title"], "submission_id": s["id"], "qno": it["qno"], "knowledge": it["knowledge"],
-                              "score": it["score"], "max_score": it["max_score"], "error_type": it["error_type"], "stem": (it["stem"] or "")[:80]})
+                wrong.append({
+                    "item_id": it["id"], "exam": s["title"], "exam_id": s["exam_id"], "subject": s["subject"] or "",
+                    "submission_id": s["id"], "qno": it["qno"], "knowledge": it["knowledge"] or "",
+                    "score": it["score"], "max_score": it["max_score"], "error_type": it["error_type"] or "",
+                    "stem": (it["stem"] or "")[:120], "created_at": s["created_at"],
+                    "mastered": mastery.get(it["id"], False),
+                })
+        sub_weak_kps[s["id"]] = [k for k, _ in sorted(sub_kp_loss.items(), key=lambda x: -x[1])[:3]]
+
     knowledge = sorted(({"name": k, "rate": round(v[0] / v[1], 3) if v[1] else 0, "wrong": v[2]} for k, v in kn.items()), key=lambda r: r["rate"])
+    exams_out = []
+    for s in subs:
+        cavg, crank = _class_avg_and_rank(s["exam_id"], st.get("class_id"), s["total"], published_only=published_only)
+        exams_out.append({
+            "submission_id": s["id"], "exam_id": s["exam_id"], "title": s["title"], "subject": s["subject"] or "",
+            "total": s["total"], "max_total": s["max_total"], "published": s["published"], "created_at": s["created_at"],
+            "class_avg": cavg, "rank": crank,
+            "student_read_at": s.get("student_read_at") or 0,
+            "unread": bool(s.get("published")) and not (s.get("student_read_at") or 0),
+            "parent_ack_at": s.get("parent_ack_at") or 0,
+            "parent_ack_by": s.get("parent_ack_by") or "",
+            "parent_ack_note": s.get("parent_ack_note") or "",
+        })
+
+    # 最近一次考试摘要（含与班均差值、较上次同科/总体进退步、主要丢分知识点，P-3）
+    latest_summary = None
+    if exams_out:
+        lat = exams_out[-1]
+        prev = next((e for e in reversed(exams_out[:-1]) if e["subject"] and e["subject"] == lat["subject"]), None)
+        if not prev and len(exams_out) >= 2:
+            prev = exams_out[-2]
+        vs_avg = round(float(lat["total"] or 0) - float(lat["class_avg"]), 1) if lat["class_avg"] is not None else None
+        prev_delta = None
+        if prev:
+            r_cur = (float(lat["total"] or 0) / float(lat["max_total"])) if lat["max_total"] else 0.0
+            r_prv = (float(prev["total"] or 0) / float(prev["max_total"])) if prev["max_total"] else 0.0
+            prev_delta = {
+                "prev_title": prev["title"],
+                "same_subject": bool(prev["subject"] and prev["subject"] == lat["subject"]),
+                "score_delta": round(float(lat["total"] or 0) - float(prev["total"] or 0), 1),
+                "rate_delta": round((r_cur - r_prv) * 100, 1),
+            }
+        latest_summary = {
+            **lat,
+            "vs_avg": vs_avg,
+            "prev_delta": prev_delta,
+            "weak_kps": sub_weak_kps.get(lat["submission_id"], []),
+        }
+
     return {
         "student": st,
-        "exams": [{"submission_id": s["id"], "exam_id": s["exam_id"], "title": s["title"], "subject": s["subject"], "total": s["total"],
-                   "max_total": s["max_total"], "published": s["published"], "created_at": s["created_at"],
-                   "class_avg": _avg(s["exam_id"]), "rank": _rank(s["exam_id"], s["total"])} for s in subs],
+        "exams": exams_out,
+        "subjects": sorted({e["subject"] for e in exams_out if e["subject"]}),
+        "latest_summary": latest_summary,
+        "unread_count": sum(1 for e in exams_out if e["unread"]),
         "knowledge": knowledge,
         "weak": [k for k in knowledge if k["rate"] < 0.6][:5],
         "error_types": sorted(errs.items(), key=lambda x: -x[1]),
-        "wrong": wrong[-50:],
+        "wrong": wrong,
         "scope_subjects": sorted(subjects) if subjects is not None else None,
     }
 
 
-def _avg(exam_id: int) -> float | None:
-    r = db.one("SELECT AVG(total) AS a FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL", exam_id)
-    return round(r["a"], 1) if r and r["a"] is not None else None
-
-
-def _rank(exam_id: int, total) -> dict:
-    rows = db.q("SELECT total FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL", exam_id)
-    better = sum(1 for r in rows if (r["total"] or 0) > (total or 0))
-    return {"rank": better + 1, "of": len(rows)}
+def _class_avg_and_rank(exam_id: int, class_id: int | None, total, published_only: bool = False) -> tuple[float | None, dict]:
+    """按学生所在班级计算均分与排名（每人只取最新一份；学生/家长端仅统计已发布答卷，S-2）。"""
+    conds = ["s.exam_id=?", "s.status='done'", "s.student_id IS NOT NULL"]
+    args: list = [exam_id]
+    if published_only:
+        conds.append("s.published=1")
+    if class_id is not None:
+        conds.append("st.class_id=?")
+        args.append(class_id)
+    rows = db.q(f"""SELECT s.id, s.student_id, s.total FROM submissions s
+                    JOIN students st ON st.id = s.student_id
+                    WHERE {' AND '.join(conds)} ORDER BY s.id""", *args)
+    latest: dict[int, float] = {}
+    for r in rows:
+        latest[r["student_id"]] = float(r["total"] or 0)
+    totals = list(latest.values())
+    if not totals:
+        return None, {"rank": None, "of": 0}
+    avg = round(statistics.mean(totals), 1)
+    my = float(total or 0)
+    better = sum(1 for t in totals if t > my)
+    return avg, {"rank": better + 1, "of": len(totals)}

@@ -344,7 +344,7 @@ async function tabSubs(e) {
         <td>${statusRow(s)}</td>
         <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}` : ''}</td>
         <td>${s.status === 'done' ? (s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
-        <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}</td>
+        <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}${s.parent_ack_at ? ` <span class="pill ok" title="${esc(s.parent_ack_by)} ${fmtDate(s.parent_ack_at)} ${esc(s.parent_ack_note || '')}">家长已阅</span>` : ''}</td>
         <td class="n" style="white-space:nowrap">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">${s.needs_review && !ro ? '复核' : '查看'}</a>` : ''}
           ${!ro && s.status === 'error' ? `<button class="btn sm" data-retry="${s.id}">重试</button>` : ''} ${ro ? '' : `<button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td></tr>`).join('')}</table>`
       : `<div class="empty">${subs.length ? '没有符合筛选条件的答卷' : '还没有答卷'}</div>`}</div>`;
@@ -413,7 +413,7 @@ async function tabStats(e) {
     <div class="small muted" style="margin-top:6px">及格线 60%，优秀线 85%。同一学生重复上传时只计最新一份。</div></div>` : '';
   T.innerHTML = `${clsBar}<div class="kpis" style="margin-bottom:14px">${[['人数', s.count], ['平均分', fmt(s.avg)], ['最高分', fmt(s.max)], ['最低分', fmt(s.min)], ['及格率', pct(s.pass_rate)], ['优秀率', pct(s.excellent_rate)], ['标准差', fmt(s.std)], ['满分', fmt(s.max_total)]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
     ${cmp}
-    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));margin-bottom:14px">
+    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));margin-bottom:14px">
       <div class="card"><h3 style="font-size:16px">分数分布（按得分率）</h3>
         <div class="distr">${s.distribution.map(d => `<div style="height:${d.count / maxBin * 100}%;opacity:${d.count ? 1 : .15}"><span>${d.count || ''}</span></div>`).join('')}</div>
         <div class="distrl">${s.distribution.map((d, i) => `<span>${i * 10}</span>`).join('')}</div></div>
@@ -461,6 +461,7 @@ async function renderReview(sid, opt = {}) {
         <div style="flex:1"><label class="f">学生</label><select id="stu" ${ro ? 'disabled' : ''}><option value="">— 请选择 —</option>${students.map(x => `<option value="${x.id}" ${x.id === s.student_id ? 'selected' : ''}>${esc(x.name)}（${esc(x.student_no)}）</option>`).join('')}</select>
           <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + ({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
         ${(s.issues || []).length ? `<div style="margin-top:10px;background:var(--warnsoft);border-radius:8px;padding:8px 10px" class="small">${s.issues.map(esc).join('<br>')}</div>` : ''}
+        ${s.parent_ack_at ? `<div style="margin-top:8px;background:var(--oksoft);border-radius:8px;padding:6px 10px" class="small"><b>家长已阅签字</b>：${esc(s.parent_ack_by)}（${fmtDate(s.parent_ack_at)}）${s.parent_ack_note ? ' · ' + esc(s.parent_ack_note) : ''}</div>` : ''}
         ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（视为全部已复核）。</div>` : ''}
         <div class="row" style="margin-top:12px">
           ${ro ? `<span class="pill ${s.published ? 'ok' : ''}">${s.published ? '已发布' : '未发布'}</span>` : `<button class="btn ${s.published ? 'alt' : 'red'}" id="pubone">${s.published ? '取消发布' : '确认并发布'}</button>`}
@@ -617,8 +618,12 @@ async function renderStudent(id) {
     : (ME.role === 'teacher' || ME.role === 'admin'
       ? `<span class="pill warn">限定视角 · 仅 ${esc((p.scope_subjects || []).join('、') || '本人出卷')} 学科</span>`
       : '');
+  const link = sid => `#/sub/${sid}`;
   main.innerHTML = `<div class="head"><a href="javascript:history.back()" class="btn ghost sm">← 返回</a><h1>${esc(s.name)}</h1><span class="pill">${esc(s.student_no)}</span><span class="pill">${esc(s.class_name || '')}</span>${scopePill}</div>
-    ${profileHTML(p, sid => `#/sub/${sid}`)}`;
+    <div id="tprof"></div>`;
+  const box = $('#tprof');
+  box.innerHTML = profileHTML(p, link, {});
+  bindProfileSubj(box, p, link, {});
 }
 
 register('exams', ['teacher', 'admin'], () => renderExams());

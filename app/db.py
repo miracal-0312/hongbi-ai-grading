@@ -123,7 +123,18 @@ CREATE TABLE IF NOT EXISTS submissions (
   published INTEGER DEFAULT 0,
   identify TEXT DEFAULT '',         -- 学生识别方式：qr / omr / filename / manual
   raw TEXT DEFAULT '[]',            -- 上传的原始页面图片
+  student_read_at REAL DEFAULT 0,   -- 学生首次查看已发布试卷的时间
+  parent_ack_at REAL DEFAULT 0,     -- 家长已阅签字时间
+  parent_ack_by TEXT DEFAULT '',    -- 签字家长姓名与关系
+  parent_ack_note TEXT DEFAULT '',  -- 家长签字留言
   created_at REAL
+);
+CREATE TABLE IF NOT EXISTS wrong_mastery (
+  student_id INTEGER NOT NULL,
+  item_id INTEGER NOT NULL,
+  mastered INTEGER DEFAULT 1,
+  updated_at REAL,
+  PRIMARY KEY (student_id, item_id)
 );
 CREATE TABLE IF NOT EXISTS items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +190,31 @@ def file_abs(rel: str) -> Path:
     return settings.data_dir / rel
 
 
+def cleanup_files(paths: list[str] | set[str]) -> int:
+    """安全删除不再被数据库引用的磁盘图片文件（仅限 data/files 目录内）。"""
+    cands = sorted({str(p).lstrip("/") for p in paths if p and str(p).lstrip("/").startswith("files/")})
+    if not cands:
+        return 0
+    files_root = (settings.data_dir / "files").resolve()
+    removed = 0
+    for rel in cands:
+        # 检查是否仍有其他记录引用该图片
+        if (
+            one("SELECT 1 AS x FROM template_pages WHERE image=?", rel)
+            or one("SELECT 1 AS x FROM items WHERE crop=?", rel)
+            or one("SELECT 1 AS x FROM submissions WHERE pages LIKE ? OR raw LIKE ?", f"%{rel}%", f"%{rel}%")
+        ):
+            continue
+        try:
+            fp = (settings.data_dir / rel).resolve()
+            if files_root in fp.parents and fp.is_file():
+                fp.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def infer_division(grade: str | None) -> str:
     """按年级名自动推断学部（小学 / 初中 / 高中）。"""
     g = str(grade or "").strip()
@@ -215,6 +251,15 @@ def conn() -> sqlite3.Connection:
             if "can_teach" not in {r["name"] for r in _conn.execute("PRAGMA table_info(users)")}:
                 _conn.execute("ALTER TABLE users ADD COLUMN can_teach INTEGER DEFAULT 0")
                 _conn.execute("UPDATE users SET can_teach=1 WHERE role='teacher'")
+            sub_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(submissions)")}
+            for col, ddl in (
+                ("student_read_at", "REAL DEFAULT 0"),
+                ("parent_ack_at", "REAL DEFAULT 0"),
+                ("parent_ack_by", "TEXT DEFAULT ''"),
+                ("parent_ack_note", "TEXT DEFAULT ''"),
+            ):
+                if col not in sub_cols:
+                    _conn.execute(f"ALTER TABLE submissions ADD COLUMN {col} {ddl}")
             # 为尚无 staff_roles 的旧学校管理员补齐校长（principal）岗位
             for row in _conn.execute(
                 "SELECT id, school_id FROM users WHERE role='admin' AND school_id IS NOT NULL "

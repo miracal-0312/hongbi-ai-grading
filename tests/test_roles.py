@@ -814,3 +814,157 @@ def test_v07_leader_concurrent_teaching_and_principal_guard(srv, world):
     assert call(srv, "PUT", f"/api/school/staff/{combo_id}/roles", {"roles": [{"role_type": "principal"}]}, A)[0] == 200
     assert call(srv, "PUT", f"/api/school/staff/{combo_id}/roles", {"roles": [{"role_type": "grade_head", "division": "高中", "grade": "高三"}]}, A)[0] == 200
 
+
+# ---------------------------------------------------------------- v0.8 安全闭环与学生/家长端升级
+def _raw_get(base, path, tok=None, extra=None):
+    h = {**(extra or {})}
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    req = urllib.request.Request(base + path, method="GET", headers=h)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_v08_security_file_auth_query_token_and_reg_guards(srv, world):
+    """验证 C-1 图片鉴权、X-1 禁止普通 API ?token=、S-1 注册校验、P-1 停用学校拦截家长、P-2 家长注册错码报错。"""
+    S, A, T, T2, ST, P = world["S"], world["A"], world["T"], world["T2"], world["ST"], world["P"]
+
+    # X-1：普通 API 不再接受 ?token=
+    assert call(srv, "GET", f"/api/auth/me?token={T}")[0] == 401
+    assert call(srv, "GET", "/api/auth/me", None, T)[0] == 200
+
+    # C-1：/files/ 图片鉴权
+    subs = call(srv, "GET", f"/api/exams/{world['exams'][0]['id']}/submissions", None, T)[1]
+    mine = [s for s in subs if s["name"] == "王芳"][0]
+    other = [s for s in subs if s["name"] != "王芳"][0]
+    p_mine = call(srv, "GET", f"/api/submissions/{mine['id']}", None, ST)[1]
+    p_other = call(srv, "GET", f"/api/submissions/{other['id']}", None, T)[1]
+    img_mine = "/" + p_mine["submission"]["pages"][0]["image"]
+    img_other = "/" + p_other["submission"]["pages"][0]["image"]
+    assert _raw_get(srv, img_mine)[0] == 401                                            # 未登录拒绝
+    assert _raw_get(srv, img_mine, ST)[0] == 200                                        # 本人已发布可读
+    assert _raw_get(srv, img_mine, None, {"Cookie": f"hb_token={ST}"})[0] == 200        # 浏览器 Cookie 可读
+    assert _raw_get(srv, img_other, ST)[0] == 403                                       # 他人答卷图片拒绝
+    assert _raw_get(srv, img_mine, T2)[0] == 403                                        # 非本学科科任老师拒绝
+    assert _raw_get(srv, img_mine, T)[0] == 200                                         # 出卷/班主任可读
+    assert _raw_get(srv, img_mine, P)[0] == 200                                         # 已绑定家长可读
+
+    # S-1 ②：学生不能拿 B 班邀请码认领 A 班已有学号档案
+    c_a = _cls(srv, A, "v08注册校验A班", "高一")
+    c_b = _cls(srv, A, "v08注册校验B班", "高一")
+    call(srv, "POST", f"/api/school/classes/{c_a}/students/import", {"text": "208901,跨班生"}, A)
+    code_b = [c for c in call(srv, "GET", "/api/school/classes", None, A)[1] if c["id"] == c_b][0]["invite_code"]
+    s_bad, d_bad = call(srv, "POST", "/api/auth/register", {
+        "role": "student", "code": code_b, "student_no": "208901", "name": "跨班生", "login": "cross_stu", "password": "123456",
+    })
+    assert s_bad == 400 and "其他班级" in d_bad["detail"]
+
+    # P-2：家长注册传错绑定码直接报错 400（不静默建号）
+    s_pbad, d_pbad = call(srv, "POST", "/api/auth/register", {
+        "role": "parent", "code": "NOPE9999", "login": "p_badcode", "password": "123456", "name": "错码家长",
+    })
+    assert s_pbad == 400 and "绑定码" in d_pbad["detail"]
+    assert call(srv, "POST", "/api/auth/login", {"login": "p_badcode", "password": "123456"})[0] == 401
+
+    # S-1 ① & P-1：停用学校拦截学生注册与家长访问/绑定
+    s_sc, sc = call(srv, "POST", "/api/platform/schools", {
+        "name": "v08停校隔离校", "admin_login": "v08_dis_adm", "admin_password": "123456", "admin_name": "停校管",
+    }, S)
+    assert s_sc == 200
+    adm_tok = call(srv, "POST", "/api/auth/login", {"login": "v08_dis_adm", "password": "123456"})[1]["token"]
+    dis_cid = call(srv, "POST", "/api/school/classes", {"name": "停校1班", "grade": "高一"}, adm_tok)[1]["id"]
+    dis_code = call(srv, "GET", "/api/school/classes", None, adm_tok)[1][0]["invite_code"]
+    dis_sid = call(srv, "POST", "/api/school/students", {"student_no": "9001", "name": "停校生", "class_id": dis_cid}, adm_tok)[1]["id"]
+    dis_bc = call(srv, "GET", "/api/school/students?q=9001", None, adm_tok)[1]["rows"][0]["bind_code"]
+    # 停校前先绑定一位家长
+    p_tok = call(srv, "POST", "/api/auth/register", {
+        "role": "parent", "code": dis_bc, "login": "v08_dis_parent", "password": "123456", "name": "停校家长",
+    })[1]["token"]
+    assert len(call(srv, "GET", "/api/parent/children", None, p_tok)[1]) == 1
+    assert call(srv, "GET", f"/api/students/{dis_sid}/profile", None, p_tok)[0] == 200
+    # 平台停用该校
+    assert call(srv, "PATCH", f"/api/platform/schools/{sc['id']}", {"status": "disabled"}, S)[0] == 200
+    # 停校后：学生不能注册；原家长看不到孩子、看档案 403；新家长不能绑定
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "student", "code": dis_code, "student_no": "9002", "name": "新停校生", "login": "v08_dis_s2", "password": "123456",
+    })[0] == 400
+    assert call(srv, "GET", "/api/parent/children", None, p_tok)[1] == []
+    assert call(srv, "GET", f"/api/students/{dis_sid}/profile", None, p_tok)[0] == 403
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "parent", "code": dis_bc, "login": "v08_dis_p2", "password": "123456", "name": "新停校家长",
+    })[0] == 400
+
+
+def test_v08_student_parent_closed_loop_and_file_cleanup(srv, world):
+    """验证 S-2 本班已发布均分排名、S-3 自助重置码与上限、S-4 错题掌握、S-5 区域联动、S-7 未读、P-3 签字与摘要、P-5 改关系、C-5 清理图片。"""
+    A, T, ST, P = world["A"], world["T"], world["ST"], world["P"]
+
+    # S-7 & S-5 & S-4：未读消红点、试卷含 regions、错题掌握状态切换
+    home0 = call(srv, "GET", "/api/student/home", None, ST)[1]
+    assert home0["exams"] and "latest_summary" in home0 and home0["latest_summary"] is not None
+    first_sub_id = home0["exams"][0]["submission_id"]
+    sub_detail = call(srv, "GET", f"/api/submissions/{first_sub_id}", None, ST)[1]
+    assert isinstance(sub_detail.get("regions"), list)
+    home1 = call(srv, "GET", "/api/student/home", None, ST)[1]
+    assert next(e for e in home1["exams"] if e["submission_id"] == first_sub_id)["unread"] is False
+    if home1["wrong"]:
+        wid = home1["wrong"][0]["item_id"]
+        assert call(srv, "POST", f"/api/student/wrong/{wid}/mastery", {"mastered": True}, ST)[1]["mastered"] is True
+        home2 = call(srv, "GET", "/api/student/home", None, ST)[1]
+        assert next(w for w in home2["wrong"] if w["item_id"] == wid)["mastered"] is True
+        assert call(srv, "POST", f"/api/student/wrong/{wid}/mastery", {"mastered": False}, ST)[1]["mastered"] is False
+
+    # S-3：学生自助重置绑定码 + 单个学生最多绑定 6 位家长
+    old_bc = home1["bind_code"]
+    r_rst = call(srv, "POST", "/api/student/bind-code/reset", {}, ST)
+    assert r_rst[0] == 200 and r_rst[1]["bind_code"] != old_bc
+    new_bc = r_rst[1]["bind_code"]
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "parent", "code": old_bc, "login": "v08_oldbc_p", "password": "123456", "name": "旧码",
+    })[0] == 400
+    # 用单独一名新学生验证 6 人上限
+    cid_lim = _cls(srv, A, "v08绑定上限班", "高一")
+    call(srv, "POST", "/api/school/students", {"student_no": "208601", "name": "上限生", "class_id": cid_lim}, A)
+    bc_lim = call(srv, "GET", "/api/school/students?q=208601", None, A)[1]["rows"][0]["bind_code"]
+    for i in range(6):
+        assert call(srv, "POST", "/api/auth/register", {
+            "role": "parent", "code": bc_lim, "login": f"v08_plim_{i}", "password": "123456", "name": f"家长{i}",
+        })[0] == 200
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "parent", "code": bc_lim, "login": "v08_plim_7", "password": "123456", "name": "第七人",
+    })[0] == 400
+
+    # P-3 & P-5：家长改关系无需解绑 + 家长已阅签字 + 教师端可见已阅回执
+    kids = call(srv, "GET", "/api/parent/children", None, P)[1]
+    wf = [k for k in kids if k["name"] == "王芳"][0]
+    assert wf["latest"] is not None
+    assert call(srv, "PATCH", f"/api/parent/children/{wf['id']}", {"relation": "父亲"}, P)[0] == 200
+    assert [k for k in call(srv, "GET", "/api/parent/children", None, P)[1] if k["id"] == wf["id"]][0]["relation"] == "父亲"
+    s_ack, d_ack = call(srv, "POST", f"/api/parent/submissions/{first_sub_id}/ack", {"note": "已陪孩子订正错题"}, P)
+    assert s_ack == 200 and d_ack["parent_ack_at"] > 0 and "父亲" in d_ack["parent_ack_by"]
+    t_subs = call(srv, "GET", f"/api/exams/{home0['exams'][0]['exam_id']}/submissions", None, T)[1]
+    t_row = [x for x in t_subs if x["id"] == first_sub_id][0]
+    assert t_row["parent_ack_at"] > 0 and t_row["parent_ack_note"] == "已陪孩子订正错题"
+
+    # S-2：撤回同班另一名学生答卷后，学生端 rank.of 与 class_avg 立即剔除未发布答卷
+    eid = home0["exams"][0]["exam_id"]
+    other_sub = [x for x in t_subs if x["student_id"] and x["id"] != first_sub_id and x["published"]][0]
+    before_of = call(srv, "GET", "/api/student/home", None, ST)[1]["exams"][0]["rank"]["of"]
+    call(srv, "POST", f"/api/exams/{eid}/publish", {"ids": [other_sub["id"]], "unpublish": True}, T)
+    after_of = call(srv, "GET", "/api/student/home", None, ST)[1]["exams"][0]["rank"]["of"]
+    assert after_of == before_of - 1
+    call(srv, "POST", f"/api/exams/{eid}/publish", {"ids": [other_sub["id"]]}, T)  # 还原
+
+    # C-5：删除考试同步清理磁盘模板图片
+    t_cid = call(srv, "GET", "/api/teacher/classes", None, T)[1][0]["id"]
+    tmp_eid = call(srv, "POST", "/api/exams", {"title": "v08删图测试", "subject": "数学", "kind": "A", "class_ids": [t_cid]}, T)[1]["id"]
+    tmp_exam = call(srv, "GET", f"/api/exams/{tmp_eid}", None, T)[1]
+    tpl_img = "/" + tmp_exam["pages"][0]["image"]
+    assert _raw_get(srv, tpl_img, T)[0] == 200
+    assert call(srv, "DELETE", f"/api/exams/{tmp_eid}", None, T)[0] == 200
+    assert _raw_get(srv, tpl_img, T)[0] == 404
+
+

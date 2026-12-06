@@ -4,6 +4,53 @@
 
 ---
 
+## v0.8.0 安全闭环与学生/家长端全面升级（2026-12-06）
+
+清零 [docs/产品与设计问题清单.md](docs/产品与设计问题清单.md) 中全部剩余 P0 安全漏洞，全面补齐学生端、家长端学习与家校互动闭环，并增强跨端卷面缩放、移动端响应式与磁盘文件清理能力。
+
+### 安全与底层修复
+
+- **受鉴权保护的文件代理**（C-1，`app/main.py`、`app/auth.py`、`app/routes/account.py`）：
+  - 移除无鉴权的 `/files` 静态目录挂载，改为 `/files/{path:path}` 鉴权代理接口，严格按登录态与考试/答卷/模板归属权限校验（学生/家长仅可访问自己或孩子已发布答卷的对齐页，禁止访问 `raw` 原图、他人答卷或未发布答卷）。
+  - 登录、注册、改密与 `/api/auth/me` 同步设置 `HttpOnly; SameSite=Lax` Cookie（`hb_token`），保障浏览器 `<img>` 卷面图片无缝鉴权加载，退出登录时清除 Cookie。
+- **收敛 URL Query Token**（X-1 / C-2，`app/auth.py`）：普通 API 接口禁止通过 `?token=` 认证，仅在 `/files/` 路径保留兼容。
+- **学生与家长注册/停校防线**（S-1 ①②、P-1、P-2，`app/routes/account.py`、`app/routes/family.py`、`app/auth.py`）：
+  - 学生自助注册强制校验所属学校 `status='active'`，且认领已有学号档案时必须匹配当前班级邀请码（防止跨班认领他班档案）。
+  - 学校被停用后，同步拦截家长端绑定、孩子列表、学情档案、试卷详情与图片访问。
+  - 家长注册填写非空错误绑定码时直接返回 400 明确提示，不再静默跳过。
+- **孤儿图片自动清理**（C-5，`app/db.py`、`app/routes/teacher.py`）：删除考试或答卷时同步清理 `data/files/` 下不再被数据库引用的磁盘图片与 `wrong_mastery` 记录。
+
+### 学生端与家长端升级
+
+- **本班已发布均分与排名口径**（S-2，`app/stats.py`）：学生与家长端的“本班均分”和“排名”改为严格按学生所在 `class_id` 且 `published=1` 计算（同一学生重复答卷仅计最新一份）。
+- **家长绑定安全**（S-3，`app/routes/family.py`、`static/js/family.js`）：单个学生最多绑定 6 位家长；学生端支持一键自助重置家长绑定码，并展示已绑定家长的脱敏手机号与绑定时间。
+- **错题本全面升级**（S-4，`app/db.py`、`app/stats.py`、`app/routes/family.py`、`static/js/family.js`）：新增 `wrong_mastery` 表，取消 50 条硬截断，展示题干摘要，支持按学科、掌握状态（待复习/已掌握/全部）和关键词筛选及一键切换掌握状态。
+- **试卷解析联动与分步得分**（S-5 / S-7 / C-4，`app/routes/teacher.py`、`static/common.js`、`static/js/family.js`）：
+  - 点击任意题目展开解析时联动高亮并滚动到左侧卷面对应位置；展示解答题各步骤得分明细；新增“仅看错题”开关。
+  - 卷面查看新增缩放工具条（60%–250% / 适应宽度）与全屏灯箱预览（SVG 批红与高亮同步缩放），教师复核页与学生/家长试卷页共用。
+  - 新发布的试卷标注“新成绩/未读”徽标，学生打开查看后自动标记已读（`student_read_at`）。
+- **学科趋势筛选与家长已阅签字**（S-6 / P-3 / P-5 / C-3，`app/stats.py`、`app/routes/family.py`、`static/js/family.js`、`static/js/teacher.js`）：
+  - 学情档案新增学科筛选 Tab，移除原正则裁剪 HTML 逻辑。
+  - 家长端多孩切换卡片显示最新成绩与待签字数；孩子学情页顶部展示“最近一次考试摘要”（与班均差值、较上次进退步、本次主要丢分点）。
+  - 新增“家长已阅签字”（可选留言），教师端答卷列表与复核页实时回显“家长已阅”标识及签字详情；家长支持直接修改绑定关系无需先解绑。
+  - 优化移动端（`<760px`）网格与表格横向滚动体验。
+
+### 接口变化
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/files/{path:path}` | 替换原无鉴权静态挂载，校验登录与文件归属权限 |
+| POST | `/api/student/bind-code/reset` | 学生自助重置家长绑定码 |
+| POST | `/api/student/wrong/{id}/mastery` | 学生切换错题“已掌握/待复习”状态 `{mastered}` |
+| PATCH | `/api/parent/children/{id}` | 家长修改与已绑定孩子的关系 `{relation}` |
+| POST | `/api/parent/submissions/{id}/ack` | 家长已阅签字确认 `{note?}` |
+
+### 测试
+
+新增 `test_v08_security_file_auth_query_token_and_reg_guards` 与 `test_v08_student_parent_closed_loop_and_file_cleanup` 两组完整回归测试。
+
+---
+
 ## v0.7.0 学校组织架构（学部/年级）与统一多岗位 RBAC（2026-12-06）
 
 按 [docs/角色与权限规划.md](docs/角色与权限规划.md) 三-C 规划落地，建立 **学校 → 学部 → 年级 → 班级** 组织架构与统一校内多岗位权限底座，支持校长、学部负责人、年级负责人、备课组长分层分权，以及任意负责人兼任教师（管理职责与教学职责叠加，无需切换账号）。

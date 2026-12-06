@@ -136,7 +136,25 @@ def token_of(request: Request) -> str:
     h = request.headers.get("authorization", "")
     if h.lower().startswith("bearer "):
         return h[7:].strip()
-    return request.headers.get("x-token", "") or request.query_params.get("token", "")
+    x = request.headers.get("x-token", "").strip()
+    if x:
+        return x
+    ck = request.cookies.get("hb_token", "").strip()
+    if ck:
+        return ck
+    # X-1：仅允许文件访问路径通过 query 参数携带 token，普通 API 禁止 ?token=
+    if request.url.path.startswith("/files/"):
+        return request.query_params.get("token", "").strip()
+    return ""
+
+
+def set_auth_cookie(resp, token: str) -> None:
+    days = int(sysconf.system().get("session_days") or SESSION_DAYS)
+    resp.set_cookie("hb_token", token, max_age=days * 86400, httponly=True, samesite="lax", path="/")
+
+
+def clear_auth_cookie(resp) -> None:
+    resp.delete_cookie("hb_token", path="/")
 
 
 def public_user(u: dict) -> dict:
@@ -471,6 +489,13 @@ def check_class(u: dict, class_id: int, manage: bool = False) -> dict:
     raise PermissionError("没有权限访问这个班级")
 
 
+def school_active(school_id: int | None) -> bool:
+    if not school_id:
+        return True
+    sch = db.one("SELECT status FROM schools WHERE id=?", school_id)
+    return bool(sch and sch["status"] == "active")
+
+
 def check_student(u: dict, student_id: int) -> dict:
     s = db.one("SELECT * FROM students WHERE id=?", student_id)
     if not s:
@@ -479,6 +504,8 @@ def check_student(u: dict, student_id: int) -> dict:
     if r == "student" and s["user_id"] == u["id"]:
         return s
     if r == "parent" and student_id in child_ids(u["id"]):
+        if not school_active(s["school_id"]):
+            raise PermissionError("孩子所在学校已停用")
         return s
     if r in ("admin", "teacher") and s["school_id"] == u.get("school_id"):
         p_cids = school_panel_class_ids(u)
@@ -506,3 +533,41 @@ def check_submission_view(u: dict, sid: int) -> dict:
         check_student(u, sub["student_id"])
         return sub
     raise PermissionError("没有权限查看这份答卷")
+
+
+def check_file_access(u: dict, rel: str) -> bool:
+    """校验登录用户是否有权访问 /files/... 下的图片资源（C-1）。"""
+    rel = str(rel or "").lstrip("/")
+    if not rel.startswith("files/"):
+        return False
+    if u["role"] == "super":
+        return True
+    # 1. 答卷对齐页（学生/家长仅允许访问 pages，不允许访问 raw 原图）
+    for sub in db.q("SELECT id, pages, raw FROM submissions WHERE pages LIKE ? OR raw LIKE ?", f"%{rel}%", f"%{rel}%"):
+        in_pages = any(isinstance(p, dict) and p.get("image") == rel for p in (sub.get("pages") or []))
+        in_raw = rel in (sub.get("raw") or [])
+        if not in_pages and not in_raw:
+            continue
+        if in_raw and not in_pages and u["role"] in ("student", "parent"):
+            continue
+        try:
+            check_submission_view(u, sub["id"])
+            return True
+        except (PermissionError, LookupError):
+            pass
+    # 2. 切题小图（仅教职工）
+    if u["role"] in ("teacher", "admin"):
+        for it in db.q("SELECT submission_id FROM items WHERE crop=?", rel):
+            try:
+                check_submission_view(u, it["submission_id"])
+                return True
+            except (PermissionError, LookupError):
+                pass
+        # 3. 试卷模板页（仅教职工）
+        for tp in db.q("SELECT exam_id FROM template_pages WHERE image=?", rel):
+            try:
+                check_exam(u, tp["exam_id"])
+                return True
+            except (PermissionError, LookupError):
+                pass
+    return False

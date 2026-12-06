@@ -7,6 +7,13 @@ from starlette.routing import Route
 from .. import auth, db, stats
 from .common import body, me, ok, pint
 
+MAX_PARENTS_PER_STUDENT = 6
+
+
+def _mask_phone(phone: str | None) -> str:
+    p = str(phone or "").strip()
+    return p[:3] + "****" + p[-4:] if len(p) >= 7 else p
+
 
 @auth.require("student")
 async def student_home(request: Request):
@@ -17,20 +24,62 @@ async def student_home(request: Request):
     prof = stats.student_profile(sid, published_only=True)
     st = db.one("SELECT bind_code FROM students WHERE id=?", sid)
     prof["bind_code"] = st["bind_code"]
-    prof["parents"] = db.q("""SELECT u.name, p.relation FROM parent_links p JOIN users u ON u.id=p.parent_id
-                              WHERE p.student_id=?""", sid)
+    parents = db.q("""SELECT u.name, u.phone, p.relation, p.created_at FROM parent_links p JOIN users u ON u.id=p.parent_id
+                      WHERE p.student_id=? ORDER BY p.created_at""", sid)
+    for p in parents:
+        p["phone"] = _mask_phone(p.get("phone"))
+    prof["parents"] = parents
+    prof["max_parents"] = MAX_PARENTS_PER_STUDENT
     return ok(prof)
+
+
+@auth.require("student")
+async def student_reset_bind_code(request: Request):
+    """学生自助重置自己的家长绑定码（S-3）。"""
+    sid = auth.student_id_of(me(request)["id"])
+    if not sid:
+        raise LookupError("没有找到你的学生档案")
+    code = auth.new_code(8, "students", "bind_code")
+    db.update("students", "id=?", (sid,), bind_code=code)
+    return ok({"bind_code": code})
+
+
+@auth.require("student")
+async def student_wrong_mastery(request: Request):
+    """学生标记错题为已掌握或待复习（S-4）。"""
+    sid = auth.student_id_of(me(request)["id"])
+    if not sid:
+        raise LookupError("没有找到你的学生档案")
+    item_id = pint(request)
+    row = db.one("""SELECT i.id FROM items i JOIN submissions s ON s.id=i.submission_id
+                    WHERE i.id=? AND s.student_id=? AND s.published=1""", item_id, sid)
+    if not row:
+        raise LookupError("错题不存在或无权限操作")
+    b = await body(request)
+    mastered = 1 if b.get("mastered", True) else 0
+    now = db.now()
+    if db.one("SELECT 1 AS x FROM wrong_mastery WHERE student_id=? AND item_id=?", sid, item_id):
+        db.run("UPDATE wrong_mastery SET mastered=?, updated_at=? WHERE student_id=? AND item_id=?", mastered, now, sid, item_id)
+    else:
+        db.insert("wrong_mastery", student_id=sid, item_id=item_id, mastered=mastered, updated_at=now)
+    return ok({"item_id": item_id, "mastered": bool(mastered)})
 
 
 @auth.require("parent")
 async def children(request: Request):
-    rows = db.q("""SELECT s.id, s.name, s.student_no, c.name AS class_name, sc.name AS school_name, p.relation FROM parent_links p
-                   JOIN students s ON s.id=p.student_id LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN schools sc ON sc.id=s.school_id
+    rows = db.q("""SELECT s.id, s.name, s.student_no, c.name AS class_name, sc.name AS school_name, p.relation, p.created_at
+                   FROM parent_links p
+                   JOIN students s ON s.id=p.student_id
+                   LEFT JOIN classes c ON c.id=s.class_id
+                   JOIN schools sc ON sc.id=s.school_id AND sc.status='active'
                    WHERE p.parent_id=? ORDER BY p.created_at""", me(request)["id"])
     for r in rows:
-        last = db.one("""SELECT x.total, x.max_total, e.title FROM submissions x JOIN exams e ON e.id=x.exam_id
+        last = db.one("""SELECT x.id AS submission_id, x.total, x.max_total, x.created_at, x.parent_ack_at, e.title, e.subject
+                         FROM submissions x JOIN exams e ON e.id=x.exam_id
                          WHERE x.student_id=? AND x.published=1 AND x.status='done' ORDER BY x.id DESC LIMIT 1""", r["id"])
         r["latest"] = last
+        r["unacked"] = db.one("""SELECT COUNT(*) AS n FROM submissions
+                                 WHERE student_id=? AND published=1 AND status='done' AND COALESCE(parent_ack_at,0)=0""", r["id"])["n"]
     return ok(rows)
 
 
@@ -42,12 +91,30 @@ async def bind_child(request: Request):
                    WHERE s.bind_code=?""", str(b.get("code", "")).strip().upper())
     if not st:
         raise ValueError("绑定码不正确。绑定码在孩子的学生端“家长绑定”页，也可以向老师索取")
+    if not auth.school_active(st["school_id"]):
+        raise ValueError("孩子所在学校已停用，暂不能绑定")
     if db.one("SELECT 1 AS x FROM parent_links WHERE parent_id=? AND student_id=?", u["id"], st["id"]):
         raise ValueError(f"已经绑定过 {st['name']}")
     if db.one("SELECT COUNT(*) AS n FROM parent_links WHERE parent_id=?", u["id"])["n"] >= 10:
         raise ValueError("一个家长账号最多绑定 10 个孩子")
+    if db.one("SELECT COUNT(*) AS n FROM parent_links WHERE student_id=?", st["id"])["n"] >= MAX_PARENTS_PER_STUDENT:
+        raise ValueError(f"该学生已达到最大绑定家长数上限（{MAX_PARENTS_PER_STUDENT}人），请联系班主任")
     db.insert("parent_links", parent_id=u["id"], student_id=st["id"], relation=str(b.get("relation") or "家长")[:10], created_at=db.now())
     return ok({"student": {"id": st["id"], "name": st["name"], "class_name": st["class_name"]}})
+
+
+@auth.require("parent")
+async def update_child_relation(request: Request):
+    """修改与已绑定孩子的关系，无需先解绑（P-5）。"""
+    u = me(request)
+    sid = pint(request)
+    auth.check_student(u, sid)
+    b = await body(request)
+    rel = str(b.get("relation") or "").strip()[:10]
+    if not rel:
+        raise ValueError("请填写与孩子的关系")
+    db.run("UPDATE parent_links SET relation=? WHERE parent_id=? AND student_id=?", rel, u["id"], sid)
+    return ok({"student_id": sid, "relation": rel})
 
 
 @auth.require("parent")
@@ -56,9 +123,32 @@ async def unbind_child(request: Request):
     return ok()
 
 
+@auth.require("parent")
+async def parent_ack_submission(request: Request):
+    """家长已阅电子签字确认（P-3），回传给教师端查看。"""
+    u = me(request)
+    sub = auth.check_submission_view(u, pint(request))
+    link = db.one("SELECT relation FROM parent_links WHERE parent_id=? AND student_id=?", u["id"], sub["student_id"])
+    rel = (link["relation"] if link else "家长") or "家长"
+    b = {}
+    try:
+        b = await body(request)
+    except ValueError:
+        pass
+    note = str(b.get("note") or "").strip()[:200]
+    now = db.now()
+    by = f"{u['name']}（{rel}）"
+    db.update("submissions", "id=?", (sub["id"],), parent_ack_at=now, parent_ack_by=by, parent_ack_note=note)
+    return ok({"parent_ack_at": now, "parent_ack_by": by, "parent_ack_note": note})
+
+
 routes = [
     Route("/api/student/home", student_home),
+    Route("/api/student/bind-code/reset", student_reset_bind_code, methods=["POST"]),
+    Route("/api/student/wrong/{id:int}/mastery", student_wrong_mastery, methods=["POST"]),
     Route("/api/parent/children", children),
     Route("/api/parent/bind", bind_child, methods=["POST"]),
+    Route("/api/parent/children/{id:int}", update_child_relation, methods=["PATCH"]),
     Route("/api/parent/children/{id:int}", unbind_child, methods=["DELETE"]),
+    Route("/api/parent/submissions/{id:int}/ack", parent_ack_submission, methods=["POST"]),
 ]

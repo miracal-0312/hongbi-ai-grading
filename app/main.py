@@ -44,11 +44,27 @@ async def healthz(request: Request):
     return JSONResponse({"ok": True})
 
 
+@auth.require()
+async def serve_file(request: Request):
+    """受鉴权保护的文件代理（C-1）：校验登录与资源归属权限后再返回 data/files 内图片。"""
+    sub = request.path_params.get("path", "").lstrip("/")
+    if not sub or ".." in sub.split("/"):
+        return auth.err(404, "文件不存在")
+    files_root = (settings.data_dir / "files").resolve()
+    fp = (files_root / sub).resolve()
+    if files_root not in fp.parents or not fp.is_file():
+        return auth.err(404, "文件不存在")
+    u = request.state.user
+    if not auth.check_file_access(u, f"files/{sub}"):
+        return auth.err(403, "没有权限访问该文件")
+    return FileResponse(fp, headers={"Cache-Control": "private, max-age=300"})
+
+
 routes = [
     Route("/", root), Route("/login", page_login), Route("/app", page_app), Route("/healthz", healthz),
     Route("/student", root), Route("/parent", root),
     *account.routes, *platform.routes, *school.routes, *teacher.routes, *family.routes,
-    Mount("/files", app=StaticFiles(directory=str(db.data_path("files", ".keep").parent)), name="files"),
+    Route("/files/{path:path}", serve_file),
     Mount("/static", app=StaticFiles(directory=str(ROOT / "static")), name="static"),
 ]
 

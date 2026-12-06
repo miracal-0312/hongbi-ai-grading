@@ -198,13 +198,38 @@ async def exam_patch(request: Request):
     return ok()
 
 
+def _collect_sub_files(sub_ids: list[int]) -> set[str]:
+    paths: set[str] = set()
+    if not sub_ids:
+        return paths
+    marks = ",".join("?" * len(sub_ids))
+    for s in db.q(f"SELECT pages, raw FROM submissions WHERE id IN ({marks})", *sub_ids):
+        for p in s.get("pages") or []:
+            if isinstance(p, dict) and p.get("image"):
+                paths.add(p["image"])
+        for r in s.get("raw") or []:
+            if isinstance(r, str) and r:
+                paths.add(r)
+    for it in db.q(f"SELECT crop FROM items WHERE submission_id IN ({marks}) AND COALESCE(crop,'')!=''", *sub_ids):
+        paths.add(it["crop"])
+    return paths
+
+
 @auth.require("teacher")
 async def exam_delete(request: Request):
     e = auth.check_exam(me(request), pint(request), write=True)
+    sub_ids = [r["id"] for r in db.q("SELECT id FROM submissions WHERE exam_id=?", e["id"])]
+    files = _collect_sub_files(sub_ids)
+    for tp in db.q("SELECT image FROM template_pages WHERE exam_id=? AND COALESCE(image,'')!=''", e["id"]):
+        files.add(tp["image"])
     with db.tx():
+        if sub_ids:
+            marks = ",".join("?" * len(sub_ids))
+            db.run(f"DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id IN ({marks}))", *sub_ids)
         for t, col in (("items", "submission_id IN (SELECT id FROM submissions WHERE exam_id=?)"), ("submissions", "exam_id=?"),
                        ("questions", "exam_id=?"), ("regions", "exam_id=?"), ("template_pages", "exam_id=?"), ("exams", "id=?")):
             db.run(f"DELETE FROM {t} WHERE {col}", e["id"])
+    db.cleanup_files(files)
     sysconf.audit(request, "exam_delete", e["title"], school_id=e["school_id"])
     return ok()
 
@@ -315,6 +340,7 @@ async def submissions_list(request: Request):
     e = auth.check_exam(u, pint(request))
     allowed = auth.exam_visible_class_ids(u, e)
     rows = db.q("""SELECT s.id, s.source_name, s.status, s.status_msg, s.total, s.max_total, s.needs_review, s.published,
+                   s.student_read_at, s.parent_ack_at, s.parent_ack_by, s.parent_ack_note,
                    s.identify, s.issues, s.student_id, s.created_at, st.name, st.student_no, st.class_id, c.name AS class_name
                    FROM submissions s LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
                    WHERE s.exam_id=? ORDER BY s.id""", e["id"])
@@ -363,6 +389,7 @@ def submission_payload(sid: int, for_family: bool = False) -> dict:
     exam = db.one("SELECT id, title, subject, kind, rule, owner_id FROM exams WHERE id=?", sub["exam_id"])
     items = db.q("SELECT * FROM items WHERE submission_id=? ORDER BY id", sid)
     qs = db.q("SELECT * FROM questions WHERE exam_id=? ORDER BY sort", sub["exam_id"])
+    rgs = db.q("SELECT page_no, qno, kind, bbox FROM regions WHERE exam_id=? AND COALESCE(qno,'')!=''", sub["exam_id"])
     st = db.one("""SELECT s.id, s.name, s.student_no, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                    WHERE s.id=?""", sub["student_id"]) if sub["student_id"] else None
     if for_family:
@@ -370,13 +397,15 @@ def submission_payload(sid: int, for_family: bool = False) -> dict:
             sub.pop(k, None)
         for it in items:
             it.pop("crop", None)
-    return {"submission": sub, "exam": exam, "items": items, "questions": qs, "student": st}
+    return {"submission": sub, "exam": exam, "items": items, "questions": qs, "regions": rgs, "student": st}
 
 
 @auth.require("teacher", "admin", "student", "parent")
 async def submission_get(request: Request):
     u = me(request)
     sub = auth.check_submission_view(u, pint(request))
+    if u["role"] == "student" and sub.get("published") and not (sub.get("student_read_at") or 0):
+        db.update("submissions", "id=?", (sub["id"],), student_read_at=db.now())
     p = submission_payload(sub["id"], for_family=u["role"] in ("student", "parent"))
     p["can_edit"] = (not u.get("acting_super")) and p["exam"]["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     return ok(p)
@@ -452,8 +481,12 @@ async def submission_delete(request: Request):
     if not sub:
         raise LookupError("答卷不存在")
     auth.check_exam(me(request), sub["exam_id"], write=True)
-    db.run("DELETE FROM items WHERE submission_id=?", sub["id"])
-    db.run("DELETE FROM submissions WHERE id=?", sub["id"])
+    files = _collect_sub_files([sub["id"]])
+    with db.tx():
+        db.run("DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id=?)", sub["id"])
+        db.run("DELETE FROM items WHERE submission_id=?", sub["id"])
+        db.run("DELETE FROM submissions WHERE id=?", sub["id"])
+    db.cleanup_files(files)
     return ok()
 
 

@@ -32,18 +32,74 @@ function marksSVG(marks, ar) {
   return `<svg viewBox="0 0 1000 ${H}" preserveAspectRatio="none" aria-hidden="true">${out.join('')}</svg>`;
 }
 
-/* 渲染答卷页：pages [{page_no,image}]；marks 全部标注；header 卷首总分 */
+/* 渲染答卷页：pages [{page_no,image}]；marks 全部标注；header 卷首总分（带缩放与全屏灯箱，C-4） */
 function sheetsHTML(pages, marks, header) {
-  return pages.map((p, i) => `<div class="sheet" data-page="${p.page_no}" style="margin-bottom:18px">
+  const list = pages.map((p, i) => `<div class="sheet" data-page="${p.page_no}" style="margin-bottom:18px">
     <img src="/${esc(p.image)}" alt="第 ${p.page_no} 页" data-ar="1">${i === 0 && header ? `<div style="position:absolute;left:9.5%;top:2.2%;color:#d6281e;font:700 clamp(18px,3.4vw,40px)/1 Caveat,KaiTi,serif">${esc(header)}</div>` : ''}
     <div class="ov"></div></div>`).join('');
+  return `<div class="sheet-tools" data-ztools>
+    <span class="small muted">卷面缩放</span>
+    <button type="button" class="btn ghost sm" data-z="out" title="缩小">−</button>
+    <span class="zval" data-zval>100%</span>
+    <button type="button" class="btn ghost sm" data-z="in" title="放大">＋</button>
+    <button type="button" class="btn ghost sm" data-z="reset">适应宽度</button>
+    <button type="button" class="btn alt sm" data-z="full" style="margin-left:auto">全屏查看</button>
+  </div><div class="sheet-viewport"><div class="sheet-stage">${list}</div></div>`;
 }
-function attachMarks(root, marks) {
+function _drawSheetMarks(root, marks) {
   $$('.sheet', root).forEach(sh => {
     const img = $('img', sh), pno = +sh.dataset.page;
     const draw = () => { const ar = img.naturalHeight / img.naturalWidth || 1.414; $('.ov', sh).innerHTML = marksSVG(marks.filter(m => m.page_no === pno), ar); };
     img.complete && img.naturalWidth ? draw() : img.addEventListener('load', draw, { once: true });
   });
+}
+function openSheetsLightbox(root, marks) {
+  const stage = $('.sheet-stage', root);
+  if (!stage) return;
+  const lb = document.createElement('div');
+  lb.className = 'lightbox';
+  lb.innerHTML = `<div class="lb-bar">
+    <b>全屏查看卷面</b>
+    <button type="button" class="btn ghost sm" data-z="out">−</button>
+    <span class="zval" data-zval>100%</span>
+    <button type="button" class="btn ghost sm" data-z="in">＋</button>
+    <button type="button" class="btn ghost sm" data-z="reset">100%</button>
+    <button type="button" class="btn red sm" data-close style="margin-left:auto">关闭 (Esc)</button>
+  </div><div class="lb-body"><div class="sheet-stage" style="max-width:1100px">${stage.innerHTML}</div></div>`;
+  document.body.appendChild(lb);
+  _drawSheetMarks(lb, marks);
+  let zoom = 100;
+  const apply = () => {
+    const st = $('.sheet-stage', lb);
+    st.style.width = zoom + '%';
+    st.style.maxWidth = zoom > 100 ? 'none' : '1100px';
+    $('[data-zval]', lb).textContent = zoom + '%';
+  };
+  const close = () => { removeEventListener('keydown', onKey); lb.remove(); };
+  const onKey = ev => { if (ev.key === 'Escape') close(); };
+  addEventListener('keydown', onKey);
+  lb.onclick = ev => {
+    if (ev.target === lb || ev.target.closest('[data-close]')) return close();
+    const act = ev.target.dataset.z;
+    if (act === 'in') { zoom = Math.min(250, zoom + 25); apply(); }
+    else if (act === 'out') { zoom = Math.max(60, zoom - 25); apply(); }
+    else if (act === 'reset') { zoom = 100; apply(); }
+  };
+}
+function attachMarks(root, marks) {
+  _drawSheetMarks(root, marks);
+  const tools = $('[data-ztools]', root), stage = $('.sheet-stage', root);
+  if (!tools || !stage || tools._bound) return;
+  tools._bound = true;
+  let zoom = 100;
+  const apply = () => { stage.style.width = zoom + '%'; const zv = $('[data-zval]', tools); if (zv) zv.textContent = zoom + '%'; };
+  tools.onclick = ev => {
+    const act = ev.target.dataset.z;
+    if (act === 'in') { zoom = Math.min(250, zoom + 25); apply(); }
+    else if (act === 'out') { zoom = Math.max(60, zoom - 25); apply(); }
+    else if (act === 'reset') { zoom = 100; apply(); }
+    else if (act === 'full') { openSheetsLightbox(root, marks); }
+  };
 }
 function highlight(root, pageNo, bbox) {
   $$('.hl', root).forEach(e => e.remove());
