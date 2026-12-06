@@ -55,7 +55,7 @@ function modal(html, onsubmit, opt = {}) {
 /* ---------------------------------------------------------------- 导航与路由 */
 const NAV = {
   super: [['platform', '平台概览'], ['schools', '学校管理'], ['users', '用户管理'], ['models', '模型与厂商'], ['system', '系统设置'], ['audit', '操作日志']],
-  admin: [['school', '学校概览'], ['classes', '班级管理'], ['teachers', '教师管理'], ['exams', '全校考试'], ['usage', '模型用量']],
+  admin: [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师管理'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']],
   teacher: [['exams', '我的考试'], ['myclasses', '我的班级']],
   student: [['home', '我的试卷'], ['wrong', '错题本'], ['bind', '家长绑定']],
   parent: [['kids', '孩子的成绩'], ['bindkid', '绑定孩子']],
@@ -67,7 +67,7 @@ function drawNav(active) {
     <div class="sect">${ROLE_NAME[ME.role]}</div>
     ${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
     ${ME.role === 'super' && ACT ? `<div class="sect act">代管学校<b>${esc(ACT.name)}</b></div>
-      ${NAV.admin.filter(([k]) => k !== 'usage').map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
+      ${NAV.admin.filter(([k]) => k !== 'usage' && k !== 'saudit').map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
       <a href="javascript:void 0" id="leaveact" class="small">↩ 退出代管</a>` : ''}
     <a href="#/account" class="${active === 'account' ? 'on' : ''}">账号设置</a>
     <div class="foot">${ME.role === 'teacher' || ME.role === 'admin' ? (CFG?.ai ? `批改模型：<b>${esc((CFG.models.grade || []).join(' → '))}</b>` : '<b>离线模式</b>：未配置大模型') : ''}</div>
@@ -80,10 +80,10 @@ function register(name, roles, render, navKey) { ROUTES[name] = { roles, render,
 async function route() {
   clearTimeout(timer);
   main.onclick = null;
-  const parts = (location.hash.replace(/^#\/?/, '') || DEFAULT[ME.role]).split('/');
+  const parts = (location.hash.replace(/^#\/?/, '').split('?')[0] || DEFAULT[ME.role]).split('/');
   const r = ROUTES[parts[0]];
   if (!r || !(r.roles.includes(ME.role) || (ROLE() === 'admin' && r.roles.includes('admin')))) { location.hash = '#/' + DEFAULT[ME.role]; return; }
-  drawNav(r.navKey);
+  drawNav(typeof r.navKey === 'function' ? r.navKey(ROLE()) : r.navKey);
   const la = $('#leaveact'); if (la) la.onclick = () => { setAct(null); location.hash = '#/schools'; route(); };
   try { await r.render(parts.slice(1)); } catch (e) { main.innerHTML = `<div class="empty"><b>出错了</b>${esc(e.message)}</div>`; }
   if (ME.role === 'super' && ACT && !r.roles.includes('super')) {

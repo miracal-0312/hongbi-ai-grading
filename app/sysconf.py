@@ -135,7 +135,9 @@ ACTIONS = {
     "user_update": "修改账号", "user_password_reset": "重置密码", "super_create": "新增平台管理员",
     "model_save": "保存模型", "model_delete": "删除模型", "routes_save": "修改任务路由", "models_import": "导入模型配置",
     "system_update": "修改系统设置", "demo_create": "生成演示学校",
-    "class_delete": "删除班级", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
+    "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "students_import": "导入名单",
+    "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生",
+    "teacher_create": "新增教师", "exam_transfer": "移交考试", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
     "exam_delete": "删除考试", "school_enter": "进入学校管理",
 }
 

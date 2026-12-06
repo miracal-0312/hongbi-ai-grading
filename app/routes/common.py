@@ -51,23 +51,41 @@ def store_pages(data: bytes, name: str) -> list[str]:
     return rels
 
 
-def import_students(school_id: int, class_id: int, text: str) -> dict:
-    """导入名单：每行 学号,姓名。学号已存在则更新姓名并转入本班。"""
-    added, updated = 0, 0
+def import_students(school_id: int, class_id: int, text: str, move: bool = False) -> dict:
+    """导入名单：每行 学号,姓名。
+
+    - 学号不存在：新建档案；
+    - 已在本班或未分班：更新姓名、归入本班；
+    - 已在别的班：默认不动，列入 conflicts 让操作人核对；move=True（仅学校管理员）时才转入本班。
+    """
+    added, updated, moved, conflicts, bad = 0, 0, 0, [], []
+    seen = set()
     for raw in str(text or "").splitlines():
         parts = [p.strip() for p in raw.replace("，", ",").replace("\t", ",").split(",") if p.strip()]
-        if len(parts) < 2 or parts[0] in ("学号",):
+        if not parts or parts[0] in ("学号",):
             continue
-        no, name = parts[0], parts[1]
-        old = db.one("SELECT id FROM students WHERE school_id=? AND student_no=?", school_id, no)
-        if old:
-            db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
-            updated += 1
-        else:
+        if len(parts) < 2:
+            bad.append(raw.strip()[:40])
+            continue
+        no, name = parts[0][:30], parts[1][:30]
+        if no in seen:
+            continue
+        seen.add(no)
+        old = db.one("""SELECT s.id, s.name, s.class_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
+                        WHERE s.school_id=? AND s.student_no=?""", school_id, no)
+        if not old:
             db.insert("students", school_id=school_id, class_id=class_id, student_no=no, name=name,
                       bind_code=auth.new_code(8, "students", "bind_code"))
             added += 1
-    return {"added": added, "updated": updated}
+        elif old["class_id"] in (None, class_id):
+            db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
+            updated += 1
+        elif move:
+            db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
+            moved += 1
+        else:
+            conflicts.append({"student_no": no, "name": name, "current_name": old["name"], "current_class": old["class_name"]})
+    return {"added": added, "updated": updated, "moved": moved, "conflicts": conflicts, "bad": bad[:20]}
 
 
 def class_students(class_id: int) -> list[dict]:

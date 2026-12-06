@@ -1,97 +1,265 @@
-/* 学校管理员：学校概览、班级管理、教师管理、模型用量 */
+/* 学校管理员：学校概览、班级管理、学生与家长、教师管理、模型用量、操作日志 */
+const fmtT = ts => ts ? new Date(ts * 1000).toLocaleString() : '—';
+const rateBar = r => r == null ? '<span class="muted small">暂无</span>' : `<div class="row" style="flex-wrap:nowrap"><div class="bar ${r >= .8 ? 'ok' : ''}" style="flex:1"><i style="width:${r * 100}%"></i></div><span class="small">${pct(r)}</span></div>`;
+
+/* ---------------------------------------------------------------- 学校概览 */
+let OVF = { days: '', grade: '', subject: '' };
 async function renderSchool() {
-  const d = await api('/api/school/overview');
+  const d = await api('/api/school/overview?' + new URLSearchParams(OVF));
+  const t = d.todo;
+  const todos = [
+    [t.unassigned, `${t.unassigned} 名学生未分班`, '#/students?class=none'],
+    [t.orphan_exams, `${t.orphan_exams} 场考试的创建教师已停用，需要移交`, '#/teachers'],
+    [t.classes_without_teacher, `${t.classes_without_teacher} 个班级还没有任课教师`, '#/classes'],
+    [t.to_review, `${t.to_review} 份答卷待教师复核`, '#/exams'],
+    [t.failed, `${t.failed} 份答卷批改失败`, '#/exams'],
+  ].filter(x => x[0]);
   main.innerHTML = `<div class="head"><h1>${esc(d.school.name)}</h1></div>
-    <div class="kpis" style="margin-bottom:14px">${[['班级', d.classes.length], ['教师', d.teachers], ['学生', d.students], ['已注册学生', d.student_accounts], ['已绑定家长', d.parents], ['考试', d.exam_count], ['全校平均得分率', pct(d.avg_rate)]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
-    <div class="card" style="margin-bottom:14px"><div class="row"><div style="flex:1;min-width:240px"><b>教师邀请码</b><div class="small muted">发给本校教师注册用。码泄露时点“重置”，旧码立即失效（已注册的教师不受影响）。</div></div>
+    <div class="kpis" style="margin-bottom:14px">${[['班级', d.classes.length], ['教师', d.teachers], ['学生', d.students], ['已注册学生', d.student_accounts], ['已绑定家长', d.parents], ['考试', d.exam_count]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+    ${todos.length ? `<div class="card" style="margin-bottom:14px;background:#fff7e6"><b>待处理</b><div class="row" style="margin-top:6px">${todos.map(([, txt, href]) => `<a class="pill warn" href="${href}" style="text-decoration:none">${txt} →</a>`).join('')}</div></div>` : ''}
+    <div class="card" style="margin-bottom:14px"><div class="row"><div style="flex:1;min-width:240px"><b>教师邀请码</b><div class="small muted">发给本校教师自助注册用；也可以在“教师管理”里直接创建账号。码泄露时点“重置”，旧码立即失效。</div></div>
       <span class="code">${esc(d.school.teacher_code)}</span>${copyBtn(d.school.teacher_code)}<button class="btn ghost sm" id="reset">重置</button></div></div>
+    <form class="card row" id="ovf" style="margin-bottom:14px;gap:10px"><b style="margin-right:4px">成绩统计</b>
+      <select name="days"><option value="">全部时间</option>${[[30, '近 30 天'], [90, '近 90 天'], [180, '近半年'], [365, '近一年']].map(([v, l]) => `<option value="${v}" ${+OVF.days === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select name="grade"><option value="">全部年级</option>${d.grades.map(g => `<option ${OVF.grade === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
+      <select name="subject"><option value="">全部学科</option>${d.subjects.map(g => `<option ${OVF.subject === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
+      <span style="margin-left:auto" class="row"><span class="small muted">平均得分率（按 ${d.graded} 份答卷加权）</span><b style="font-size:22px;color:var(--red)">${pct(d.avg_rate)}</b></span></form>
     <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(360px,1fr))">
-      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">各班成绩</h3>${d.classes.length ? `<table><tr><th>班级</th><th class="n">学生</th><th>平均得分率</th><th></th></tr>
-        ${d.classes.map(c => `<tr><td>${esc(c.name)}</td><td class="n">${c.students}</td><td style="width:40%">${c.rate == null ? '<span class="muted small">暂无</span>' : `<div class="row" style="flex-wrap:nowrap"><div class="bar ${c.rate >= .8 ? 'ok' : ''}" style="flex:1"><i style="width:${c.rate * 100}%"></i></div><span class="small">${pct(c.rate)}</span></div>`}</td>
+      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">各班成绩</h3>${d.classes.length ? `<table><tr><th>班级</th><th class="n">学生</th><th class="n">答卷</th><th style="width:38%">平均得分率</th><th></th></tr>
+        ${d.classes.map(c => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.grade || '')}</div></td><td class="n">${c.students}</td><td class="n">${c.graded}</td><td>${rateBar(c.rate)}</td>
         <td class="n"><a class="btn ghost sm" href="#/class/${c.id}">查看</a></td></tr>`).join('')}</table>` : '<div class="muted">还没有班级，去“班级管理”创建</div>'}</div>
-      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">得分率</th></tr>
-        ${d.recent_exams.map(e => `<tr><td><a href="#/exam/${e.id}/stats">${esc(e.title)}</a></td><td>${esc(e.teacher || '')}</td><td class="n">${e.graded}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table>` : '<div class="muted">暂无</div>'}</div></div>`;
-  $('#reset').onclick = guard(async () => { if (!confirm('重置教师邀请码？')) return; await api('/api/school/teacher-code/reset', { method: 'POST' }); toast('已重置'); renderSchool(); });
+      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">待复核</th><th class="n">得分率</th></tr>
+        ${d.recent_exams.map(e => `<tr><td><a href="#/exam/${e.id}/stats">${esc(e.title)}</a><div class="small muted">${esc(e.subject || '')} · ${fmtDate(e.created_at)}</div></td>
+          <td>${esc(e.teacher || '')}${e.teacher_status && e.teacher_status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}</td><td class="n">${e.graded}</td><td class="n">${e.review || ''}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table>` : '<div class="muted">暂无</div>'}</div></div>`;
+  $('#reset').onclick = guard(async () => { if (!confirm('重置教师邀请码？旧码立即失效，已注册的教师不受影响。')) return; await api('/api/school/teacher-code/reset', { method: 'POST' }); toast('已重置'); renderSchool(); });
+  $('#ovf').onchange = e => { OVF = Object.fromEntries(new FormData(e.currentTarget)); renderSchool(); };
 }
 
+/* ---------------------------------------------------------------- 班级管理 */
 async function renderClasses() {
   const list = await api('/api/school/classes');
   main.innerHTML = `<div class="head"><h1>班级管理</h1><button class="btn red" id="new">＋ 新建班级</button></div>
     <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>班级</th><th>年级</th><th>班级邀请码</th><th>任课教师</th><th class="n">学生</th><th class="n">已注册</th><th></th></tr>
-    ${list.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.grade)}</td><td><span class="code sm">${esc(c.invite_code)}</span> ${copyBtn(c.invite_code)} <button class="btn ghost sm" data-reset="${c.id}">重置</button></td>
-      <td class="small">${c.teachers.map(t => `${esc(t.name)}${t.subject ? `（${esc(t.subject)}）` : ''}`).join('、') || '<span class="muted">未分配</span>'}</td>
+    ${list.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.grade) || '<span class="muted">—</span>'}</td><td><span class="code sm">${esc(c.invite_code)}</span> ${copyBtn(c.invite_code)} <button class="btn ghost sm" data-reset="${c.id}">重置</button></td>
+      <td class="small">${c.teachers.map(t => `${esc(t.name)}${t.subject ? `（${esc(t.subject)}）` : ''}${t.status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}`).join('、') || '<span class="pill warn">未分配</span>'}</td>
       <td class="n">${c.students}</td><td class="n">${c.registered}</td>
-      <td class="n"><a class="btn sm" href="#/class/${c.id}">学生与家长</a> <button class="btn ghost sm" data-edit="${c.id}">改名</button> <button class="btn ghost sm" data-del="${c.id}">删除</button></td></tr>`).join('')}</table>`
+      <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/class/${c.id}">学生与家长</a> <button class="btn ghost sm" data-edit="${c.id}">修改</button> <button class="btn ghost sm" data-del="${c.id}">删除</button></td></tr>`).join('')}</table>`
     : '<div class="empty"><b>还没有班级</b>创建班级后，把班级邀请码发给班主任和学生。</div>'}</div>
-    <p class="small muted">班级邀请码用于学生注册和教师加入班级。家长不使用班级码，而是用每个学生自己的家长绑定码，避免看到其他学生的成绩。</p>`;
-  $('#new').onclick = () => modal(`<h2>新建班级</h2><div class="grid2"><div><label class="f">班级名称</label><input type="text" name="name" required placeholder="如 高三（2）班"></div>
-    <div><label class="f">年级</label><input type="text" name="grade" placeholder="如 高三"></div></div>`, async d => { await api('/api/school/classes', { method: 'POST', json: d }); toast('已创建'); renderClasses(); });
+    <p class="small muted">班级邀请码用于学生注册和教师加入班级。家长不使用班级码，而是用每个学生自己的家长绑定码，避免看到其他学生的成绩。任课教师在“教师管理”里分配。</p>`;
+  const form = (c = {}) => `<div class="grid2"><div><label class="f">班级名称</label><input type="text" name="name" required value="${esc(c.name || '')}" placeholder="如 高三（2）班"></div>
+    <div><label class="f">年级（可留空）</label><input type="text" name="grade" value="${esc(c.grade || '')}" placeholder="如 高三"></div></div>`;
+  $('#new').onclick = () => modal(`<h2>新建班级</h2>${form()}`, async d => { await api('/api/school/classes', { method: 'POST', json: d }); toast('已创建'); renderClasses(); });
   main.onclick = guard(async ev => {
     const t = ev.target, c = list.find(x => x.id === +(t.dataset.reset || t.dataset.edit || t.dataset.del));
     if (!c) return;
-    if (t.dataset.reset && confirm(`重置 ${c.name} 的班级邀请码？`)) { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { reset_code: true } }); toast('已重置'); renderClasses(); }
-    if (t.dataset.edit) modal(`<h2>修改班级</h2><div class="grid2"><div><label class="f">名称</label><input type="text" name="name" value="${esc(c.name)}"></div><div><label class="f">年级</label><input type="text" name="grade" value="${esc(c.grade)}"></div></div>`,
-      async d => { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: d }); renderClasses(); });
-    if (t.dataset.del && confirm(`删除 ${c.name}？学生档案和成绩会保留，但不再属于任何班级。`)) { await api(`/api/school/classes/${c.id}`, { method: 'DELETE' }); toast('已删除'); renderClasses(); }
-  });
-}
-
-async function renderAdminClass(id) {
-  await renderClass(id);   // 复用教师端班级页（学生名单、绑定码、导入）
-  const rows = await api(`/api/school/classes/${id}/students`);
-  const withParents = rows.filter(r => r.parent_list.length);
-  if (!withParents.length) return;
-  const box = document.createElement('div'); box.className = 'card'; box.style.marginTop = '14px';
-  box.innerHTML = `<h3 style="font-size:16px;margin-bottom:8px">家长绑定情况</h3><table><tr><th>学生</th><th>家长</th><th>关系</th><th>手机</th><th></th></tr>
-    ${withParents.flatMap(r => r.parent_list.map(p => `<tr><td>${esc(r.name)}</td><td>${esc(p.name)}</td><td>${esc(p.relation)}</td><td>${esc(p.phone || '')}</td>
-      <td class="n"><button class="btn ghost sm" data-unlink="${r.id}:${p.id}">解除绑定</button></td></tr>`)).join('')}</table>`;
-  main.appendChild(box);
-  box.onclick = guard(async ev => {
-    const v = ev.target.dataset.unlink; if (!v || !confirm('解除这名家长与学生的绑定？')) return;
-    const [student_id, parent_id] = v.split(':').map(Number);
-    await api('/api/school/parent-links/delete', { method: 'POST', json: { student_id, parent_id } }); toast('已解除'); renderAdminClass(id);
-  });
-}
-
-async function renderTeachers() {
-  const [list, classes] = await Promise.all([api('/api/school/teachers'), api('/api/school/classes')]);
-  main.innerHTML = `<div class="head"><h1>教师管理</h1><span class="small muted">教师用“学校概览”页的教师邀请码自助注册</span></div>
-    <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>姓名</th><th>登录名</th><th>身份</th><th>任教班级</th><th class="n">考试</th><th>状态</th><th></th></tr>
-    ${list.map(t => `<tr><td><b>${esc(t.name)}</b><div class="small muted">${esc(t.phone || '')}</div></td><td>${esc(t.login)}</td><td>${t.role === 'admin' ? '<span class="pill ink">管理员</span>' : '教师'}</td>
-      <td class="small">${t.classes.map(c => `${esc(c.name)}${c.subject ? `·${esc(c.subject)}` : ''}`).join('、') || '<span class="muted">未分配</span>'}</td>
-      <td class="n">${t.exams}</td><td>${t.status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'}</td>
-      <td class="n">${t.role === 'teacher' ? `<button class="btn sm" data-assign="${t.id}">分配班级</button> <button class="btn ghost sm" data-pw="${t.id}">重置密码</button> <button class="btn ghost sm" data-status="${t.id}">${t.status === 'active' ? '停用' : '启用'}</button>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">还没有教师</div>'}</div>`;
-  main.onclick = guard(async ev => {
-    const t = ev.target, tid = +(t.dataset.assign || t.dataset.pw || t.dataset.status); const u = list.find(x => x.id === tid); if (!u) return;
-    if (t.dataset.status) { await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { status: u.status === 'active' ? 'disabled' : 'active' } }); renderTeachers(); }
-    if (t.dataset.pw) modal(`<h2>重置 ${esc(u.name)} 的密码</h2><div><label class="f">新密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div>`,
-      async d => { await api(`/api/school/users/${tid}/password`, { method: 'POST', json: d }); toast('密码已重置，请告知教师'); });
-    if (t.dataset.assign) {
-      const cur = Object.fromEntries(u.classes.map(c => [c.id, c.subject]));
-      modal(`<h2>${esc(u.name)} 的任教班级</h2><div style="display:flex;flex-direction:column;gap:8px">${classes.map(c => `<div class="row" style="flex-wrap:nowrap">
-        <label style="flex:1"><input type="checkbox" name="c${c.id}" ${c.id in cur ? 'checked' : ''}> ${esc(c.name)}</label>
-        <input type="text" name="s${c.id}" placeholder="学科" value="${esc(cur[c.id] || '')}" style="width:120px"></div>`).join('') || '<span class="muted">还没有班级</span>'}</div>`,
-        async d => { await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { classes: classes.filter(c => d['c' + c.id]).map(c => ({ class_id: c.id, subject: d['s' + c.id] || '' })) } }); toast('已保存'); renderTeachers(); });
+    if (t.dataset.reset && confirm(`重置 ${c.name} 的班级邀请码？旧码立即失效。`)) { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { reset_code: true } }); toast('已重置'); renderClasses(); }
+    if (t.dataset.edit) modal(`<h2>修改班级</h2>${form(c)}`, async d => { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: d }); toast('已保存'); renderClasses(); });
+    if (t.dataset.del) {
+      if (!c.students) { if (confirm(`删除空班级 ${c.name}？`)) { await api(`/api/school/classes/${c.id}`, { method: 'DELETE' }); toast('已删除'); renderClasses(); } return; }
+      const others = list.filter(x => x.id !== c.id);
+      if (!others.length) return toast(`${c.name} 还有 ${c.students} 名学生，请先新建一个班级用来接收他们`, true);
+      modal(`<h2>删除 ${esc(c.name)}</h2><p class="small" style="margin:0">这个班还有 <b>${c.students}</b> 名学生。删除前需要把他们转到另一个班级，他们的成绩和家长绑定都会保留。</p>
+        <div><label class="f">转入班级</label><select name="move_to" required>${others.map(o => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select></div>
+        <p class="small muted" style="margin:0">任课教师与该班的关系会一并删除。旧考试里的这个班级会显示为“已删除的班级”。</p>`,
+        async d => { const r = await api(`/api/school/classes/${c.id}`, { method: 'DELETE', json: d }); toast(`已删除，${r.moved} 名学生已转班`); renderClasses(); });
     }
   });
 }
 
+/* 管理员打开班级页：复用教师端班级页（学生名单、绑定码、导入），再加上“家长绑定情况” */
+async function renderAdminClass(id) {
+  const refresh = () => renderAdminClass(id);
+  await renderClass(id, refresh);
+  const rows = await api(`/api/school/classes/${id}/students`);
+  const withParents = rows.filter(r => r.parent_list.length);
+  const box = document.createElement('div'); box.className = 'card'; box.style.marginTop = '14px';
+  box.innerHTML = `<div class="row"><h3 style="font-size:16px;margin-right:auto">家长绑定情况</h3><a class="btn ghost sm" href="#/students?class=${id}">在“学生与家长”里管理本班 →</a></div>
+    ${withParents.length ? `<table><tr><th>学生</th><th>家长</th><th>关系</th><th>手机</th><th></th></tr>
+    ${withParents.flatMap(r => r.parent_list.map(p => `<tr><td>${esc(r.name)}</td><td>${esc(p.name)}</td><td>${esc(p.relation)}</td><td>${esc(p.phone || '')}</td>
+      <td class="n"><button class="btn ghost sm" data-unlink="${r.id}:${p.id}">解除绑定</button></td></tr>`)).join('')}</table>` : '<div class="muted small" style="margin-top:6px">本班还没有家长绑定</div>'}`;
+  main.appendChild(box);
+  box.onclick = guard(async ev => {
+    const v = ev.target.dataset.unlink; if (!v || !confirm('解除这名家长与学生的绑定？')) return;
+    const [student_id, parent_id] = v.split(':').map(Number);
+    await api('/api/school/parent-links/delete', { method: 'POST', json: { student_id, parent_id } }); toast('已解除'); refresh();
+  });
+}
+
+/* ---------------------------------------------------------------- 学生与家长 */
+let SQ = { q: '', class_id: '', registered: '', status: '', page: 1 };
+async function renderStudents(params) {
+  const hashQ = new URLSearchParams(location.hash.split('?')[1] || '');
+  if (hashQ.has('class')) { SQ = { ...SQ, class_id: hashQ.get('class'), page: 1 }; history.replaceState(null, '', '#/students'); }
+  const [classes, d] = await Promise.all([api('/api/school/classes'), api('/api/school/students?' + new URLSearchParams(SQ))]);
+  const pages = Math.max(1, Math.ceil(d.total / d.size));
+  const clsOpts = sel => classes.map(c => `<option value="${c.id}" ${String(sel) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  main.innerHTML = `<div class="head"><h1>学生与家长</h1><span class="small muted">全校学生档案、学生账号与家长绑定</span><button class="btn red" id="new">＋ 新增学生</button></div>
+    ${d.unassigned ? `<div class="card" style="margin-bottom:14px;background:#fff7e6"><b>${d.unassigned} 名学生还没有班级</b>（班级被删除前的旧数据，或导入时未分班）。<a href="javascript:void 0" id="showun">只看未分班学生</a>，勾选后批量转入班级。</div>` : ''}
+    <form class="card row" id="sf" style="margin-bottom:14px;gap:10px">
+      <input type="text" name="q" placeholder="学号 / 姓名 / 登录名" value="${esc(SQ.q)}" style="flex:1;min-width:160px">
+      <select name="class_id"><option value="">全部班级</option><option value="none" ${SQ.class_id === 'none' ? 'selected' : ''}>未分班</option>${clsOpts(SQ.class_id)}</select>
+      <select name="registered"><option value="">注册状态</option><option value="1" ${SQ.registered === '1' ? 'selected' : ''}>已注册</option><option value="0" ${SQ.registered === '0' ? 'selected' : ''}>未注册</option></select>
+      <select name="status"><option value="">账号状态</option><option value="disabled" ${SQ.status === 'disabled' ? 'selected' : ''}>已停用</option></select>
+      <button class="btn">筛选</button></form>
+    <div class="card" style="padding:6px 12px">${d.rows.length ? `<div class="row small" style="padding:6px 0;gap:8px"><label><input type="checkbox" id="all"> 全选本页</label>
+        <span class="muted" id="selcount">未选择</span><select id="moveto"><option value="">批量转入班级…</option>${clsOpts('')}</select></div>
+      <table><tr><th></th><th>学号</th><th>姓名</th><th>班级</th><th>学生账号</th><th>家长</th><th>家长绑定码</th><th class="n">答卷</th><th></th></tr>
+      ${d.rows.map(s => `<tr><td><input type="checkbox" data-sel="${s.id}"></td><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
+        <td>${s.class_name ? esc(s.class_name) : '<span class="pill warn">未分班</span>'}</td>
+        <td>${s.user_id ? `${s.account_status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'} <span class="small muted">${esc(s.login)}</span><div class="small muted">最近登录 ${fmtT(s.last_login)}</div>` : '<span class="pill">未注册</span>'}</td>
+        <td class="small">${s.parents.map(p => `${esc(p.name)}（${esc(p.relation)}）${p.phone ? ' ' + esc(p.phone.replace(/^(\d{3})\d{4}(\d+)$/, '$1****$2')) : ''} <a href="javascript:void 0" data-unlink="${s.id}:${p.id}" title="解除绑定">×</a>`).join('<br>') || '<span class="muted">—</span>'}</td>
+        <td><span class="code sm">${esc(s.bind_code)}</span></td><td class="n">${s.exams}</td>
+        <td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-edit="${s.id}">编辑</button> <button class="btn ghost sm" data-more="${s.id}">更多</button></td></tr>`).join('')}</table>`
+      : '<div class="empty">没有符合条件的学生</div>'}</div>
+    <div class="row" style="justify-content:space-between;margin-top:10px"><span class="small muted">共 ${d.total} 名学生</span>
+      <span class="row"><button class="btn ghost sm" id="prev" ${SQ.page <= 1 ? 'disabled' : ''}>上一页</button><span class="small">${SQ.page} / ${pages}</span><button class="btn ghost sm" id="next" ${SQ.page >= pages ? 'disabled' : ''}>下一页</button></span></div>`;
+  const reload = () => renderStudents();
+  $('#sf').onsubmit = e => { e.preventDefault(); SQ = { ...Object.fromEntries(new FormData(e.target)), page: 1 }; reload(); };
+  $('#prev').onclick = () => { SQ.page--; reload(); };
+  $('#next').onclick = () => { SQ.page++; reload(); };
+  const un = $('#showun'); if (un) un.onclick = () => { SQ = { q: '', class_id: 'none', registered: '', status: '', page: 1 }; reload(); };
+  $('#new').onclick = () => {
+    if (!classes.length) return toast('请先在“班级管理”里创建班级', true);
+    modal(`<h2>新增学生</h2><div class="grid2"><div><label class="f">学号</label><input type="text" name="student_no" required></div><div><label class="f">姓名</label><input type="text" name="name" required></div>
+      <div><label class="f">班级</label><select name="class_id">${clsOpts('')}</select></div></div><p class="small muted" style="margin:0">批量添加请到班级页“导入学生名单”。</p>`,
+      async v => { await api('/api/school/students', { method: 'POST', json: v }); toast('已添加'); reload(); });
+  };
+  const sel = () => $$('[data-sel]').filter(x => x.checked).map(x => +x.dataset.sel);
+  const updSel = () => { const n = sel().length; const el = $('#selcount'); if (el) el.textContent = n ? `已选 ${n} 名` : '未选择'; };
+  const all = $('#all'); if (all) all.onchange = () => { $$('[data-sel]').forEach(x => x.checked = all.checked); updSel(); };
+  $$('[data-sel]').forEach(x => x.onchange = updSel);
+  const mv = $('#moveto'); if (mv) mv.onchange = guard(async () => {
+    const ids = sel(), cid = mv.value; if (!cid) return;
+    if (!ids.length) { mv.value = ''; return toast('请先勾选学生', true); }
+    const cname = classes.find(c => c.id === +cid)?.name;
+    if (!confirm(`把选中的 ${ids.length} 名学生转入 ${cname}？`)) { mv.value = ''; return; }
+    const r = await api('/api/school/students/move', { method: 'POST', json: { ids, class_id: +cid } }); toast(`已转入 ${r.moved} 名`); reload();
+  });
+  main.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.unlink) {
+      const [student_id, parent_id] = t.dataset.unlink.split(':').map(Number);
+      if (!confirm('解除这名家长与学生的绑定？解除后家长看不到这名学生的成绩。')) return;
+      await api('/api/school/parent-links/delete', { method: 'POST', json: { student_id, parent_id } }); toast('已解除'); return reload();
+    }
+    const s = d.rows.find(x => x.id === +(t.dataset.edit || t.dataset.more)); if (!s) return;
+    if (t.dataset.edit) return modal(`<h2>编辑学生</h2><div class="grid2"><div><label class="f">学号</label><input type="text" name="student_no" value="${esc(s.student_no)}" required></div>
+      <div><label class="f">姓名</label><input type="text" name="name" value="${esc(s.name)}" required></div>
+      <div><label class="f">班级（转班）</label><select name="class_id">${s.class_id ? '' : '<option value="">（未分班）</option>'}${clsOpts(s.class_id)}</select></div></div>`,
+      async v => { await api(`/api/school/students/${s.id}`, { method: 'PATCH', json: v }); toast('已保存'); reload(); });
+    // 更多操作
+    const m = modal(`<h2>${esc(s.name)}（${esc(s.student_no)}）</h2>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        ${s.user_id ? `<button type="button" class="btn alt" data-a="pw">重置学生账号密码</button>
+          <button type="button" class="btn alt" data-a="st">${s.account_status === 'active' ? '停用学生账号（立即下线，无法登录）' : '启用学生账号'}</button>` : '<div class="small muted">学生还没有注册账号。</div>'}
+        <button type="button" class="btn alt" data-a="bind">重置家长绑定码（旧码失效，已绑定的家长不受影响）</button>
+        <a class="btn alt" href="#/student/${s.id}" style="justify-content:center">查看学情档案</a>
+        <button type="button" class="btn ghost" data-a="del" style="color:var(--red)">${s.exams ? `删除档案（已有 ${s.exams} 份答卷，不能删除）` : '删除档案（误导入时使用，连同学生账号和家长绑定一起删除）'}</button>
+      </div>`, async () => { });
+    $('.modal button.red').remove(); $('.modal [data-x]').textContent = '关闭';
+    m.onclick = guard(async e2 => {
+      const a = e2.target.dataset.a; if (!a) { if (e2.target === m) m.remove(); return; }
+      if (a === 'pw') { m.remove(); return modal(`<h2>重置 ${esc(s.name)} 的密码</h2><div><label class="f">新密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div>`, async v => { await api(`/api/school/users/${s.user_id}/password`, { method: 'POST', json: v }); toast('已重置，请告知学生'); }); }
+      if (a === 'st' && confirm(s.account_status === 'active' ? `停用 ${s.name} 的账号？` : `启用 ${s.name} 的账号？`)) { await api(`/api/school/students/${s.id}`, { method: 'PATCH', json: { account_status: s.account_status === 'active' ? 'disabled' : 'active' } }); m.remove(); toast('已更新'); reload(); }
+      if (a === 'bind' && confirm('重置家长绑定码？')) { await api(`/api/school/students/${s.id}`, { method: 'PATCH', json: { reset_bind_code: true } }); m.remove(); toast('已重置'); reload(); }
+      if (a === 'del') {
+        if (s.exams) return toast('已有答卷的学生不能删除，可以转班或停用账号', true);
+        if (confirm(`删除 ${s.name} 的档案？学生账号和家长绑定会一起删除，无法恢复。`)) { await api(`/api/school/students/${s.id}`, { method: 'DELETE' }); m.remove(); toast('已删除'); reload(); }
+      }
+    });
+  });
+}
+
+/* ---------------------------------------------------------------- 教师管理 */
+async function renderTeachers() {
+  const [list, classes] = await Promise.all([api('/api/school/teachers'), api('/api/school/classes')]);
+  const active = list.filter(t => t.role === 'teacher' && t.status === 'active');
+  main.innerHTML = `<div class="head"><h1>教师管理</h1><span class="small muted">教师可以用“学校概览”页的教师邀请码自助注册，也可以在这里直接创建</span><button class="btn red" id="new">＋ 新增教师</button></div>
+    <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>姓名</th><th>登录名</th><th>身份</th><th>任教班级</th><th class="n">名下考试</th><th>最近登录</th><th>状态</th><th></th></tr>
+    ${list.map(t => `<tr><td><b>${esc(t.name)}</b><div class="small muted">${esc(t.phone || '')}</div></td><td>${esc(t.login)}</td><td>${t.role === 'admin' ? '<span class="pill ink">管理员</span>' : '教师'}</td>
+      <td class="small">${t.classes.map(c => `${esc(c.name)}${c.subject ? `·${esc(c.subject)}` : ''}`).join('、') || (t.role === 'teacher' ? '<span class="pill warn">未分配</span>' : '')}</td>
+      <td class="n">${t.exams}${t.exams && t.status !== 'active' ? ' <span class="pill red">需移交</span>' : ''}</td><td class="small muted">${fmtT(t.last_login)}</td>
+      <td>${t.status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'}</td>
+      <td class="n" style="white-space:nowrap">${t.role === 'teacher' ? `<button class="btn sm" data-assign="${t.id}">分配班级</button> <button class="btn ghost sm" data-edit="${t.id}">编辑</button> <button class="btn ghost sm" data-pw="${t.id}">重置密码</button>
+        ${t.exams ? `<button class="btn ghost sm" data-transfer="${t.id}">移交考试</button>` : ''} <button class="btn ghost sm" data-status="${t.id}">${t.status === 'active' ? '停用' : '启用'}</button>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">还没有教师</div>'}</div>
+    <p class="small muted">教师离职或调岗时：先“移交考试”给接任的老师（移交后对方可以继续批改、发布），再“停用”账号。停用后账号立即下线，数据保留。</p>`;
+  const classPicker = (cur = {}) => `<div style="display:flex;flex-direction:column;gap:8px">${classes.map(c => `<div class="row" style="flex-wrap:nowrap">
+      <label style="flex:1"><input type="checkbox" name="c${c.id}" ${c.id in cur ? 'checked' : ''}> ${esc(c.name)}</label>
+      <input type="text" name="s${c.id}" placeholder="学科" value="${esc(cur[c.id] || '')}" style="width:120px"></div>`).join('') || '<span class="muted small">还没有班级</span>'}</div>`;
+  const pickedClasses = d => classes.filter(c => d['c' + c.id]).map(c => ({ class_id: c.id, subject: d['s' + c.id] || '' }));
+  $('#new').onclick = () => modal(`<h2>新增教师</h2><div class="grid2"><div><label class="f">姓名</label><input type="text" name="name" required></div><div><label class="f">手机号（选填）</label><input type="text" name="phone"></div>
+      <div><label class="f">登录名</label><input type="text" name="login" required></div><div><label class="f">初始密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div></div>
+      <div><label class="f">任教班级（可稍后分配）</label>${classPicker()}</div>`,
+    async d => { await api('/api/school/teachers', { method: 'POST', json: { ...d, classes: pickedClasses(d) } }); toast('已创建，请把登录名和初始密码告诉教师'); renderTeachers(); }, { wide: true });
+  main.onclick = guard(async ev => {
+    const t = ev.target, tid = +(t.dataset.assign || t.dataset.pw || t.dataset.status || t.dataset.edit || t.dataset.transfer); const u = list.find(x => x.id === tid); if (!u) return;
+    if (t.dataset.status) {
+      const off = u.status === 'active';
+      const msg = off ? `停用 ${u.name}？\n\n停用后该教师立即下线、无法登录。${u.exams ? `\n名下还有 ${u.exams} 场考试，停用后无人能继续批改和发布，建议先“移交考试”。` : ''}` : `启用 ${u.name}？`;
+      if (!confirm(msg)) return;
+      await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { status: off ? 'disabled' : 'active' } }); toast(off ? '已停用' : '已启用'); renderTeachers();
+    }
+    if (t.dataset.edit) modal(`<h2>编辑教师</h2><div class="small muted">登录名：${esc(u.login)}</div><div class="grid2"><div><label class="f">姓名</label><input type="text" name="name" value="${esc(u.name)}" required></div>
+      <div><label class="f">手机号</label><input type="text" name="phone" value="${esc(u.phone || '')}"></div></div>`, async d => { await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: d }); toast('已保存'); renderTeachers(); });
+    if (t.dataset.pw) modal(`<h2>重置 ${esc(u.name)} 的密码</h2><div><label class="f">新密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div>`,
+      async d => { await api(`/api/school/users/${tid}/password`, { method: 'POST', json: d }); toast('密码已重置，请告知教师'); });
+    if (t.dataset.assign) modal(`<h2>${esc(u.name)} 的任教班级</h2>${classPicker(Object.fromEntries(u.classes.map(c => [c.id, c.subject])))}`,
+      async d => { await api(`/api/school/teachers/${tid}`, { method: 'PATCH', json: { classes: pickedClasses(d) } }); toast('已保存'); renderTeachers(); });
+    if (t.dataset.transfer) {
+      const targets = active.filter(x => x.id !== tid);
+      if (!targets.length) return toast('没有其他在职教师可以接收，请先新增教师', true);
+      const exams = await api(`/api/school/teachers/${tid}/exams`);
+      modal(`<h2>移交 ${esc(u.name)} 的考试</h2><p class="small muted" style="margin:0">移交后，接收的老师可以编辑、批改和发布这些考试；${esc(u.name)} 将不能再修改。</p>
+        <div><label class="f">接收教师</label><select name="to">${targets.map(x => `<option value="${x.id}">${esc(x.name)}（${esc(x.login)}）</option>`).join('')}</select></div>
+        <div><label class="f">要移交的考试</label><div style="display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto">${exams.map(e => `<label class="small"><input type="checkbox" name="e${e.id}" checked> ${esc(e.title)} <span class="muted">${esc(e.subject || '')} · ${e.nsub} 份答卷 · ${fmtDate(e.created_at)}</span></label>`).join('')}</div></div>`,
+        async d => {
+          const ids = exams.filter(e => d['e' + e.id]).map(e => e.id);
+          if (!ids.length) throw new Error('请至少选择一场考试');
+          const r = await api(`/api/school/teachers/${tid}/transfer`, { method: 'POST', json: { to: +d.to, exam_ids: ids } }); toast(`已移交 ${r.moved} 场考试`); renderTeachers();
+        }, { wide: true });
+    }
+  });
+}
+
+/* ---------------------------------------------------------------- 模型用量 */
+let USE_DAYS = 30;
 async function renderUsage() {
-  const u = await api('/api/models/usage');
-  main.innerHTML = `<div class="head"><h1>模型用量</h1><span class="small muted">本校最近 30 天的 AI 调用情况。模型由平台管理员统一配置。</span></div>${usageHTML(u)}`;
+  const u = await api(`/api/models/usage?days=${USE_DAYS}`);
+  main.innerHTML = `<div class="head"><h1>模型用量</h1><span class="small muted">本校的 AI 调用情况。模型由平台管理员统一配置。</span>
+    <select id="days" style="width:auto">${[7, 30, 90, 365].map(n => `<option value="${n}" ${USE_DAYS === n ? 'selected' : ''}>最近 ${n} 天</option>`).join('')}</select></div>${usageHTML(u)}`;
+  $('#days').onchange = e => { USE_DAYS = +e.target.value; renderUsage(); };
 }
 
 function usageHTML(u) {
   return `<div class="card" style="margin-bottom:14px">${u.rows.length ? `<table><tr><th>模型</th><th>任务</th><th class="n">调用</th><th class="n">成功率</th><th class="n">平均耗时</th><th class="n">输入 token</th><th class="n">输出 token</th><th class="n">估算费用</th></tr>
-    ${u.rows.map(r => `<tr><td>${esc(r.model_name)}</td><td>${esc(r.task)}</td><td class="n">${r.calls}</td><td class="n">${pct(r.ok_calls / r.calls)}</td><td class="n">${(r.avg_ms / 1000).toFixed(1)}s</td><td class="n">${r.tin || 0}</td><td class="n">${r.tout || 0}</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table>` : '<div class="muted small">还没有调用记录（离线模式不调用模型）</div>'}
+    ${u.rows.map(r => `<tr><td>${esc(r.model_name)}</td><td>${esc(r.task)}</td><td class="n">${r.calls}</td><td class="n">${pct(r.ok_calls / r.calls)}</td><td class="n">${(r.avg_ms / 1000).toFixed(1)}s</td><td class="n">${r.tin || 0}</td><td class="n">${r.tout || 0}</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table>` : '<div class="muted small">这段时间没有调用记录（离线模式不调用模型）</div>'}
     ${(u.by_school || []).length ? `<h3 style="font-size:15px;margin:14px 0 6px">按学校</h3><table>${u.by_school.map(r => `<tr><td>${esc(r.school)}</td><td class="n">${r.calls} 次</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table>` : ''}
     ${u.errors.length ? `<h3 style="font-size:15px;margin:14px 0 6px">最近的错误</h3><table class="small">${u.errors.map(e => `<tr><td class="muted" style="white-space:nowrap">${new Date(e.ts * 1000).toLocaleString()}</td><td>${esc(e.model_name)}</td><td>${esc(e.task)}</td><td>${esc(e.error)}</td></tr>`).join('')}</table>` : ''}</div>`;
 }
 
+/* ---------------------------------------------------------------- 本校操作日志 */
+let SAQ = { q: '', action: '', page: 1 };
+async function renderSchoolAudit() {
+  const d = await api('/api/school/audit?' + new URLSearchParams(SAQ));
+  const pages = Math.max(1, Math.ceil(d.total / d.size));
+  main.innerHTML = `<div class="head"><h1>操作日志</h1><span class="small muted">本校账号、班级、学生、教师相关的关键操作</span></div>
+    <form class="card row" id="af" style="margin-bottom:14px;gap:10px"><input type="text" name="q" placeholder="操作人 / 对象 / 详情" value="${esc(SAQ.q)}" style="flex:1;min-width:180px">
+      <select name="action"><option value="">全部操作</option>${Object.entries(d.actions).map(([k, v]) => `<option value="${k}" ${SAQ.action === k ? 'selected' : ''}>${v}</option>`).join('')}</select><button class="btn">筛选</button></form>
+    <div class="card" style="padding:6px 12px">${d.rows.length ? `<table class="small"><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th></tr>
+      ${d.rows.map(r => `<tr${r.ok ? '' : ' style="background:#fdf1ee"'}><td class="muted" style="white-space:nowrap">${fmtT(r.ts)}</td><td>${esc(r.user_name || '—')}<div class="muted">${ROLE_NAME[r.role] || ''}</div></td>
+        <td><span class="pill ${r.ok ? '' : 'red'}">${esc(r.action_name)}</span></td><td>${esc(r.target)}</td><td>${esc(r.detail)}</td></tr>`).join('')}</table>` : '<div class="empty">没有记录</div>'}</div>
+    <div class="row" style="justify-content:space-between;margin-top:10px"><span class="small muted">共 ${d.total} 条</span>
+      <span class="row"><button class="btn ghost sm" id="prev" ${SAQ.page <= 1 ? 'disabled' : ''}>上一页</button><span class="small">${SAQ.page} / ${pages}</span><button class="btn ghost sm" id="next" ${SAQ.page >= pages ? 'disabled' : ''}>下一页</button></span></div>`;
+  $('#af').onsubmit = e => { e.preventDefault(); SAQ = { ...Object.fromEntries(new FormData(e.target)), page: 1 }; renderSchoolAudit(); };
+  $('#prev').onclick = () => { SAQ.page--; renderSchoolAudit(); };
+  $('#next').onclick = () => { SAQ.page++; renderSchoolAudit(); };
+}
+
 register('school', ['admin'], () => renderSchool());
 register('classes', ['admin'], () => renderClasses());
+register('students', ['admin'], p => renderStudents(p));
 register('teachers', ['admin'], () => renderTeachers());
 register('usage', ['admin'], () => renderUsage());
-// 管理员打开班级时，在教师端班级页基础上加“家长绑定情况”
+register('saudit', ['admin'], () => renderSchoolAudit());
 const _classRoute = ROUTES['class'];
-register('class', ['teacher', 'admin'], p => ROLE() === 'admin' ? renderAdminClass(+p[0]) : _classRoute.render(p), 'myclasses');
+register('class', ['teacher', 'admin'], p => ROLE() === 'admin' ? renderAdminClass(+p[0]) : _classRoute.render(p), r => r === 'teacher' ? 'myclasses' : 'classes');

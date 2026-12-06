@@ -1,18 +1,30 @@
 /* 教师端（学校管理员只读访问考试与成绩）：考试列表、建卷、答题卡/原卷、批改、复核、成绩分析、班级与学生档案 */
 /* ---------------------------------------------------------------- 考试列表 */
+let EXF = { q: '', subject: '', owner: '', cls: '' };
 async function renderExams() {
-  const exams = await api('/api/exams');
+  const all = await api('/api/exams');
   const isT = ME.role === 'teacher';
-  main.innerHTML = `<div class="head"><h1>${isT ? '我的考试' : '全校考试'}</h1>${isT ? '<button class="btn red" id="new">＋ 新建考试</button>' : '<span class="small muted">学校管理员可查看本校所有考试的批改结果和成绩分析（只读）</span>'}</div>
+  const uniq = a => [...new Set(a.filter(Boolean))].sort();
+  const exams = isT ? all : all.filter(e => (!EXF.q || e.title.includes(EXF.q)) && (!EXF.subject || e.subject === EXF.subject)
+    && (!EXF.owner || e.owner_name === EXF.owner) && (!EXF.cls || (e.class_names || []).includes(EXF.cls)));
+  const filters = isT ? '' : `<form class="card row" id="exf" style="margin-bottom:14px;gap:10px">
+      <input type="text" name="q" placeholder="搜索考试名称" value="${esc(EXF.q)}" style="flex:1;min-width:160px">
+      <select name="subject"><option value="">全部学科</option>${uniq(all.map(e => e.subject)).map(x => `<option ${EXF.subject === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <select name="owner"><option value="">全部教师</option>${uniq(all.map(e => e.owner_name)).map(x => `<option ${EXF.owner === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <select name="cls"><option value="">全部班级</option>${uniq(all.flatMap(e => e.class_names || [])).map(x => `<option ${EXF.cls === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      <span class="small muted">${exams.length} / ${all.length} 场</span></form>`;
+  main.innerHTML = `<div class="head"><h1>${isT ? '我的考试' : '全校考试'}</h1>${isT ? '<button class="btn red" id="new">＋ 新建考试</button>' : '<span class="small muted">可查看本校所有考试的批改结果和成绩分析（只读）；离职教师的考试可在“教师管理”里移交</span>'}</div>
+    ${filters}
     ${exams.length ? `<div class="examcards">${exams.map(e => `<a class="examcard" href="#/exam/${e.id}/${e.nsub || ROLE() === 'admin' || e.owner_id !== ME.id ? 'subs' : 'key'}">
       <div class="row"><span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span><span class="pill">${esc(e.subject)}</span>${e.status === 'building' ? '<span class="pill warn">处理中</span>' : ''}</div>
       <h3>${esc(e.title)}</h3><div class="small muted">${esc((e.class_names || []).join('、'))}${ROLE() === 'admin' || e.owner_id !== ME.id ? ' · ' + esc(e.owner_name || '') : ''}</div>
       <div class="stats4"><div><b>${e.nq}</b><span>题目</span></div><div><b>${e.ndone}/${e.nsub}</b><span>已批改</span></div>
       <div><b style="color:${e.nreview ? 'var(--warn)' : 'inherit'}">${e.nreview}</b><span>待复核</span></div><div><b>${e.npub}</b><span>已发布</span></div></div>
       ${e.status_msg ? `<div class="small muted">${esc(e.status_msg)}</div>` : ''}</a>`).join('')}</div>`
-      : `<div class="card empty"><b>还没有考试</b>${isT ? '点“新建考试”开始。还没有任教班级的话，先到“我的班级”用班级邀请码加入。' : '本校教师创建考试后会显示在这里。'}</div>`}`;
+      : `<div class="card empty"><b>${all.length ? '没有符合筛选条件的考试' : '还没有考试'}</b>${all.length ? '' : isT ? '点“新建考试”开始。还没有任教班级的话，先到“我的班级”用班级邀请码加入。' : '本校教师创建考试后会显示在这里。'}</div>`}`;
   if (isT) $('#new').onclick = guard(newExamModal);
-  if (exams.some(e => e.status === 'building' || e.ndone < e.nsub)) timer = setTimeout(route, 2500);
+  const f = $('#exf'); if (f) { f.onchange = f.onsubmit = e => { e.preventDefault?.(); EXF = Object.fromEntries(new FormData(f)); renderExams(); }; f.q.oninput = () => { clearTimeout(f._t); f._t = setTimeout(() => { EXF.q = f.q.value; renderExams().then(() => { const q = $('#exf input[name=q]'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }); }, 300); }; }
+  if (all.some(e => e.status === 'building' || e.ndone < e.nsub)) timer = setTimeout(route, 2500);
 }
 
 async function newExamModal() {
@@ -352,12 +364,13 @@ async function renderMyClasses() {
     async d => { const r = await api('/api/teacher/classes/join', { method: 'POST', json: d }); toast(`已加入 ${r.class}`); renderMyClasses(); });
 }
 
-async function renderClass(id) {
+async function renderClass(id, refresh) {
+  refresh = refresh || (() => renderClass(id));
   const d = await api(`/api/classes/${id}`);
   const c = d.class, isT = ME.role === 'teacher';
   main.innerHTML = `<div class="head"><a href="#/${isT ? 'myclasses' : 'classes'}" class="btn ghost sm">← 班级</a><h1>${esc(c.name)}</h1>
     <span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}</div>
-    <div class="split" style="grid-template-columns:minmax(0,1fr) 340px"><div class="card" style="padding:6px 12px">
+    <div class="split narrow"><div class="card" style="padding:6px 12px">
       ${d.students.length ? `<table><tr><th>学号</th><th>姓名</th><th>账号</th><th>家长绑定码</th><th class="n">家长</th><th class="n">已批改</th><th></th></tr>
       ${d.students.map(s => `<tr><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
         <td>${s.registered ? `<span class="pill ok">已注册</span> <span class="small muted">${esc(s.login || '')}</span>` : '<span class="pill">未注册</span>'}</td>
@@ -372,9 +385,30 @@ async function renderClass(id) {
       <p class="small muted" style="margin:0">把表格里的“家长绑定码”发给对应的家长。家长注册后输入绑定码，就能看到孩子的成绩。每个学生一个码，家长看不到其他学生。</p></div></div>`;
   $('#doimp').onclick = guard(async () => {
     const url = isT ? `/api/classes/${id}/students/import` : `/api/school/classes/${id}/students/import`;
-    const r = await api(url, { method: 'POST', json: { text: $('#imp').value } }); toast(`新增 ${r.added} 人，更新 ${r.updated} 人`); renderClass(id);
+    const text = $('#imp').value;
+    const r = await api(url, { method: 'POST', json: { text } });
+    toast(`新增 ${r.added} 人，更新 ${r.updated} 人${r.conflicts.length ? `，${r.conflicts.length} 人已在其他班级` : ''}`);
+    if (r.conflicts.length) return importConflicts(r, text, url, isT, refresh);
+    refresh();
   });
-  main.onclick = guard(async ev => { const sid = ev.target.dataset.reset; if (!sid || !confirm('重置这名学生的家长绑定码？')) return; await api(`/api/students/${sid}/bind-code/reset`, { method: 'POST' }); toast('已重置'); renderClass(id); });
+  main.onclick = guard(async ev => { const sid = ev.target.dataset.reset; if (!sid || !confirm('重置这名学生的家长绑定码？')) return; await api(`/api/students/${sid}/bind-code/reset`, { method: 'POST' }); toast('已重置'); refresh(); });
+}
+
+/* 导入名单时，学号已属于其他班级的学生不会被自动转走：列出来让操作人核对 */
+function importConflicts(r, text, url, isT, refresh) {
+  modal(`<h2>${r.conflicts.length} 名学生已在其他班级</h2>
+    <p class="small muted" style="margin:0">下面这些学号在本校已经属于其他班级，系统没有改动他们。请核对是否输错了学号。${isT ? '确实需要转班的，请联系学校管理员处理。' : '确认是转班的话，可以点“转入本班”。'}</p>
+    <table class="small"><tr><th>学号</th><th>名单里的姓名</th><th>系统里的姓名</th><th>现在所在班级</th></tr>
+    ${r.conflicts.map(c => `<tr><td>${esc(c.student_no)}</td><td>${esc(c.name)}</td><td>${esc(c.current_name)}${c.current_name !== c.name ? ' <span class="pill warn">姓名不同</span>' : ''}</td><td>${esc(c.current_class || '')}</td></tr>`).join('')}</table>`,
+    async () => {
+      if (isT) return refresh();
+      const nos = new Set(r.conflicts.map(c => c.student_no));
+      const lines = text.split(/\r?\n/).filter(l => nos.has(l.replace(/，/g, ',').replace(/\t/g, ',').split(',')[0].trim()));
+      const m = await api(url, { method: 'POST', json: { text: lines.join('\n'), move: true } });
+      toast(`已转入 ${m.moved} 人`); refresh();
+    });
+  const btn = $('.modal button.red:last-of-type'); if (btn) btn.textContent = isT ? '知道了' : '转入本班';
+  const cancel = $('.modal [data-x]'); if (cancel) { cancel.textContent = isT ? '关闭' : '不转，保持原班'; cancel.addEventListener('click', refresh); }
 }
 
 async function renderStudent(id) {
@@ -388,5 +422,5 @@ register('exams', ['teacher', 'admin'], () => renderExams());
 register('exam', ['teacher', 'admin'], p => renderExam(+p[0], p[1] || 'key'), 'exams');
 register('sub', ['teacher', 'admin'], p => renderReview(+p[0]), 'exams');
 register('myclasses', ['teacher'], () => renderMyClasses());
-register('class', ['teacher', 'admin'], p => renderClass(+p[0]), 'myclasses');
-register('student', ['teacher', 'admin'], p => renderStudent(+p[0]), 'myclasses');
+register('class', ['teacher', 'admin'], p => renderClass(+p[0]), r => r === 'teacher' ? 'myclasses' : 'classes');
+register('student', ['teacher', 'admin'], p => renderStudent(+p[0]), r => r === 'teacher' ? 'myclasses' : 'students');

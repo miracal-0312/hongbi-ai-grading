@@ -18,6 +18,7 @@
 .nav .sect{font-size:11px;color:#6f787e;padding:12px 12px 4px;letter-spacing:.04em}
 .nav .sect.act{margin-top:10px;border-top:1px solid #2a2f33;padding-top:12px}.nav .sect.act b{display:block;color:#f3b4a8;font-size:13px;letter-spacing:0;margin-top:2px}
 .actbar{background:#fbe9e5;border:1px solid #f0c3b9;color:#7a2a1a;border-radius:10px;padding:8px 14px;margin-bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.row>select{width:auto;min-width:120px;flex:0 0 auto}.row>input[type=text]{width:auto}
 .mrow{display:grid;grid-template-columns:1fr 1fr;gap:10px}.mrow .full{grid-column:1/-1}
 .routecol{display:flex;flex-direction:column;gap:6px;min-height:46px;padding:8px;border:1px dashed var(--line);border-radius:10px;background:var(--paper)}
 .routecol .chip{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:14px}
@@ -50,6 +51,7 @@ main{padding:22px clamp(14px,2.5vw,32px) 60px;max-width:1400px;width:100%}
 .rub{display:grid;grid-template-columns:minmax(0,1fr) 70px 30px;gap:6px;margin-bottom:6px}
 .split{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:18px;align-items:start}
 .split>.side{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
+.split.narrow{grid-template-columns:minmax(0,1fr) 340px}.split.wide{grid-template-columns:minmax(0,1fr) 440px}
 .item{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
 .item.sel{border-color:var(--blue);box-shadow:0 0 0 3px rgba(29,58,138,.12)}
 .item.rev{border-left:4px solid var(--warn)}
@@ -69,7 +71,7 @@ main{padding:22px clamp(14px,2.5vw,32px) 60px;max-width:1400px;width:100%}
 .distr div{flex:1;background:var(--red);border-radius:4px 4px 0 0;position:relative;min-height:2px}
 .distr div span{position:absolute;top:-18px;left:0;right:0;text-align:center;font-size:12px}
 .distrl{display:flex;gap:6px}.distrl span{flex:1;text-align:center;font-size:10px;color:var(--mute)}
-@media(max-width:1000px){.split{grid-template-columns:1fr}.split>.side{position:static;max-height:none}}
+@media(max-width:1000px){.split,.split.narrow,.split.wide{grid-template-columns:1fr}.split>.side{position:static;max-height:none}}
 @media(max-width:760px){.app{grid-template-columns:1fr}.nav{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}.nav .foot{display:none}.brand{padding:4px 8px}.qcard .top{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}.kindopt{grid-template-columns:1fr}}
 
 .childbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}

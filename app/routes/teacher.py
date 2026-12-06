@@ -86,7 +86,7 @@ async def exams_list(request: Request):
                     FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE {where} ORDER BY e.id DESC""", *args)
     names = {c["id"]: c["name"] for c in db.q("SELECT id, name FROM classes WHERE school_id=?", me(request)["school_id"])}
     for r in rows:
-        r["class_names"] = [names.get(c, "?") for c in r["class_ids"] or []]
+        r["class_names"] = [names.get(c, "已删除的班级") for c in r["class_ids"] or []]
     return ok(rows)
 
 

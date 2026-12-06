@@ -244,3 +244,102 @@ def test_system_settings_and_audit(srv, world):
     st = call(srv, "GET", "/api/platform/status", None, S)[1]
     assert st["db_bytes"] > 0 and "queue" in st
     assert call(srv, "GET", "/api/platform/status", None, world["T"])[0] == 403
+
+
+# ---------------------------------------------------------------- 学校管理员端
+def _cls(srv, A, name, grade="高一"):
+    s, d = call(srv, "POST", "/api/school/classes", {"name": name, "grade": grade}, A)
+    assert s == 200, d
+    return d["id"]
+
+
+def test_class_name_unique_and_grade_clearable(srv, world):
+    A = world["A"]
+    cid = _cls(srv, A, "唯一测试班")
+    assert call(srv, "POST", "/api/school/classes", {"name": " 唯一测试班 "}, A)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/classes/{cid}", {"grade": ""}, A)[0] == 200
+    c = [x for x in call(srv, "GET", "/api/school/classes", None, A)[1] if x["id"] == cid][0]
+    assert c["grade"] == ""
+
+
+def test_import_does_not_steal_students_from_other_class(srv, world):
+    A, T = world["A"], world["T"]
+    other = _cls(srv, A, "导入冲突班")
+    mine = call(srv, "GET", "/api/teacher/classes", None, T)[1][0]["id"]
+    # 202601 李明 属于演示班；教师导入到演示班之外不可能，这里用管理员导入到另一个班
+    r = call(srv, "POST", f"/api/school/classes/{other}/students/import", {"text": "202601,李明\n209901,新同学"}, A)[1]
+    assert r["added"] == 1 and r["moved"] == 0 and r["conflicts"][0]["student_no"] == "202601"
+    st = call(srv, "GET", "/api/school/students?q=202601", None, A)[1]["rows"][0]
+    assert st["class_id"] == mine                                   # 没有被转走
+    r = call(srv, "POST", f"/api/school/classes/{other}/students/import", {"text": "202601,李明", "move": True}, A)[1]
+    assert r["moved"] == 1
+    call(srv, "PATCH", f"/api/school/students/{st['id']}", {"class_id": mine}, A)  # 还原
+    # 教师导入时即使传 move 也不会转班
+    r = call(srv, "POST", f"/api/classes/{mine}/students/import", {"text": "209901,新同学", "move": True}, T)[1]
+    assert r["moved"] == 0 and len(r["conflicts"]) == 1
+
+
+def test_delete_class_requires_moving_students(srv, world):
+    A = world["A"]
+    src, dst = _cls(srv, A, "待删除班"), _cls(srv, A, "接收班")
+    call(srv, "POST", f"/api/school/classes/{src}/students/import", {"text": "208801,甲\n208802,乙"}, A)
+    s, d = call(srv, "DELETE", f"/api/school/classes/{src}", None, A)
+    assert s == 400 and "2 名学生" in d["detail"]
+    s, d = call(srv, "DELETE", f"/api/school/classes/{src}", {"move_to": dst}, A)
+    assert s == 200 and d["moved"] == 2
+    rows = call(srv, "GET", f"/api/school/students?class_id={dst}", None, A)[1]["rows"]
+    assert {r["student_no"] for r in rows} >= {"208801", "208802"}
+
+
+def test_student_management(srv, world):
+    A = world["A"]
+    cid = _cls(srv, A, "学生管理班")
+    s, d = call(srv, "POST", "/api/school/students", {"student_no": "207701", "name": "丙", "class_id": cid}, A)
+    assert s == 200
+    stid = d["id"]
+    assert call(srv, "POST", "/api/school/students", {"student_no": "207701", "name": "丁", "class_id": cid}, A)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/students/{stid}", {"name": "丙二", "student_no": "207702"}, A)[0] == 200
+    row = call(srv, "GET", "/api/school/students?q=207702", None, A)[1]["rows"][0]
+    assert row["name"] == "丙二"
+    assert call(srv, "DELETE", f"/api/school/students/{stid}", None, A)[0] == 200
+    # 有答卷的学生不能删除；可以停用账号
+    lm = call(srv, "GET", "/api/school/students?q=202603", None, A)[1]["rows"][0]
+    assert call(srv, "DELETE", f"/api/school/students/{lm['id']}", None, A)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/students/{lm['id']}", {"account_status": "disabled"}, A)[0] == 200
+    assert call(srv, "POST", "/api/auth/login", {"login": lm["login"], "password": "demo123"})[0] == 401
+    call(srv, "PATCH", f"/api/school/students/{lm['id']}", {"account_status": "active"}, A)
+    assert call(srv, "POST", f"/api/school/users/{lm['user_id']}/password", {"password": "stu12345"}, A)[0] == 200
+    assert call(srv, "POST", "/api/auth/login", {"login": lm["login"], "password": "stu12345"})[0] == 200
+    assert call(srv, "GET", "/api/school/students", None, world["T"])[0] == 403
+
+
+def test_teacher_create_and_transfer_exams(srv, world):
+    A = world["A"]
+    s, d = call(srv, "POST", "/api/school/teachers", {"login": "t_new_admin", "password": "123456", "name": "钱老师", "phone": "13800000000"}, A)
+    assert s == 200
+    new_id = d["id"]
+    teachers = call(srv, "GET", "/api/school/teachers", None, A)[1]
+    owner = [t for t in teachers if t["login"] == "demo_teacher"][0]
+    n = owner["exams"]
+    assert n >= 1
+    exams = call(srv, "GET", f"/api/school/teachers/{owner['id']}/exams", None, A)[1]
+    assert call(srv, "POST", f"/api/school/teachers/{owner['id']}/transfer", {"to": owner["id"]}, A)[0] == 400
+    s, d = call(srv, "POST", f"/api/school/teachers/{owner['id']}/transfer", {"to": new_id, "exam_ids": [exams[0]["id"]]}, A)
+    assert s == 200 and d["moved"] == 1
+    NT = call(srv, "POST", "/api/auth/login", {"login": "t_new_admin", "password": "123456"})[1]["token"]
+    assert call(srv, "GET", f"/api/exams/{exams[0]['id']}", None, NT)[1]["can_edit"] is True
+    call(srv, "POST", f"/api/school/teachers/{new_id}/transfer", {"to": owner["id"]}, A)       # 还原
+    # 分配班级去重
+    cid = call(srv, "GET", "/api/school/classes", None, A)[1][0]["id"]
+    call(srv, "PATCH", f"/api/school/teachers/{new_id}", {"classes": [{"class_id": cid, "subject": "化学"}, {"class_id": cid, "subject": "x"}]}, A)
+    t = [x for x in call(srv, "GET", "/api/school/teachers", None, A)[1] if x["id"] == new_id][0]
+    assert len(t["classes"]) == 1
+
+
+def test_overview_weighted_and_school_audit(srv, world):
+    A = world["A"]
+    d = call(srv, "GET", "/api/school/overview", None, A)[1]
+    assert "todo" in d and d["graded"] >= 1 and 0 <= (d["avg_rate"] or 0) <= 1
+    assert call(srv, "GET", "/api/school/overview?days=30&subject=%E6%95%B0%E5%AD%A6", None, A)[0] == 200
+    logs = call(srv, "GET", "/api/school/audit", None, A)[1]
+    assert logs["total"] >= 1 and all(r["school_id"] == d["school"]["id"] for r in logs["rows"])

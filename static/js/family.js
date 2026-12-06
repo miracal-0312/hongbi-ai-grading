@@ -28,7 +28,7 @@ async function renderPaper(sid, focus, back, who) {
   const marks = p.items.flatMap(i => i.marks || []);
   main.innerHTML = `<div class="head"><a class="btn ghost sm" href="${back}">← 返回</a><h1>${esc(p.exam.title)}</h1>${p.student && who !== '我' ? `<span class="pill">${esc(p.student.name)}</span>` : ''}
       <button class="btn alt sm" id="pdf">下载批改后的试卷</button></div>
-    <div class="split" style="grid-template-columns:minmax(0,1fr) 440px"><div id="sheets">${sheetsHTML(s.pages, marks, '')}</div>
+    <div class="split wide"><div id="sheets">${sheetsHTML(s.pages, marks, '')}</div>
     <div class="side"><div class="card row" style="margin-bottom:12px;flex-wrap:nowrap;gap:16px"><div class="stamp"><div><b>${fmt(s.total)}</b><span>/ ${fmt(s.max_total)}</span></div></div>
       <div><b>${p.items.filter(i => i.correct).length} / ${p.items.length}</b> 道题完全正确<div class="small muted">点开每道题，查看标准解答、解题思路和易错点。</div></div></div>
     ${p.items.map(it => { const q = qmap[it.qno] || {}; return `<details class="q" data-q="${esc(it.qno)}" ${focus === it.qno ? 'open' : ''}>
