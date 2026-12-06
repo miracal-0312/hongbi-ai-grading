@@ -14,7 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 
-from . import auth, campus, db
+from . import auth, campus, db, subjects
 
 
 def _positions(rows: list[dict]) -> set[tuple]:
@@ -175,7 +175,7 @@ def commit(before: dict, school_id: int, operator_id: int | None, reason: str = 
             _revoke_class(g["exam_id"], uid, cid)
     for kind, cid, uid, subj in sorted(added, key=str):
         db.insert("teacher_positions", school_id=school_id, user_id=uid, class_id=cid, position=kind, subject=subj,
-                  start_ts=now, start_reason=reason[:100], start_by=operator_id, end_ts=0)
+                  subject_id=subjects.id_of(school_id, subj) if subj else None, start_ts=now, start_reason=reason[:100], start_by=operator_id, end_ts=0)
         if kind == "subject":
             _take_over(uid, cid, subj, notes)
         else:

@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, pipeline, stats, sysconf, worker
+from .. import auth, campus, db, pipeline, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -27,6 +27,12 @@ def _clean_qno(raw) -> str:
 
 
 # ---------------------------------------------------------------- 班级
+
+def _subject_fields(school_id: int, text) -> dict:
+    """考试学科：必须是本校学科表里的学科（别名自动归到标准学科）。"""
+    sj = subjects.require(school_id, str(text or ""))
+    return {"subject": sj["name"], "subject_id": sj["id"]}
+
 @auth.require("teacher")
 async def my_classes(request: Request):
     u = me(request)
@@ -297,7 +303,8 @@ async def exams_create(request: Request):
         _check_group(u["school_id"], group_id, cids)
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
                     term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
-                    title=str(b.get("title") or "").strip() or "未命名考试", subject=str(b.get("subject") or "数学"), kind=kind,
+                    title=str(b.get("title") or "").strip() or "未命名考试", kind=kind,
+                    **_subject_fields(u["school_id"], b.get("subject") or "数学"),
                     rule=b.get("rule") if b.get("rule") in ("answer_first", "steps") else "answer_first", created_at=db.now())
     if kind == "A":
         await run_in_threadpool(pipeline.setup_sheet, eid, b.get("layout") or {})
@@ -322,7 +329,9 @@ async def exam_patch(request: Request):
     u = me(request)
     e = auth.check_exam(u, pint(request), write=True)
     b = await body(request)
-    fields = {k: b[k] for k in ("title", "subject") if k in b}
+    fields = {k: b[k] for k in ("title",) if k in b}
+    if "subject" in b:
+        fields.update(_subject_fields(u["school_id"], b["subject"]))
     if b.get("rule") in ("answer_first", "steps"):
         fields["rule"] = b["rule"]
     if "blind_review" in b:

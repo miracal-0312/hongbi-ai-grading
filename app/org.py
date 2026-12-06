@@ -152,6 +152,8 @@ def configure(school_id: int, stages: list[str], es: str = "63") -> list[dict]:
         for c in active:   # 学制变化后刷新年级显示名称（年级数字不变）
             if c["grade_no"]:
                 db.run("UPDATE classes SET grade=? WHERE id=?", grade_name(c["grade_no"], es), c["id"])
+        from . import subjects
+        subjects.ensure_defaults(school_id)   # 新开通学段的默认学科
     return divisions(school_id)
 
 
@@ -160,7 +162,10 @@ def summary(school_id: int) -> dict:
     return {"edu_system": es, "edu_system_name": EDU_SYSTEM_NAMES[es],
             "divisions": [{"id": d["id"], "stage": d["stage"], "name": d["name"], "grade_min": d["grade_min"],
                            "grade_max": d["grade_max"]} for d in divisions(school_id)],
-            "grades": grade_options(school_id)}
+            "grades": grade_options(school_id),
+            "subjects": [{"id": s["id"], "name": s["name"], "stages": [x for x in (s["stages"] or "").split(",") if x],
+                          "is_elective": bool(s["is_elective"])}
+                         for s in db.q("SELECT * FROM subjects WHERE school_id=? AND enabled=1 ORDER BY sort, id", school_id)]}
 
 
 # ---------------------------------------------------------------- 班级字段换算（双写）

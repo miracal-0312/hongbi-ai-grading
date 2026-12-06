@@ -294,6 +294,29 @@ CREATE TABLE IF NOT EXISTS school_divisions (
   created_at REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_division_stage ON school_divisions(school_id, stage);
+-- 全校统一学科表（v1.1 T15）
+CREATE TABLE IF NOT EXISTS subjects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  stages TEXT DEFAULT '',                            -- 适用学段：primary,junior,senior
+  is_elective INTEGER DEFAULT 0,                     -- 高中再选科目（赋分对象）
+  sort INTEGER DEFAULT 0,
+  enabled INTEGER DEFAULT 1,
+  origin TEXT DEFAULT 'manual',                      -- default / manual / migrate
+  needs_review INTEGER DEFAULT 0,                    -- 迁移时认不出、自动新建的学科，待学校确认合并或保留
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_name ON subjects(school_id, name);
+CREATE TABLE IF NOT EXISTS subject_aliases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  alias TEXT NOT NULL,
+  subject_id INTEGER NOT NULL,
+  source TEXT DEFAULT 'manual',                      -- migrate / rename / merge / manual
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_alias ON subject_aliases(school_id, alias);
 """
 
 JSON_FIELDS = {
@@ -493,6 +516,8 @@ def conn() -> sqlite3.Connection:
                 _conn.execute("UPDATE exams SET term_id=? WHERE school_id=? AND term_id IS NULL", (tid, sid))
             from . import org   # v1.1 T1：学部与数字年级
             org.migrate(_conn)
+            from . import subjects   # v1.1 T15：统一学科表
+            subjects.migrate(_conn)
         return _conn
 
 

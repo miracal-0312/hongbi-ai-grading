@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, staffing, sysconf
+from .. import auth, campus, db, org, staffing, subjects, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -413,6 +413,96 @@ def _check_class_name(sid: int, name: str, exclude: int = 0) -> str:
 async def org_summary(request: Request):
     """本校学制、已开通学部和年级选项（建班、设置职务、统考等下拉框用）。"""
     return ok(org.summary(me(request)["school_id"]))
+
+
+# ---------------------------------------------------------------- 学科设置（v1.1 T15）
+def _require_principal(request: Request) -> dict:
+    cap = _cap(request)
+    if not cap["is_principal"]:
+        raise PermissionError("只有校长可以修改全校学科表")
+    return cap
+
+
+@auth.require("admin")
+async def subjects_list(request: Request):
+    sid = _sid(request)
+    return ok({"subjects": subjects.listing(sid, with_usage=True), "report": subjects.migration_report(sid),
+               "can_edit": _cap(request)["is_principal"]})
+
+
+@auth.require("admin")
+async def subjects_create(request: Request):
+    _require_principal(request)
+    b = await body(request)
+    sid = _sid(request)
+    nid = subjects.create(sid, str(b.get("name", "")), b.get("stages") if isinstance(b.get("stages"), list) else [], bool(b.get("is_elective")))
+    sysconf.audit(request, "subject_create", str(b.get("name", "")).strip()[:20])
+    return ok({"id": nid})
+
+
+@auth.require("admin")
+async def subjects_patch(request: Request):
+    _require_principal(request)
+    sid = _sid(request)
+    s = db.one("SELECT * FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
+    if not s:
+        raise LookupError("学科不存在")
+    b = await body(request)
+    notes = []
+    if "name" in b and str(b["name"]).strip() != s["name"]:
+        subjects.rename(sid, s["id"], str(b["name"]))
+        notes.append(f"改名为 {str(b['name']).strip()}")
+    fields = {}
+    if "stages" in b and isinstance(b["stages"], list):
+        fields["stages"] = ",".join(x for x in ("primary", "junior", "senior") if x in set(b["stages"]))
+    if "is_elective" in b:
+        fields["is_elective"] = 1 if b["is_elective"] else 0
+        notes.append("标为再选科目" if fields["is_elective"] else "取消再选科目")
+    if "enabled" in b:
+        fields["enabled"] = 1 if b["enabled"] else 0
+        notes.append("启用" if fields["enabled"] else "停用")
+    if "sort" in b:
+        fields["sort"] = int(b["sort"] or 0)
+    if b.get("confirm"):            # 迁移时自动新建的学科：确认保留
+        fields["needs_review"] = 0
+        notes.append("确认保留")
+    if fields:
+        db.update("subjects", "id=?", (s["id"],), **fields)
+    if notes:
+        sysconf.audit(request, "subject_update", s["name"], "；".join(notes))
+    return ok()
+
+
+@auth.require("admin")
+async def subjects_reorder(request: Request):
+    _require_principal(request)
+    sid = _sid(request)
+    b = await body(request)
+    with db.tx():
+        for i, x in enumerate(b.get("ids") or []):
+            db.run("UPDATE subjects SET sort=? WHERE id=? AND school_id=?", i, int(x), sid)
+    return ok()
+
+
+@auth.require("admin")
+async def subjects_merge(request: Request):
+    _require_principal(request)
+    sid = _sid(request)
+    b = await body(request)
+    src = db.one("SELECT name FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
+    dst = subjects.merge(sid, pint(request), int(b.get("into") or 0))
+    sysconf.audit(request, "subject_merge", (src or {}).get("name", ""), f"合并到 {dst['name']}")
+    return ok()
+
+
+@auth.require("admin")
+async def subjects_delete(request: Request):
+    _require_principal(request)
+    sid = _sid(request)
+    s = db.one("SELECT name FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
+    subjects.delete(sid, pint(request))
+    sysconf.audit(request, "subject_delete", (s or {}).get("name", ""))
+    return ok()
 
 
 @auth.require("admin")
@@ -957,7 +1047,7 @@ def _set_classes_raw(request: Request, tid: int, items: list) -> None:
             continue
         if managed is not None and c["id"] not in managed:
             raise PermissionError("只能为自己负责的学部内班级分配任课教师")
-        seen[c["id"]] = (str(it.get("subject", "")).strip()[:20], 1 if it.get("is_head") else 0)
+        seen[c["id"]] = (subjects.normalize_multi(_sid(request), str(it.get("subject", ""))[:60]), 1 if it.get("is_head") else 0)
     # 学部负责人仅替换自己所管学部内的任教关系，保留该教师在其他学部的任课记录
     if managed is None:
         db.run("DELETE FROM class_teachers WHERE user_id=?", tid)
@@ -1229,6 +1319,7 @@ async def staff_roles_put(request: Request):
         elif rt == "subject_lead":
             if not subj:
                 raise ValueError("备课组长必须填写学科（如 数学）")
+            subj = subjects.require(sid, subj)["name"]
             if not gr and not div:
                 raise ValueError("备课组长至少需指定学部或年级")
             div = div or org.ids_for_name(sid, gr) or db.infer_division(gr)
@@ -1271,7 +1362,8 @@ async def staff_roles_put(request: Request):
         now = db.now()
         for rt, div, gr, subj in cleaned:
             db.insert("staff_roles", school_id=sid, user_id=target["id"], role_type=rt,
-                      division=div, grade=gr, subject=subj, created_at=now, **org.ids_for(sid, div, gr))
+                      division=div, grade=gr, subject=subj, created_at=now, subject_id=subjects.id_of(sid, subj) if subj else None,
+                      **org.ids_for(sid, div, gr))
         if "can_teach" in b and cap["is_principal"]:
             ct_val = 1 if (b["can_teach"] or target["role"] == "teacher") else 0
             db.update("users", "id=?", (target["id"],), can_teach=ct_val)
@@ -1400,6 +1492,11 @@ async def audit_list(request: Request):
 routes = [
     Route("/api/school/overview", overview),
     Route("/api/school/org", org_summary),
+    Route("/api/school/subjects", subjects_list), Route("/api/school/subjects", subjects_create, methods=["POST"]),
+    Route("/api/school/subjects/order", subjects_reorder, methods=["PUT"]),
+    Route("/api/school/subjects/{id:int}", subjects_patch, methods=["PATCH"]),
+    Route("/api/school/subjects/{id:int}", subjects_delete, methods=["DELETE"]),
+    Route("/api/school/subjects/{id:int}/merge", subjects_merge, methods=["POST"]),
     Route("/api/school/scores.csv", scores_csv),
     Route("/api/school/teacher-code/reset", reset_teacher_code, methods=["POST"]),
     Route("/api/school/classes", classes_list), Route("/api/school/classes", classes_create, methods=["POST"]),

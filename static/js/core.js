@@ -182,7 +182,7 @@ const DEFAULT = { super: 'platform', admin: 'school', teacher: 'exams', student:
 
 function schoolNavItems() {
   if (CAN_MANAGE_SCHOOL()) {
-    return [['school', '学校概览'], ['terms', '学期与策略'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['groups', '统考联考'], ['exams', '全校考试'], ['appeals', '复核申诉'], ['usage', '模型用量'], ['saudit', '操作日志']];
+    return [['school', '学校概览'], ['terms', '学期与策略'], ['subjects', '学科设置'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['groups', '统考联考'], ['exams', '全校考试'], ['appeals', '复核申诉'], ['usage', '模型用量'], ['saudit', '操作日志']];
   }
   if (CAN_MANAGE_CLASSES()) {
     return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['groups', '统考联考'], ['exams', '学部考试'], ['appeals', '复核申诉']];

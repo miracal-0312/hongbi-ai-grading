@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, pipeline, render, stats, sysconf
+from .. import auth, campus, db, org, pipeline, render, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -796,9 +796,8 @@ async def kp_create(request: Request):
     u = me(request)
     sid = u["school_id"]
     b = await body(request)
-    subject = str(b.get("subject") or "").strip()[:20]
-    if not subject:
-        raise ValueError("请填写学科")
+    sj = subjects.require(sid, str(b.get("subject") or "").strip()[:20])
+    subject = sj["name"]
     division = str(b.get("division") or "").strip()
     if division and division not in org.division_names(sid):
         raise ValueError("学部无效：本校没有开设该学部")
@@ -811,7 +810,7 @@ async def kp_create(request: Request):
         if not nm:
             continue
         if not db.one("SELECT id FROM knowledge_points WHERE school_id=? AND division=? AND subject=? AND name=?", sid, division, subject, nm):
-            db.insert("knowledge_points", school_id=sid, division=division, division_id=div_id, subject=subject, name=nm, created_at=now)
+            db.insert("knowledge_points", school_id=sid, division=division, division_id=div_id, subject=subject, subject_id=sj["id"], name=nm, created_at=now)
             added += 1
     if added:
         sysconf.audit(request, "kp_update", subject, f"新增 {added} 个知识点")

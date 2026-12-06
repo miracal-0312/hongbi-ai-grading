@@ -87,7 +87,7 @@ async function renderTermsAndPolicy() {
   }
   $('#addkp').onclick = () => modal(`<h2>批量添加标准知识点</h2>
     <div class="grid2">
-      <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" required placeholder="如 数学">${typeof subjectList === 'function' ? subjectList() : ''}</div>
+      <div><label class="f">学科</label>${subjectSelect('subject', '')}</div>
       <div><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
     </div>
     <div><label class="f">知识点名称（每行一个，或用顿号/逗号分隔）</label><textarea name="text" rows="5" required placeholder="函数与导数&#10;三角函数&#10;立体几何"></textarea></div>`,

@@ -77,7 +77,7 @@ def create_demo() -> dict:
     pw = DEMO_PASSWORD
     with db.tx():
         school = db.insert("schools", name="【演示】红笔实验中学", teacher_code=auth.new_code(6, "schools", "teacher_code"), created_at=db.now())
-        from . import org
+        from . import org, subjects
         org.configure(school, list(org.STAGES), "63")   # 演示学校按十二年一贯制开通全部学部
         auth.create_user("admin", "demo_admin", pw, "教务处 周主任", school)
         t1 = auth.create_user("teacher", "demo_teacher", pw, "王老师", school)
@@ -99,7 +99,7 @@ def create_demo() -> dict:
     sids = []
 
     # ---- A 类：标准答题卡
-    ea = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学单元测试（答题卡）", subject="数学",
+    ea = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学单元测试（答题卡）", subject="数学", subject_id=subjects.id_of(school, "数学"),
                    kind="A", rule="answer_first", created_at=db.now())
     pipeline.setup_sheet(ea, {"choice": 4, "multi": 1, "fill": 2, "solve": [44, 32]})
     for qno, d in A_QUESTIONS.items():
@@ -114,7 +114,7 @@ def create_demo() -> dict:
         sids.append(db.insert("submissions", exam_id=ea, source_name=f"答题卡扫描_{i + 1}.jpg", raw=[raw], created_at=db.now()))
 
     # ---- B 类：在试卷上作答
-    eb = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学周测（试卷作答）", subject="数学",
+    eb = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学周测（试卷作答）", subject="数学", subject_id=subjects.id_of(school, "数学"),
                    kind="B", rule="answer_first", created_at=db.now())
     tmpl = cv2.cvtColor(np.asarray(render_b_paper()), cv2.COLOR_RGB2BGR)
     pipeline.build_from_original(eb, [_save_raw(tmpl)])

@@ -39,8 +39,14 @@ async function renderExams() {
   if (busy(all)) poll(() => api('/api/exams'), l => l.map(e => [e.id, e.status, e.ndone, e.nsub, e.nreview, e.npub]), () => renderExams(), l => !busy(l));
 }
 
-const SUBJECTS = ['语文', '数学', '英语', '物理', '化学', '生物', '历史', '地理', '政治', '科学', '信息技术'];
-function subjectList() { return `<datalist id="subjlist">${SUBJECTS.map(x => `<option value="${x}">`).join('')}</datalist>`; }
+/* 学科下拉：来自本校学科表（学校管理员在「学科设置」维护）；value 可以是“数学、物理”这样的多门，取第一门 */
+const SUBJECTS_OF = () => (ORG && ORG.subjects ? ORG.subjects.map(s => s.name) : ['语文', '数学', '英语']);
+function subjectSelect(name, value, opts = {}) {
+  const list = SUBJECTS_OF(), v = String(value || '').split(/[,，、/;；]/)[0].trim();
+  const extra = v && !list.includes(v) ? `<option value="${esc(v)}" selected>${esc(v)}（不在学科表）</option>` : '';
+  return `<select name="${name}" ${opts.attrs || ''}>${opts.empty ? `<option value="">${opts.empty}</option>` : ''}${extra}${list.map(x => `<option ${x === v ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>`;
+}
+function subjectList() { return ''; }
 
 async function newExamModal() {
   const [classes, terms, groups] = await Promise.all([
@@ -53,7 +59,7 @@ async function newExamModal() {
   m.innerHTML = `<form class="card" style="display:flex;flex-direction:column;gap:12px">
     <h2>新建考试</h2>
     <div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" required placeholder="例如：高三数学 12 月月考"></div>
-    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(classes.find(c => c.subject)?.subject || '数学')}" required>${subjectList()}</div>
+    <div><label class="f">学科</label>${subjectSelect('subject', classes.find(c => c.subject)?.subject || '数学')}</div>
     ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${t.is_current ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
     ${groups.length ? `<div><label class="f">归属统考批次（选填）</label><select name="group_id"><option value="">单科考试（不归属统考）</option>${groups.map(g => `<option value="${g.id}">${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map((c, i) => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls" value="${c.id}" ${i ? '' : 'checked'}> ${esc(c.name)}</label>`).join('')}</div></div>
@@ -134,7 +140,7 @@ async function editExamModal() {
   ]);
   const cur = new Set(e.class_ids || []);
   modal(`<h2>编辑考试</h2><div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" value="${esc(e.title)}" required></div>
-    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(e.subject || '')}" required>${subjectList()}</div>
+    <div><label class="f">学科</label>${subjectSelect('subject', e.subject)}</div>
     ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${e.term_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
     ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
     <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评</label>

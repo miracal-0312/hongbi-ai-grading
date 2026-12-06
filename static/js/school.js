@@ -297,8 +297,9 @@ async function renderTeachers() {
   const classPicker = (cur = {}) => `<div style="display:flex;flex-direction:column;gap:8px">${classes.map(c => `<div class="row" style="flex-wrap:nowrap">
       <label style="flex:1"><input type="checkbox" name="c${c.id}" ${c.id in cur ? 'checked' : ''}> ${esc(c.name)} <span class="small muted">${esc([c.division, c.grade].filter(Boolean).join('·'))}</span></label>
       <label class="small" style="white-space:nowrap"><input type="checkbox" name="h${c.id}" ${cur[c.id]?.is_head ? 'checked' : ''}> 班主任</label>
-      <input type="text" name="s${c.id}" placeholder="任教学科" value="${esc(cur[c.id]?.subject || '')}" style="width:120px"></div>`).join('') || '<span class="muted small">还没有班级</span>'}<div class="small muted">勾选“班主任”会自动将该老师加入本班，并替换原班主任；班主任可同时填写任教学科。</div></div>`;
-  const pickedClasses = d => classes.filter(c => d['c' + c.id] || d['h' + c.id]).map(c => ({ class_id: c.id, subject: d['s' + c.id] || '', is_head: !!d['h' + c.id] }));
+      ${subjectSelect('s' + c.id, (cur[c.id]?.subject || '').split(/[,，、/;；]/)[0], { empty: '任教学科', attrs: 'style="width:120px"' })}
+      ${subjectSelect('t' + c.id, (cur[c.id]?.subject || '').split(/[,，、/;；]/)[1] || '', { empty: '第二门（选填）', attrs: 'style="width:130px"' })}</div>`).join('') || '<span class="muted small">还没有班级</span>'}<div class="small muted">勾选“班主任”会自动将该老师加入本班，并替换原班主任；班主任可同时填写任教学科。</div></div>`;
+  const pickedClasses = d => classes.filter(c => d['c' + c.id] || d['h' + c.id]).map(c => ({ class_id: c.id, subject: [...new Set([d['s' + c.id], d['t' + c.id]].filter(Boolean))].join('、'), is_head: !!d['h' + c.id] }));
   $('#new').onclick = () => modal(`<h2>新增教师</h2><div class="grid2"><div><label class="f">姓名</label><input type="text" name="name" required></div><div><label class="f">手机号（选填）</label><input type="text" name="phone"></div>
       <div><label class="f">登录名</label><input type="text" name="login" required></div><div><label class="f">初始密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div></div>
       <div><label class="f">任教班级（可稍后分配）</label>${classPicker()}</div>`,
@@ -416,6 +417,62 @@ async function renderSchoolAudit() {
 register('school', ['admin'], () => renderSchool());
 register('classes', ['admin'], () => renderClasses());
 register('students', ['admin'], p => renderStudents(p));
+register('subjects', ['admin'], () => renderSubjects());
+
+/* ---------------------------------------------------------------- 学科设置（v1.1 T15） */
+const STAGE_LABEL = { primary: '小学', junior: '初中', senior: '高中' };
+async function renderSubjects() {
+  const d = await api('/api/school/subjects');
+  const ed = d.can_edit, list = d.subjects, rep = d.report;
+  const stagesOpen = (ORG?.divisions || []).map(x => x.stage);
+  const used = u => u.exams + u.teaching + u.staff_roles + u.knowledge_points;
+  main.innerHTML = `<div class="head"><h1>学科设置</h1><span class="small muted">考试、任课、备课组长、知识点都从这张表里选学科，同一学科全校只有一个名称</span>
+    ${ed ? '<button class="btn red" id="newsub">＋ 新增学科</button>' : ''}</div>
+    ${rep.needs_review.length ? `<div class="card" style="background:var(--warnsoft);margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:6px">升级时发现 ${rep.needs_review.length} 个不认识的学科名称，请确认</h3>
+      <div class="small muted" style="margin-bottom:8px">它们来自升级前随手填写的学科。如果其实是某门标准学科的另一种写法，请“合并到”标准学科；确实是本校开设的学科，请“确认保留”。</div>
+      ${rep.needs_review.map(s => `<div class="row" style="margin:4px 0"><b>${esc(s.name)}</b><span class="small muted">考试 ${s.usage.exams} · 任课 ${s.usage.teaching} · 职务 ${s.usage.staff_roles} · 知识点 ${s.usage.knowledge_points}</span>
+        ${ed ? `<span style="margin-left:auto"><button class="btn sm" data-merge="${s.id}">合并到…</button> <button class="btn ghost sm" data-confirm="${s.id}">确认保留</button></span>` : ''}</div>`).join('')}</div>` : ''}
+    <div class="card" style="padding:6px 12px"><div class="tbl-wrap"><table><tr><th>学科</th><th>适用学部</th><th>再选科目</th><th>别名</th><th class="n">使用情况</th><th>状态</th>${ed ? '<th></th>' : ''}</tr>
+    ${list.map((s, i) => `<tr><td><b>${esc(s.name)}</b>${s.needs_review ? ' <span class="pill warn">待确认</span>' : ''}</td>
+      <td class="small">${s.stages.map(x => STAGE_LABEL[x]).join('、') || '<span class="muted">—</span>'}</td>
+      <td>${s.is_elective ? '<span class="pill ok" title="高中选考赋分科目">再选</span>' : '<span class="muted small">—</span>'}</td>
+      <td class="small muted">${s.aliases.map(esc).join('、') || '—'}</td>
+      <td class="n small">${used(s.usage) ? `考试 ${s.usage.exams} · 任课 ${s.usage.teaching}${s.usage.staff_roles ? ` · 职务 ${s.usage.staff_roles}` : ''}${s.usage.knowledge_points ? ` · 知识点 ${s.usage.knowledge_points}` : ''}` : '<span class="muted">未使用</span>'}</td>
+      <td>${s.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">已停用</span>'}</td>
+      ${ed ? `<td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-up="${i}" ${i ? '' : 'disabled'}>↑</button> <button class="btn ghost sm" data-edit="${s.id}">修改</button> <button class="btn ghost sm" data-merge="${s.id}">合并</button> <button class="btn ghost sm" data-tog="${s.id}">${s.enabled ? '停用' : '启用'}</button>${used(s.usage) ? '' : ` <button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td>` : ''}</tr>`).join('')}</table></div></div>
+    <p class="small muted">改名后，所有考试、任课、职务、知识点里的学科名同步更新，旧名称自动记为别名（以后输入旧名称也能认出）。停用的学科不再出现在下拉框里，历史数据保留。“再选科目”用于高中选考赋分。${ed ? '' : '<br>只有校长可以修改学科表。'}</p>`;
+  if (!ed) return;
+  const form = (s = { stages: stagesOpen, is_elective: false }) => `<div><label class="f">学科名称</label><input type="text" name="name" required maxlength="20" value="${esc(s.name || '')}"></div>
+    <div><label class="f">适用学部</label><div class="row" style="gap:14px">${Object.entries(STAGE_LABEL).filter(([k]) => stagesOpen.includes(k) || s.stages.includes(k)).map(([k, n]) => `<label><input type="checkbox" name="st_${k}" ${s.stages.includes(k) ? 'checked' : ''}> ${n}</label>`).join('')}</div></div>
+    ${stagesOpen.includes('senior') ? `<label class="small"><input type="checkbox" name="is_elective" ${s.is_elective ? 'checked' : ''}> 高中再选科目（选考赋分）</label>` : ''}`;
+  const stagesOf = f => Object.keys(STAGE_LABEL).filter(k => f.elements['st_' + k]?.checked);
+  $('#newsub').onclick = () => modal(`<h2>新增学科</h2>${form()}`, async (dd, f) => {
+    await api('/api/school/subjects', { method: 'POST', json: { name: dd.name, stages: stagesOf(f), is_elective: !!f.elements.is_elective?.checked } });
+    toast('已添加'); ORG = null; await loadOrg(); renderSubjects();
+  });
+  main.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.up) {
+      const i = +t.dataset.up, ids = list.map(s => s.id); [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
+      await api('/api/school/subjects/order', { method: 'PUT', json: { ids } }); ORG = null; await loadOrg(); return renderSubjects();
+    }
+    const s = list.find(x => x.id === +(t.dataset.edit || t.dataset.merge || t.dataset.tog || t.dataset.del || t.dataset.confirm)) || rep.needs_review.find(x => x.id === +t.dataset.merge);
+    if (!s) return;
+    const done = async msg => { toast(msg); ORG = null; await loadOrg(); renderSubjects(); };
+    if (t.dataset.edit) return modal(`<h2>修改学科</h2>${form(s)}<p class="small muted" style="margin:0">改名会同步更新所有考试、任课、职务、知识点，旧名称记为别名。</p>`, async (dd, f) => {
+      await api(`/api/school/subjects/${s.id}`, { method: 'PATCH', json: { name: dd.name, stages: stagesOf(f), is_elective: !!f.elements.is_elective?.checked } }); await done('已保存');
+    });
+    if (t.dataset.merge) {
+      const others = list.filter(x => x.id !== s.id && x.enabled);
+      return modal(`<h2>把“${esc(s.name)}”合并到…</h2><div><label class="f">合并到的学科</label><select name="into">${others.map(o => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select></div>
+        <p class="small muted" style="margin:0">“${esc(s.name)}”下的考试、任课、职务、知识点全部改到目标学科，“${esc(s.name)}”成为目标学科的别名，然后删除。此操作不能撤销。</p>`,
+        async dd => { if (!confirm(`确定把“${s.name}”合并到“${others.find(o => o.id === +dd.into)?.name}”？`)) return false; await api(`/api/school/subjects/${s.id}/merge`, { method: 'POST', json: { into: +dd.into } }); await done('已合并'); });
+    }
+    if (t.dataset.confirm) { await api(`/api/school/subjects/${s.id}`, { method: 'PATCH', json: { confirm: true } }); return done('已确认保留'); }
+    if (t.dataset.tog) { await api(`/api/school/subjects/${s.id}`, { method: 'PATCH', json: { enabled: !s.enabled } }); return done(s.enabled ? '已停用' : '已启用'); }
+    if (t.dataset.del && confirm(`删除学科“${s.name}”？`)) { await api(`/api/school/subjects/${s.id}`, { method: 'DELETE' }); return done('已删除'); }
+  });
+}
 register('teachers', ['admin'], () => renderTeachers());
 register('usage', ['admin'], () => renderUsage());
 register('saudit', ['admin'], () => renderSchoolAudit());
@@ -442,7 +499,7 @@ function staffRolesModal(u, isP, classes, reload) {
       <select data-rk="role_type" style="width:150px">${roleOpts.map(([k, l]) => `<option value="${k}" ${r.role_type === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
       ${r.role_type !== 'principal' ? `<select data-rk="division" style="width:100px">${isP && r.role_type !== 'division_head' ? '<option value="">学部</option>' : ''}${divs.map(dv => `<option value="${dv}" ${r.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select>` : ''}
       ${r.role_type === 'grade_head' || r.role_type === 'subject_lead' ? `<input type="text" data-rk="grade" list="grsug" value="${esc(r.grade)}" placeholder="年级如 高三" style="width:110px">` : ''}
-      ${r.role_type === 'subject_lead' ? `<input type="text" data-rk="subject" value="${esc(r.subject)}" placeholder="学科如 数学" style="width:110px">` : ''}
+      ${r.role_type === 'subject_lead' ? subjectSelect('', r.subject, { empty: '学科', attrs: 'data-rk="subject" style="width:110px"' }) : ''}
       <button type="button" class="btn ghost sm" data-rdel="${i}" style="margin-left:auto">删除</button></div>`).join('')
       + `<datalist id="grsug">${grades.map(g => `<option value="${esc(g)}">`).join('')}</datalist>`
       : '<div class="small muted">当前无校内管理职务（纯教师）</div>';
