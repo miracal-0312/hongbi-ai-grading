@@ -78,10 +78,10 @@ $('#f').onsubmit = async e => {
   const data = Object.fromEntries(new FormData($('#f')));
   if (tab !== 'login') data.role = tab;
   try {
-    const r = await fetch(tab === 'login' ? '/api/auth/login' : '/api/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+    const r = await fetch(tab === 'login' ? '/api/auth/login' : '/api/auth/register', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(data) });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || '失败');
-    localStorage.setItem('hb_auth', d.token);
+    try { localStorage.removeItem('hb_auth'); } catch { }
     location.href = '/app';
   } catch (er) { $('#err').textContent = er.message; }
 };
@@ -96,7 +96,8 @@ fetch('/api/config').then(r => r.json()).then(c => {
   $('#demo').innerHTML = `<b>演示账号</b>（密码均为 demo123）<br>${acc.map(([w, l]) => `<button type="button" data-l="${l}">${w}</button>`).join('')}`;
   $('#demo').onclick = ev => { const l = ev.target.dataset.l; if (!l) return; tab = 'login'; draw(); $('#i_login').value = l; $('#i_password').value = 'demo123'; };
 });
-try { if (localStorage.getItem('hb_auth')) fetch('/api/auth/me', { headers: { Authorization: 'Bearer ' + localStorage.getItem('hb_auth') } }).then(r => { if (r.ok) location.href = '/app'; }); } catch { }
+try { localStorage.removeItem('hb_auth'); } catch { }
+fetch('/api/auth/me', { credentials: 'same-origin' }).then(r => { if (r.ok) location.href = '/app'; }).catch(() => { });
 </script>
 </body>
 </html>

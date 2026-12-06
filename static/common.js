@@ -34,8 +34,8 @@ function marksSVG(marks, ar) {
 
 /* 渲染答卷页：pages [{page_no,image}]；marks 全部标注；header 卷首总分（带缩放与全屏灯箱，C-4） */
 function sheetsHTML(pages, marks, header) {
-  const list = pages.map((p, i) => `<div class="sheet" data-page="${p.page_no}" style="margin-bottom:18px">
-    <img src="/${esc(p.image)}" alt="第 ${p.page_no} 页" data-ar="1">${i === 0 && header ? `<div style="position:absolute;left:9.5%;top:2.2%;color:#d6281e;font:700 clamp(18px,3.4vw,40px)/1 Caveat,KaiTi,serif">${esc(header)}</div>` : ''}
+  const list = pages.map((p, i) => `<div class="sheet" data-page="${esc(p.page_no)}" style="margin-bottom:18px">
+    <img src="/${esc(p.image)}" alt="第 ${esc(p.page_no)} 页" data-ar="1">${i === 0 && header ? `<div style="position:absolute;left:9.5%;top:2.2%;color:#d6281e;font:700 clamp(18px,3.4vw,40px)/1 Caveat,KaiTi,serif">${esc(header)}</div>` : ''}
     <div class="ov"></div></div>`).join('');
   return `<div class="sheet-tools" data-ztools>
     <span class="small muted">卷面缩放</span>

@@ -71,7 +71,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ```bash
 cp .env.example .env               # 填写密钥，务必设置 SUPER_ADMIN_PASSWORD
-# 前面有 Nginx 等反向代理时，在 .env 里设置 FORWARDED_ALLOW_IPS 为代理地址（不要设为 *），否则无法识别真实 IP 或会被伪造
+# 前面有 Nginx 等反向代理时，在 .env 里设置 FORWARDED_ALLOW_IPS 和 TRUSTED_PROXY_IPS 为代理地址（不要设为 *），否则无法识别真实 IP 或会被伪造
 cp models.example.json models.json  # 配置模型（必须先创建，docker-compose 会挂载这个文件）
 docker compose up -d --build
 ```

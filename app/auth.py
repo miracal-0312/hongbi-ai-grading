@@ -139,18 +139,34 @@ def token_of(request: Request) -> str:
     x = request.headers.get("x-token", "").strip()
     if x:
         return x
-    # Cookie 与 ?token= 只用于 /files/ 图片（<img> 无法带请求头）；普通 API 只认请求头，避免跨站请求伪造
-    if request.url.path.startswith("/files/"):
-        ck = request.cookies.get("hb_token", "").strip()
-        if ck:
-            return ck
-        return request.query_params.get("token", "").strip()
+    # 会话只放在 HttpOnly Cookie 里（前端 JS 读不到，XSS 无法窃取）；
+    # 跨站写请求由 main.SecurityMiddleware 校验 Origin / Referer / Sec-Fetch-Site 拦截。
+    ck = request.cookies.get("hb_token", "").strip()
+    if ck:
+        return ck
     return ""
 
 
-def set_auth_cookie(resp, token: str) -> None:
+def _cookie_secure(request: Request | None = None) -> bool:
+    flag = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if request is not None:
+        if request.url.scheme == "https":
+            return True
+        if sysconf.is_trusted_proxy(request) and request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https":
+            return True
+    return False
+
+
+def set_auth_cookie(resp, token: str, request: Request | None = None) -> None:
     days = int(sysconf.system().get("session_days") or SESSION_DAYS)
-    resp.set_cookie("hb_token", token, max_age=days * 86400, httponly=True, samesite="lax", path="/")
+    resp.set_cookie(
+        "hb_token", token, max_age=days * 86400,
+        httponly=True, secure=_cookie_secure(request), samesite="lax", path="/",
+    )
 
 
 def clear_auth_cookie(resp) -> None:

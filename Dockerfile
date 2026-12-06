@@ -17,8 +17,12 @@ COPY app ./app
 COPY static ./static
 COPY models.example.json ./
 
-RUN mkdir -p /app/data
+RUN groupadd -g 1000 hongbi \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin hongbi \
+    && mkdir -p /app/data \
+    && chown -R hongbi:hongbi /app
 VOLUME ["/app/data"]
+USER hongbi
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3).status==200 else 1)"

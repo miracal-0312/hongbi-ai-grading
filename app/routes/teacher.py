@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -12,7 +13,17 @@ from starlette.routing import Route
 
 from .. import auth, db, pipeline, stats, sysconf, worker
 from ..vision import sheet as SH
-from .common import body, class_students, import_students, me, ok, pint, save_uploads, store_pages
+from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
+
+_VALID_REGION_KINDS = {"student_id", "name", "choice", "fill", "solve"}
+_VALID_QTYPES = {"choice", "multi", "fill", "solve"}
+
+
+def _clean_qno(raw) -> str:
+    qno = str(raw or "").strip()[:20]
+    if any(ch in qno for ch in ("<", ">", '"', "'")):
+        raise ValueError("题号不能包含特殊 HTML 字符")
+    return qno
 
 
 # ---------------------------------------------------------------- 班级
@@ -72,9 +83,14 @@ async def class_student_remove(request: Request):
 @auth.require("teacher")
 async def join_class(request: Request):
     u = me(request)
+    ip = sysconf.client_ip(request)
+    if sysconf.rate_limited("join_fail", f"u:{u['id']}", 10) or sysconf.rate_limited("join_fail", f"ip:{ip}", 20):
+        return auth.err(429, "入班尝试次数过多，请 5 分钟后再试")
     b = await body(request)
     c = db.one("SELECT * FROM classes WHERE invite_code=? AND school_id=?", str(b.get("code", "")).strip().upper(), u["school_id"])
     if not c:
+        sysconf.record_rate("join_fail", f"u:{u['id']}")
+        sysconf.record_rate("join_fail", f"ip:{ip}")
         raise ValueError("班级邀请码不正确（只能加入本校班级）")
     if not db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]):
         db.insert("class_teachers", class_id=c["id"], user_id=u["id"], subject=str(b.get("subject", "")).strip()[:20], is_head=0)
@@ -278,9 +294,21 @@ async def exam_delete(request: Request):
 async def questions_put(request: Request):
     e = auth.check_exam(me(request), pint(request), write=True)
     b = await body(request)
-    if not isinstance(b.get("questions"), list):
-        raise ValueError("格式错误")
-    pipeline.save_questions(e["id"], b["questions"], keep_existing=False)
+    qs = b.get("questions")
+    if not isinstance(qs, list) or len(qs) > 200:
+        raise ValueError("题目格式错误或数量超过上限（200）")
+    cleaned = []
+    for q in qs:
+        if not isinstance(q, dict):
+            raise ValueError("题目格式错误")
+        qno = _clean_qno(q.get("qno"))
+        if not qno:
+            raise ValueError("题号不能为空")
+        qtype = str(q.get("qtype") or "solve")
+        if qtype not in _VALID_QTYPES:
+            raise ValueError(f"不支持的题型：{qtype}")
+        cleaned.append({**q, "qno": qno, "qtype": qtype})
+    pipeline.save_questions(e["id"], cleaned, keep_existing=False)
     return ok()
 
 
@@ -288,7 +316,32 @@ async def questions_put(request: Request):
 async def regions_put(request: Request):
     e = auth.check_exam(me(request), pint(request), write=True)
     b = await body(request)
-    pipeline.save_regions(e["id"], [r for r in b.get("regions", []) if r.get("bbox") and r.get("kind")])
+    raw = b.get("regions")
+    if not isinstance(raw, list) or len(raw) > 500:
+        raise ValueError("区域格式错误或数量超过上限（500）")
+    cleaned = []
+    for r in raw:
+        if not isinstance(r, dict) or not r.get("bbox") or not r.get("kind"):
+            continue
+        kind = str(r.get("kind")).strip()
+        if kind not in _VALID_REGION_KINDS:
+            raise ValueError(f"不支持的区域类型：{kind}")
+        try:
+            page_no = int(r.get("page_no") or 1)
+        except (TypeError, ValueError):
+            raise ValueError("页码必须为整数")
+        if not (1 <= page_no <= 500):
+            raise ValueError("页码超出范围")
+        bbox = r.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            raise ValueError("区域坐标必须为 4 个数值")
+        coords = [float(x) for x in bbox]
+        if not all(math.isfinite(x) and -0.1 <= x <= 1.5 for x in coords):
+            raise ValueError("区域坐标超出合法范围")
+        qno = _clean_qno(r.get("qno"))
+        extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+        cleaned.append({"page_no": page_no, "qno": qno, "kind": kind, "bbox": coords, "extra": extra})
+    pipeline.save_regions(e["id"], cleaned)
     return ok()
 
 
@@ -542,10 +595,18 @@ async def exam_publish(request: Request):
         db.run(f"UPDATE submissions SET published=0 WHERE exam_id=?{idcond}", e["id"], *idargs)
         return ok({"unpublished": n, "published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
     cond = "" if (b.get("include_review") or ids) else " AND needs_review=0"
-    if ids:   # 选中发布即视为老师已复核
-        db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({','.join('?' * len(ids))}) AND submission_id IN (SELECT id FROM submissions WHERE exam_id=?)", *ids, e["id"])
-        for i in ids:
-            pipeline.recompute_total(i)
+    if ids:   # 选中发布即视为老师已复核（仅限本场考试下的答卷，防止跨考试重算）
+        valid_ids = [
+            r["id"] for r in db.q(
+                f"SELECT id FROM submissions WHERE exam_id=? AND id IN ({','.join('?' * len(ids))})",
+                e["id"], *ids,
+            )
+        ]
+        if valid_ids:
+            vmarks = ",".join("?" * len(valid_ids))
+            db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks})", *valid_ids)
+            for i in valid_ids:
+                pipeline.recompute_total(i)
     db.run(f"UPDATE submissions SET published=1 WHERE exam_id=? AND status='done' AND student_id IS NOT NULL{cond}{idcond}", e["id"], *idargs)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
 
@@ -602,10 +663,10 @@ async def exam_csv(request: Request):
         subs = [s for s in subs if s["class_id"] in allow_set]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["学号", "姓名", "班级", "总分", "满分"] + [f"第{q['qno']}题({q['score']:g})" for q in qs])
+    w.writerow(["学号", "姓名", "班级", "总分", "满分"] + [csv_cell(f"第{q['qno']}题({q['score']:g})") for q in qs])
     for s in subs:
         sc = {i["qno"]: i["score"] for i in db.q("SELECT qno, score FROM items WHERE submission_id=?", s["id"])}
-        w.writerow([s["student_no"] or "", s["name"] or "未识别", s["class_name"] or "", s["total"], s["max_total"]] + [sc.get(q["qno"], "") for q in qs])
+        w.writerow([csv_cell(s["student_no"] or ""), csv_cell(s["name"] or "未识别"), csv_cell(s["class_name"] or ""), s["total"], s["max_total"]] + [sc.get(q["qno"], "") for q in qs])
     return Response("﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="scores_{e["id"]}.csv"'})
 

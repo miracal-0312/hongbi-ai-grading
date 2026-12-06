@@ -1128,14 +1128,23 @@ def test_v091_promotion_guard_and_undo(srv, world):
     assert call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2031", "force": True}, PA)[0] == 200
 
 
-def test_v091_cookie_only_for_files(srv, world):
-    req = urllib.request.Request(srv + "/api/school/overview", headers={"Cookie": "hb_token=" + world["A"]})
-    try:
-        urllib.request.urlopen(req)
-        assert False, "只带 Cookie 不应该能调普通接口"
-    except urllib.error.HTTPError as e:
-        assert e.code == 401
-
+def test_v091_cookie_session_with_csrf_guard(srv, world):
+    """合并 3cf20da 后：会话改为 HttpOnly Cookie，读请求可用 Cookie，跨站写请求被拦截。"""
+    ck = {"Cookie": "hb_token=" + world["A"]}
+    with urllib.request.urlopen(urllib.request.Request(srv + "/api/school/overview", headers=ck)) as r:
+        assert r.status == 200
+    for extra in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+        req = urllib.request.Request(srv + "/api/auth/profile", method="PATCH", data=b'{"name":"x"}',
+                                     headers={**ck, "Content-Type": "application/json", **extra})
+        try:
+            urllib.request.urlopen(req)
+            assert False, "跨站写请求应被拒绝"
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+    req = urllib.request.Request(srv + "/api/auth/login-alert/dismiss", method="POST", data=b"{}",
+                                 headers={**ck, "Content-Type": "application/json", "Origin": srv})
+    with urllib.request.urlopen(req) as r:
+        assert r.status == 200
 
 def test_v091_login_limits_per_account_and_not_school_wide(srv, world):
     A = world["A"]

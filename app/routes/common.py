@@ -31,12 +31,33 @@ async def body(request: Request) -> dict:
     return b
 
 
+_MAX_UPLOAD_FILES = 100
+
+
+def csv_cell(v):
+    """防止 CSV 公式注入（Excel/WPS 将 = + - @ 开头的单元格当公式执行）。"""
+    if isinstance(v, str) and v and v.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 async def save_uploads(request: Request) -> list[tuple[str, bytes]]:
-    form = await request.form(max_part_size=settings.max_upload_mb * 1024 * 1024)
+    max_part = settings.max_upload_mb * 1024 * 1024
+    max_total = max_part * 4
+    form = await request.form(max_files=_MAX_UPLOAD_FILES, max_part_size=max_part)
     files = []
+    total = 0
     for f in form.getlist("files"):
         if hasattr(f, "read"):
-            files.append((f.filename or "upload", await f.read()))
+            if len(files) >= _MAX_UPLOAD_FILES:
+                raise ValueError(f"单次最多上传 {_MAX_UPLOAD_FILES} 个文件")
+            data = await f.read()
+            if len(data) > max_part:
+                raise ValueError(f"单个文件不能超过 {settings.max_upload_mb} MB")
+            total += len(data)
+            if total > max_total:
+                raise ValueError(f"单次上传总大小不能超过 {settings.max_upload_mb * 4} MB")
+            files.append((f.filename or "upload", data))
     if not files:
         raise ValueError("请选择要上传的文件")
     return files

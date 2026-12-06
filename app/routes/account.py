@@ -8,17 +8,26 @@ from .. import auth, db, ratelimit, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
 
+# 登录限流见 app/ratelimit.py；注册按 IP 限流（全班同时注册共用一个出口 IP，总量阈值不能太低）
+_REG_WINDOW = 300.0
+_REG_FAIL_LIMIT = 30
+_REG_TOTAL_LIMIT = 200
+
+
 async def config(request: Request):
     g = gw.gateway
     sc = sysconf.system()
     return ok({"site_name": sc["site_name"], "notice": sc["notice"],
                "register": {r: sc[f"allow_register_{r}"] for r in ("teacher", "student", "parent")},
                "ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
-               "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%'"))})
+               "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%' AND status='active'"))})
 
 
 async def login(request: Request):
-    b = await body(request)
+    try:
+        b = await body(request)
+    except ValueError as e:
+        return auth.err(400, str(e))
     name = str(b.get("login", "")).strip()
     ip = sysconf.client_ip(request)
     blocked = ratelimit.check_login(ip, name)
@@ -42,7 +51,7 @@ async def login(request: Request):
     detail = f"新 IP 登录（上次 {prev_ip}）" if ip_changed else ""
     sysconf.audit(_with_user(request, u_row), "login", user["login"], detail)
     resp = ok({"token": tok, "user": user, "ip_changed": ip_changed, "prev_ip": prev_ip if ip_changed else ""})
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -58,6 +67,12 @@ def _with_user(request: Request, u: dict) -> Request:
 
 async def register(request: Request):
     """自助注册。teacher：学校教师邀请码；student：班级邀请码 + 学号 + 姓名；parent：无需邀请码，注册后绑定孩子。"""
+    ip = sysconf.client_ip(request)
+    if (
+        sysconf.rate_limited("reg_fail", ip, _REG_FAIL_LIMIT, _REG_WINDOW)
+        or sysconf.rate_limited("reg_total", ip, _REG_TOTAL_LIMIT, _REG_WINDOW)
+    ):
+        return auth.err(429, "注册操作过于频繁，请 5 分钟后再试")
     try:
         b = await body(request)
         role = b.get("role")
@@ -119,7 +134,9 @@ async def register(request: Request):
         else:
             raise ValueError("请选择注册身份")
     except ValueError as e:
+        sysconf.record_rate("reg_fail", ip, _REG_WINDOW)
         return auth.err(400, str(e))
+    sysconf.record_rate("reg_total", ip, _REG_WINDOW)
     u = db.one("SELECT * FROM users WHERE id=?", uid)
     sysconf.audit(_with_user(request, u), "register", u["login"], auth.ROLES[u["role"]])
     if role == "parent" and st:
@@ -127,7 +144,7 @@ async def register(request: Request):
         sysconf.audit(_with_user(request, u), "parent_bind", f'{stn["name"]} ↔ {u["name"]}', "注册时绑定", school_id=stn["school_id"])
     tok = auth.issue_token(u)
     resp = ok({"token": tok, "user": auth.public_user(u)})
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -149,7 +166,7 @@ async def whoami(request: Request):
     resp = ok(pub)
     tok = auth.token_of(request)
     if tok and request.cookies.get("hb_token") != tok:
-        auth.set_auth_cookie(resp, tok)
+        auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -182,7 +199,7 @@ async def change_password(request: Request):
     sysconf.audit(request, "password_change", u["login"])
     tok = auth.issue_token(u)
     resp = ok({"token": tok})   # 其他设备上的登录失效
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 

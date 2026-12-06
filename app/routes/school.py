@@ -13,7 +13,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from .. import auth, db, sysconf
-from .common import body, class_students, import_students, me, ok, pint
+from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
 def _sid(request: Request) -> int:
@@ -350,11 +350,11 @@ async def scores_csv(request: Request):
                           WHERE x.student_id=? AND x.status='done' AND e.school_id=?{ex_fcond}
                           ORDER BY x.id DESC LIMIT 1""", r["id"], sid, *ex_fargs)
         w.writerow([
-            r["division"], r["grade"], r["class_name"], r["student_no"], r["name"], r["cnt"] or 0,
+            csv_cell(r["division"]), csv_cell(r["grade"]), csv_cell(r["class_name"]), csv_cell(r["student_no"]), csv_cell(r["name"]), r["cnt"] or 0,
             f"{round(r['avg_rate'] * 100, 1)}%" if r["avg_rate"] is not None else "",
             f"{round(r['max_rate'] * 100, 1)}%" if r["max_rate"] is not None else "",
             f"{round(r['min_rate'] * 100, 1)}%" if r["min_rate"] is not None else "",
-            last["title"] if last else "",
+            csv_cell(last["title"]) if last else "",
             last["total"] if last else "",
             last["max_total"] if last else "",
         ])
@@ -1076,7 +1076,8 @@ async def staff_roles_put(request: Request):
 @auth.require("admin")
 async def teachers_transfer(request: Request):
     """把一位教师名下的考试移交给本校另一位在职教师（用于离职、调岗）。"""
-    _require_manage(request)
+    cap = _require_manage(request)
+    u = me(request)
     src = _own_staff(request, pint(request), manage=True, need="full")
     b = await body(request)
     dst = _own_teacher(request, b.get("to"))
@@ -1084,29 +1085,47 @@ async def teachers_transfer(request: Request):
         raise ValueError("请选择另一位教师")
     if dst["status"] != "active":
         raise ValueError("只能移交给在职（未停用）的教师")
+    managed = auth.admin_manage_class_ids(u)
     ids = b.get("exam_ids")
     if "exam_ids" in b and ids is not None:
         if not isinstance(ids, list) or not ids:
             raise ValueError("请至少选择一场考试")
         ids = [int(i) for i in ids]
         marks = ",".join("?" * len(ids))
-        n = db.one(f"SELECT COUNT(*) AS n FROM exams WHERE owner_id=? AND id IN ({marks})", src["id"], *ids)["n"]
-        db.run(f"UPDATE exams SET owner_id=? WHERE owner_id=? AND id IN ({marks})", dst["id"], src["id"], *ids)
+        target_exams = db.q(f"SELECT id, class_ids FROM exams WHERE owner_id=? AND id IN ({marks})", src["id"], *ids)
     else:
-        n = db.one("SELECT COUNT(*) AS n FROM exams WHERE owner_id=?", src["id"])["n"]
-        db.run("UPDATE exams SET owner_id=? WHERE owner_id=?", dst["id"], src["id"])
+        target_exams = db.q("SELECT id, class_ids FROM exams WHERE owner_id=?", src["id"])
+    if not cap["is_principal"]:
+        allow_set = set(managed or [])
+        for ex in target_exams:
+            ecids = set(ex.get("class_ids") or [])
+            if not ecids or not ecids.issubset(allow_set):
+                raise PermissionError("学部负责人只能移交本学部范围内的考试")
+    move_ids = [ex["id"] for ex in target_exams]
+    if move_ids:
+        mmarks = ",".join("?" * len(move_ids))
+        db.run(f"UPDATE exams SET owner_id=? WHERE owner_id=? AND id IN ({mmarks})", dst["id"], src["id"], *move_ids)
+    n = len(move_ids)
     sysconf.audit(request, "exam_transfer", f'{src["name"]} → {dst["name"]}', f"{n} 场考试")
     return ok({"moved": n})
 
 
 @auth.require("admin")
 async def teacher_exams(request: Request):
+    u = me(request)
     t = _own_staff(request, pint(request), manage=False)
     if not _cap(request)["is_principal"] and not staff_scope(me(request), t):
         raise PermissionError("只能查看自己负责学部内教职工的考试")
-    return ok(db.q("""SELECT e.id, e.title, e.subject, e.created_at,
-                      (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub
-                      FROM exams e WHERE e.owner_id=? ORDER BY e.id DESC""", t["id"]))
+    rows = db.q("""SELECT e.id, e.school_id, e.title, e.subject, e.created_at, e.class_ids, e.owner_id,
+                   (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub
+                   FROM exams e WHERE e.owner_id=? ORDER BY e.id DESC""", t["id"])
+    out = []
+    for e in rows:
+        vis = auth.exam_visible_class_ids(u, e)
+        if vis is not None and not vis:
+            continue
+        out.append({"id": e["id"], "title": e["title"], "subject": e["subject"], "created_at": e["created_at"], "nsub": e["nsub"]})
+    return ok(out)
 
 
 @auth.require("admin")

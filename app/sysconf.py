@@ -147,14 +147,85 @@ ACTIONS = {
 }
 
 
-def client_ip(req) -> str:
-    """客户端真实 IP：只取 uvicorn 给出的连接地址，应用层不再自己解析 X-Forwarded-For。
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_RATE_LOCK = threading.Lock()
 
-    部署在反向代理（Nginx 等）后面时，由 uvicorn 负责：只有来自可信代理的请求才会用 X-Forwarded-For 改写连接地址，
-    并从右往左取第一个不可信的地址。可信代理通过 uvicorn 的环境变量 FORWARDED_ALLOW_IPS（或 --forwarded-allow-ips）配置，
-    默认只信任 127.0.0.1。千万不要设成 *，否则任何人都能伪造 IP 绕过登录限流、污染操作日志。
+
+def rate_limited(bucket: str, key: str, limit: int, window: float = 300.0) -> bool:
+    import time as _time
+    now = _time.monotonic()
+    k = f"{bucket}:{key}"
+    with _RATE_LOCK:
+        ts = [t for t in _RATE_BUCKETS.get(k, ()) if now - t < window]
+        if ts:
+            _RATE_BUCKETS[k] = ts
+        else:
+            _RATE_BUCKETS.pop(k, None)
+        return len(ts) >= limit
+
+
+def record_rate(bucket: str, key: str, window: float = 300.0) -> None:
+    import time as _time
+    now = _time.monotonic()
+    k = f"{bucket}:{key}"
+    with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > 10_000:
+            stale = [bk for bk, vals in _RATE_BUCKETS.items() if not vals or now - vals[-1] >= window]
+            for bk in stale:
+                _RATE_BUCKETS.pop(bk, None)
+        _RATE_BUCKETS[k] = [t for t in _RATE_BUCKETS.get(k, ()) if now - t < window] + [now]
+
+
+def clear_rate(bucket: str, key: str) -> None:
+    with _RATE_LOCK:
+        _RATE_BUCKETS.pop(f"{bucket}:{key}", None)
+
+
+def _ip_trusted(ip: str) -> bool:
+    """回环地址或 TRUSTED_PROXY_IPS（逗号分隔，可写网段）里的地址视为可信代理。"""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    for part in os.getenv("TRUSTED_PROXY_IPS", "").split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            if addr in ipaddress.ip_network(p, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def is_trusted_proxy(req) -> bool:
+    """仅当直连来源是回环地址或显式配置在 TRUSTED_PROXY_IPS 中的反代时才信任转发头。"""
+    peer = req.client.host if getattr(req, "client", None) else ""
+    return bool(peer) and _ip_trusted(peer)
+
+
+def client_ip(req) -> str:
+    """客户端真实 IP。
+
+    两层把关，任何一层都不会信任公网直连伪造的 X-Forwarded-For：
+    1. uvicorn（--proxy-headers）只对 FORWARDED_ALLOW_IPS 里的代理改写连接地址，默认只信任 127.0.0.1；
+    2. 应用层只有在直连来源是回环地址或 TRUSTED_PROXY_IPS 里的代理时才读取 X-Forwarded-For，
+       并从右往左跳过可信代理，取第一个不可信的地址（最左边的值可以被客户端随意伪造）。
+    千万不要把两者设成 *。
     """
     peer = req.client.host if getattr(req, "client", None) else ""
+    raw = req.headers.get("x-forwarded-for", "") if hasattr(req, "headers") else ""
+    if raw and is_trusted_proxy(req):
+        hops = [h.strip() for h in raw.split(",") if h.strip()]
+        for h in reversed(hops):
+            if not _ip_trusted(h):
+                return h[:64]
+        if hops:
+            return hops[0][:64]
     return (peer or "")[:64]
 
 
