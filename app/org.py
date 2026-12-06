@@ -147,8 +147,10 @@ def configure(school_id: int, stages: list[str], es: str = "63") -> list[dict]:
                 db.update("school_divisions", "id=?", (cur[st]["id"],), enabled=1 if st in want else 0,
                           grade_min=lo, grade_max=hi, sort=i)
             elif st in want:
-                db.insert("school_divisions", school_id=school_id, stage=st, name=STAGE_NAMES[st],
-                          grade_min=lo, grade_max=hi, sort=i, enabled=1, created_at=db.now())
+                did = db.insert("school_divisions", school_id=school_id, stage=st, name=STAGE_NAMES[st],
+                                grade_min=lo, grade_max=hi, sort=i, enabled=1, created_at=db.now())
+                from . import policy
+                policy.apply_stage_defaults(school_id, did, st)   # 小学默认只显示等级、不显示排名
         for c in active:   # 学制变化后刷新年级显示名称（年级数字不变）
             if c["grade_no"]:
                 db.run("UPDATE classes SET grade=? WHERE id=?", grade_name(c["grade_no"], es), c["id"])
@@ -157,9 +159,19 @@ def configure(school_id: int, stages: list[str], es: str = "63") -> list[dict]:
     return divisions(school_id)
 
 
+def capabilities(school_id: int) -> dict:
+    """按学校组织形态折叠界面（v1.1 T3）：单学部学校隐藏学部筛选与学部负责人岗位；赋分只在开设高中时出现。"""
+    divs = divisions(school_id)
+    stages = {d["stage"] for d in divs}
+    multi = len(divs) > 1
+    return {"multi_division": multi, "single_division": divs[0]["name"] if len(divs) == 1 else "",
+            "division_head_role": multi, "has_senior": "senior" in stages, "assigned_scores": "senior" in stages,
+            "stages": [d["stage"] for d in divs]}
+
+
 def summary(school_id: int) -> dict:
     es = edu_system(school_id)
-    return {"edu_system": es, "edu_system_name": EDU_SYSTEM_NAMES[es],
+    return {"edu_system": es, "edu_system_name": EDU_SYSTEM_NAMES[es], "capabilities": capabilities(school_id),
             "divisions": [{"id": d["id"], "stage": d["stage"], "name": d["name"], "grade_min": d["grade_min"],
                            "grade_max": d["grade_max"]} for d in divisions(school_id)],
             "grades": grade_options(school_id),

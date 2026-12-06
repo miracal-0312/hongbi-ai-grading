@@ -178,6 +178,9 @@ async def whoami(request: Request):
     sess = auth.session_of(tok)
     pub["remember"] = bool(sess and sess.get("remember"))
     pub["idle_minutes"] = auth.idle_limit(sess) // 60
+    if u.get("school_id") and u["role"] in ("admin", "teacher", "student", "parent"):
+        from .. import org
+        pub["capabilities"] = org.capabilities(u["school_id"])
     resp = ok(pub)
     if tok and request.cookies.get("hb_token") != tok:
         auth.set_auth_cookie(resp, tok, request)

@@ -20,6 +20,9 @@ async function loadOrg(force) {
   }
   return ORG;
 }
+/* 单学部学校不显示学部筛选、学部标签和学部负责人岗位（v1.1 T3） */
+const MULTI_DIV = () => !ORG || !ORG.capabilities || ORG.capabilities.multi_division;
+const divPill = d => d && MULTI_DIV() ? `<span class="pill">${esc(d)}</span> ` : '';
 /* 年级下拉选项（按学部分组）；divs 限定可选学部，keep 为认不出的旧年级文字 */
 function gradeOptions(sel, divs, keep) {
   if (!ORG) return '';

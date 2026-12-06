@@ -225,7 +225,7 @@ async def student_profile(request: Request):
     prof["is_head"] = scope["is_head"]
     prof["scope_label"] = scope.get("scope_label", "")
     if u["role"] in ("student", "parent"):
-        campus.apply_family_policy(prof, st["school_id"])
+        campus.apply_family_policy(prof, st["school_id"], st["id"])
     return ok(prof)
 
 
@@ -608,8 +608,9 @@ async def submission_get(request: Request):
     p = submission_payload(sub["id"], for_family=u["role"] in ("student", "parent"))
     p["can_edit"] = (not u.get("acting_super")) and p["exam"]["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     if u["role"] in ("student", "parent"):
+        from .. import policy
         e_row = db.one("SELECT school_id FROM exams WHERE id=?", sub["exam_id"])
-        p["policy"] = campus.school_policy(e_row["school_id"] if e_row else None)
+        p["policy"] = policy.for_student(sub["student_id"]) if sub.get("student_id") else campus.school_policy(e_row["school_id"] if e_row else None)
         p["appeals"] = db.q("SELECT id, item_id, qno, reason, status, reply, created_at, handled_at FROM regrade_requests WHERE submission_id=? ORDER BY id DESC", sub["id"])
     return ok(p)
 

@@ -12,8 +12,14 @@ SOLUTION_FORMAT = """- 第一行以“解：”开头；有多问时，每问另
 QTYPE_CN = {"choice": "单选题", "multi": "多选题", "fill": "填空题", "solve": "解答题"}
 
 
+def _stage(subject: str) -> str:
+    """学科前带学段（调用方传入“初中数学”这样的写法）时原样使用；只有学科名时沿用“高中”。"""
+    s = str(subject or "").strip() or "数学"
+    return s if s[:2] in ("小学", "初中", "高中") else f"高中{s}"
+
+
 def build_key_prompt(stem: str, qtype: str, score: float, subject: str) -> str:
-    return f"""你是一位严谨的高中{subject}老师，正在为一道试题准备标准答案和讲评材料。
+    return f"""你是一位严谨的{_stage(subject)}老师，正在为一道试题准备标准答案和讲评材料。
 附带的图片是试卷上这道题的区域（OCR 识别的参考文字可能有错，以图片为准）：
 {stem or '（无）'}
 
@@ -49,7 +55,7 @@ def grade_prompt(q: dict, subject: str, rule: str) -> str:
 {lines}
 逐个得分点判断学生是否完成，steps 数组与得分点一一对应：score 为该点得分（可给一半分），comment 为一句理由，line 为该得分点对应学生作答的第几行（从 1 开始，对应 recognized_lines 的序号；找不到填 0）。"""
     sol = "\n".join(q.get("solution") or []) or q.get("answer", "")
-    return f"""你是一位严谨的高中{subject}老师，正在批改学生试卷上的一道题。
+    return f"""你是一位严谨的{_stage(subject)}老师，正在批改学生试卷上的一道题。
 附带的图片是这道题的区域，包含题目和学生的手写作答（印刷体是题目，手写体是学生作答）。
 
 【题目】{q.get('stem') or '见图片'}

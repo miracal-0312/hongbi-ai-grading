@@ -123,6 +123,8 @@ def _check_division_value(div: str, cap: dict, sid: int) -> str:
     names = org.division_names(sid)
     if d and d not in names:
         raise ValueError(f"本校开设的学部只有：{' / '.join(names) or '（未开通）'}")
+    if not d and len(names) == 1:      # 单学部学校：不用选学部
+        d = names[0]
     if not cap["is_principal"]:
         if not d:
             if len(cap["manage_divisions"]) == 1:
@@ -1306,6 +1308,9 @@ async def staff_roles_put(request: Request):
         if rt == "principal":
             div, gr, subj = "", "", ""
         elif rt == "division_head":
+            if not org.capabilities(sid)["division_head_role"] and not any(
+                    r["role_type"] == "division_head" for r in auth.user_staff_roles(target)):
+                raise ValueError("本校只开设一个学部，不设学部负责人，请任命为校长或年级负责人")
             if div not in org.division_names(sid):
                 raise ValueError(f"学部负责人必须指定本校开设的学部（{' / '.join(org.division_names(sid))}）")
             gr, subj = "", ""

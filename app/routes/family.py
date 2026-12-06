@@ -23,7 +23,7 @@ async def student_home(request: Request):
         raise LookupError("没有找到你的学生档案，请联系老师")
     term_id = int(request.query_params["term_id"]) if request.query_params.get("term_id") else None
     prof = stats.student_profile(sid, published_only=True, term_id=term_id)
-    campus.apply_family_policy(prof, u["school_id"])
+    campus.apply_family_policy(prof, u["school_id"], sid)
     st = db.one("SELECT bind_code FROM students WHERE id=?", sid)
     prof["bind_code"] = st["bind_code"]
     prof["terms"] = campus.list_terms(u["school_id"]) if u.get("school_id") else []

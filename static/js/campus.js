@@ -5,6 +5,69 @@ const GROUP_KIND_LABEL = { monthly: '月考', midterm: '期中考试', final: '�
 const APPEAL_STATUS = { pending: ['待处理', 'warn'], approved: ['已采纳', 'ok'], rejected: ['维持原判', ''] };
 
 /* ---------------------------------------------------------------- 1. 学期、学校合规策略与知识点库 */
+/* 成绩展示策略：学校 → 学部 → 年级逐级继承（v1.1 T2）。下级只保存覆写的项目，其余沿用上级 */
+let POL_SCOPE = '0:0';
+async function renderPolicyCard(box) {
+  const [did, gno] = POL_SCOPE.split(':').map(Number);
+  const v = await api(`/api/school/policy?detail=1&division_id=${did}&grade_no=${gno}`);
+  const isP = CAN_MANAGE_SCHOOL();
+  const canEdit = did ? (isP || (ME.manage_divisions || []).includes((ORG.divisions.find(d => d.id === did) || {}).name)) : isP;
+  const sub = did > 0, eff = v.effective, own = v.own, par = v.parent;
+  const ovKey = (d, g) => (v.overrides.find(o => o.division_id === d && o.grade_no === g) || { keys: [] }).keys.length;
+  const scopes = [['0:0', '全校']].concat(...(ORG?.divisions || []).map(d => [...(MULTI_DIV() || ovKey(d.id, 0) ? [[`${d.id}:0`, `${MULTI_DIV() ? d.name : '全部年级'}${ovKey(d.id, 0) ? ' ●' : ''}`]] : []),
+    ...ORG.grades.filter(g => g.division_id === d.id).map(g => [`${d.id}:${g.grade_no}`, `　${MULTI_DIV() ? d.name + ' · ' : ''}${g.name}${ovKey(d.id, g.grade_no) ? ' ●' : ''}`])]));
+  const SD = { exact: '精确分数（如 92 / 100）', grade: '仅等级制（A / B / C / D，不显示具体分）', both: '分数 + 等级同时显示' };
+  const RV = { exact: '展示具体名次（如 第 5 / 42 名）', percentile: '仅展示百分位区间（如 前 25%）', hide: '完全隐藏排名（小学 / 初中合规推荐）' };
+  const LV = { default: '系统默认', school: '全校', division: '学部', grade: '年级' };
+  const dis = canEdit ? '' : 'disabled';
+  // 下级：每项前面一个“单独设置”开关；不勾选表示沿用上级
+  const inh = (k, label) => sub ? `<label class="small" style="display:block;margin-bottom:4px"><input type="checkbox" data-own="${k}" ${k in own ? 'checked' : ''} ${dis}> 单独设置${label ? '“' + label + '”' : ''}
+      <span class="muted">${k in own ? '' : `（沿用${LV[v.source[k]] || '上级'}）`}</span></label>` : '';
+  const th = eff.grade_thresholds;
+  box.innerHTML = `<form class="card" id="polform" style="display:flex;flex-direction:column;gap:12px">
+    <div class="row"><h3 style="font-size:16px;margin-right:auto">家校成绩展示策略</h3>
+      <label class="small">设置范围 <select id="polscope" style="width:auto">${scopes.map(([k, n]) => `<option value="${k}" ${k === POL_SCOPE ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+      ${canEdit ? '<button class="btn red sm">保存</button>' : ''}</div>
+    <p class="small muted" style="margin:0">${sub ? '这一级只保存勾选了“单独设置”的项目，其余沿用上一级；带 ● 的范围有单独设置。学生和家长看到的成绩按学生所在年级的设置展示。' : '全校的默认设置。学部、年级可以在“设置范围”里单独覆写（例如小学只显示等级、不显示排名）。'}</p>
+    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+      <div>${inh('score_display')}<label class="f">学生 / 家长端成绩展示方式</label>
+        <select name="score_display" ${dis}>${Object.entries(SD).map(([k, n]) => `<option value="${k}" ${eff.score_display === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+      <div>${inh('rank_visibility')}<label class="f">学生 / 家长端排名展示</label>
+        <select name="rank_visibility" ${dis}>${Object.entries(RV).map(([k, n]) => `<option value="${k}" ${eff.rank_visibility === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    </div>
+    <div>${inh('grade_thresholds', '等级分数线')}<div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+      ${['A', 'B', 'C'].map(g => `<div><label class="f">${g} 等分数线（%）</label><input type="number" name="th${g}" min="1" max="100" value="${Math.round((th[g] ?? 0) * 100)}" ${dis}></div>`).join('')}</div></div>
+    <div class="row" style="gap:18px;align-items:flex-start">
+      <div>${inh('show_class_avg_to_family', '班均')}<label class="small"><input type="checkbox" name="show_class_avg_to_family" ${eff.show_class_avg_to_family ? 'checked' : ''} ${dis}> 向学生 / 家长展示班级平均分</label></div>
+      <div>${inh('allow_regrade_request', '复核申请')}<label class="small"><input type="checkbox" name="allow_regrade_request" ${eff.allow_regrade_request ? 'checked' : ''} ${dis}> 允许学生 / 家长线上申请判分复核</label></div>
+    </div></form>`;
+  $('#polscope', box).onchange = e => { POL_SCOPE = e.target.value; renderPolicyCard(box); };
+  const f = $('#polform', box);
+  if (sub) {   // 未勾选“单独设置”时显示上级的值、不可编辑
+    const map = { score_display: ['score_display'], rank_visibility: ['rank_visibility'], grade_thresholds: ['thA', 'thB', 'thC'], show_class_avg_to_family: ['show_class_avg_to_family'], allow_regrade_request: ['allow_regrade_request'] };
+    const sync = () => Object.entries(map).forEach(([k, names]) => {
+      const on = f.querySelector(`[data-own="${k}"]`).checked;
+      names.forEach(n => { f.elements[n].disabled = !canEdit || !on; });
+    });
+    f.querySelectorAll('[data-own]').forEach(cb => cb.onchange = sync); sync();
+  }
+  f.onsubmit = guard(async ev => {
+    ev.preventDefault();
+    const all = {
+      score_display: f.elements.score_display.value, rank_visibility: f.elements.rank_visibility.value,
+      grade_thresholds: { A: +f.elements.thA.value / 100, B: +f.elements.thB.value / 100, C: +f.elements.thC.value / 100, D: 0 },
+      show_class_avg_to_family: !!f.elements.show_class_avg_to_family.checked, allow_regrade_request: !!f.elements.allow_regrade_request.checked,
+    };
+    let json = { ...all, detail: 1, division_id: did, grade_no: gno };
+    if (sub) {
+      const on = Object.keys(all).filter(k => f.querySelector(`[data-own="${k}"]`).checked);
+      json = { division_id: did, grade_no: gno, detail: 1, reset: Object.keys(all).filter(k => !on.includes(k)), ...Object.fromEntries(on.map(k => [k, all[k]])) };
+    }
+    await api('/api/school/policy', { method: 'PUT', json });
+    toast('策略已保存'); renderPolicyCard(box);
+  });
+}
+
 async function renderTermsAndPolicy() {
   const isP = CAN_MANAGE_SCHOOL();
   const [terms, pol, kps] = await Promise.all([
@@ -12,7 +75,6 @@ async function renderTermsAndPolicy() {
     api('/api/school/policy'),
     api('/api/knowledge-points'),
   ]);
-  const th = pol.grade_thresholds || { A: 0.85, B: 0.75, C: 0.60, D: 0 };
   main.innerHTML = `<div class="head"><h1>学期、合规策略与知识点库</h1>${isP ? '<button class="btn red" id="newterm">＋ 新建学期</button>' : '<span class="small muted">只读视图</span>'}</div>
     <div class="card" style="margin-bottom:14px">
       <div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">学年学期管理</h3><span class="small muted">新建考试自动绑定当前激活学期，概览和导出支持按学期筛选</span></div>
@@ -26,32 +88,7 @@ async function renderTermsAndPolicy() {
       </tr>`).join('')}</table></div>
     </div>
 
-    <form class="card" id="polform" style="margin-bottom:14px;display:flex;flex-direction:column;gap:12px">
-      <div class="row"><h3 style="font-size:16px;margin-right:auto">学校级合规与家校展示策略（双减适配）</h3>${isP ? '<button class="btn red sm">保存策略</button>' : ''}</div>
-      <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
-        <div><label class="f">学生/家长端成绩展示方式</label>
-          <select name="score_display" ${isP ? '' : 'disabled'}>
-            <option value="exact" ${pol.score_display === 'exact' ? 'selected' : ''}>精确分数（如 92 / 100）</option>
-            <option value="grade" ${pol.score_display === 'grade' ? 'selected' : ''}>仅等级制（A / B / C / D，不显示具体分）</option>
-            <option value="both" ${pol.score_display === 'both' ? 'selected' : ''}>分数 + 等级同时显示</option>
-          </select></div>
-        <div><label class="f">学生/家长端排名展示策略</label>
-          <select name="rank_visibility" ${isP ? '' : 'disabled'}>
-            <option value="exact" ${pol.rank_visibility === 'exact' ? 'selected' : ''}>展示具体班排（如 第 5 / 42 名）</option>
-            <option value="percentile" ${pol.rank_visibility === 'percentile' ? 'selected' : ''}>仅展示百分位区间（如 前 25%）</option>
-            <option value="hide" ${pol.rank_visibility === 'hide' ? 'selected' : ''}>完全隐藏排名（小学/初中合规推荐）</option>
-          </select></div>
-      </div>
-      <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
-        <div><label class="f">A 等分数线（%）</label><input type="number" name="thA" min="1" max="100" value="${Math.round((th.A ?? 0.85) * 100)}" ${isP ? '' : 'disabled'}></div>
-        <div><label class="f">B 等分数线（%）</label><input type="number" name="thB" min="1" max="100" value="${Math.round((th.B ?? 0.75) * 100)}" ${isP ? '' : 'disabled'}></div>
-        <div><label class="f">C 等分数线（%）</label><input type="number" name="thC" min="1" max="100" value="${Math.round((th.C ?? 0.60) * 100)}" ${isP ? '' : 'disabled'}></div>
-      </div>
-      <div class="row" style="gap:18px">
-        <label class="small"><input type="checkbox" name="show_class_avg_to_family" ${pol.show_class_avg_to_family ? 'checked' : ''} ${isP ? '' : 'disabled'}> 向学生/家长展示班级平均分</label>
-        <label class="small"><input type="checkbox" name="allow_regrade_request" ${pol.allow_regrade_request ? 'checked' : ''} ${isP ? '' : 'disabled'}> 允许学生/家长线上发起判分复核申诉</label>
-      </div>
-    </form>
+    <div id="polbox" style="margin-bottom:14px"></div>
 
     <div class="card">
       <div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">本校标准知识点词库（${kps.length}）</h3><button class="btn alt sm" id="addkp">＋ 批量添加知识点</button></div>
@@ -69,26 +106,12 @@ async function renderTermsAndPolicy() {
         await api('/api/school/terms', { method: 'POST', json: { ...d, set_current: !!f.elements.set_current?.checked } });
         toast('学期已创建'); renderTermsAndPolicy();
       });
-    $('#polform').onsubmit = guard(async ev => {
-      ev.preventDefault();
-      const f = ev.target;
-      await api('/api/school/policy', {
-        method: 'PUT',
-        json: {
-          score_display: f.score_display.value,
-          rank_visibility: f.rank_visibility.value,
-          grade_thresholds: { A: +f.thA.value / 100, B: +f.thB.value / 100, C: +f.thC.value / 100, D: 0 },
-          show_class_avg_to_family: !!f.show_class_avg_to_family.checked,
-          allow_regrade_request: !!f.allow_regrade_request.checked,
-        },
-      });
-      toast('学校策略已保存');
-    });
   }
+  renderPolicyCard($('#polbox'));
   $('#addkp').onclick = () => modal(`<h2>批量添加标准知识点</h2>
     <div class="grid2">
       <div><label class="f">学科</label>${subjectSelect('subject', '')}</div>
-      <div><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+      <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
     </div>
     <div><label class="f">知识点名称（每行一个，或用顿号/逗号分隔）</label><textarea name="text" rows="5" required placeholder="函数与导数&#10;三角函数&#10;立体几何"></textarea></div>`,
     async d => { const r = await api('/api/knowledge-points', { method: 'POST', json: d }); toast(`已新增 ${r.added} 个知识点`); renderTermsAndPolicy(); });
@@ -129,7 +152,7 @@ async function renderExamGroups() {
         <td><b><a href="#/group/${g.id}">${esc(g.title)}</a></b></td>
         <td><span class="pill">${esc(g.kind_name || g.kind)}</span></td>
         <td class="small muted">${esc(g.term_name || '—')}</td>
-        <td class="small">${g.division ? `<span class="pill">${esc(g.division)}</span> ` : ''}${esc(g.grade || '全年级')}</td>
+        <td class="small">${divPill(g.division)}${esc(g.grade || '全年级')}</td>
         <td class="n">${g.exam_count || 0} 科</td>
         <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/group/${g.id}">总分汇总</a>${canMgr ? ` <button class="btn ghost sm" data-gdel="${g.id}">删除</button>` : ''}</td>
       </tr>`).join('')}</table></div>` : '<div class="empty"><b>还没有统考批次</b>由校长或学部负责人创建统考批次后，各科老师建卷时关联该批次即可自动汇总全科总分。</div>'}</div>`;
@@ -140,7 +163,7 @@ async function renderExamGroups() {
       <div class="grid2">
         <div><label class="f">考试类型</label><select name="kind">${Object.entries(GROUP_KIND_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
         <div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${t.is_current ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
-        <div><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校/不限</option>' : ''}${divChoices.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+        <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校/不限</option>' : ''}${divChoices.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
         <div><label class="f">年级（选填）</label><input type="text" name="grade" placeholder="如 高三"></div>
       </div>`,
       async d => { await api('/api/exam-groups', { method: 'POST', json: d }); toast('统考批次已创建'); renderExamGroups(); });

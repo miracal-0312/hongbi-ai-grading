@@ -28,13 +28,7 @@ EXAM_GROUP_KINDS = {
     "quiz": "阶段联考",
 }
 
-SCHOOL_POLICY_DEFAULTS = {
-    "score_display": "exact",          # exact / grade / both
-    "grade_thresholds": {"A": 0.85, "B": 0.75, "C": 0.60, "D": 0.0},
-    "rank_visibility": "exact",        # exact / percentile / hide
-    "show_class_avg_to_family": True,
-    "allow_regrade_request": True,
-}
+from .policy import DEFAULTS as SCHOOL_POLICY_DEFAULTS  # noqa: E402  兼容旧名称
 
 
 # ---------------------------------------------------------------- 学年学期
@@ -75,65 +69,14 @@ def list_terms(school_id: int) -> list[dict]:
 
 # ---------------------------------------------------------------- 学校级合规与展示策略
 def school_policy(school_id: int | None) -> dict:
-    base = {
-        **SCHOOL_POLICY_DEFAULTS,
-        "grade_thresholds": dict(SCHOOL_POLICY_DEFAULTS["grade_thresholds"]),
-    }
-    if not school_id:
-        return base
-    row = db.one("SELECT config FROM school_settings WHERE school_id=?", school_id)
-    cfg = (row.get("config") if row and isinstance(row.get("config"), dict) else {})
-    for k in ("score_display", "rank_visibility", "show_class_avg_to_family", "allow_regrade_request"):
-        if k in cfg:
-            base[k] = cfg[k]
-    if isinstance(cfg.get("grade_thresholds"), dict):
-        th = dict(base["grade_thresholds"])
-        for g in ("A", "B", "C", "D"):
-            if g in cfg["grade_thresholds"]:
-                try:
-                    th[g] = max(0.0, min(1.0, float(cfg["grade_thresholds"][g])))
-                except (TypeError, ValueError):
-                    pass
-        base["grade_thresholds"] = th
-    return base
+    """学校级策略（不含学部、年级覆写）。学生、家长相关的展示请用 policy.for_student / for_group。"""
+    from . import policy
+    return policy.resolve(school_id)
 
 
 def update_school_policy(school_id: int, changes: dict, user_id: int) -> dict:
-    cur = school_policy(school_id)
-    if "score_display" in changes:
-        sd = str(changes["score_display"] or "").strip()
-        if sd not in ("exact", "grade", "both"):
-            raise ValueError("成绩展示模式仅支持 exact / grade / both")
-        cur["score_display"] = sd
-    if "rank_visibility" in changes:
-        rv = str(changes["rank_visibility"] or "").strip()
-        if rv not in ("exact", "percentile", "hide"):
-            raise ValueError("排名展示策略仅支持 exact / percentile / hide")
-        cur["rank_visibility"] = rv
-    if "show_class_avg_to_family" in changes:
-        cur["show_class_avg_to_family"] = bool(changes["show_class_avg_to_family"])
-    if "allow_regrade_request" in changes:
-        cur["allow_regrade_request"] = bool(changes["allow_regrade_request"])
-    if isinstance(changes.get("grade_thresholds"), dict):
-        raw_th = changes["grade_thresholds"]
-        th = dict(cur["grade_thresholds"])
-        for g in ("A", "B", "C", "D"):
-            if g in raw_th and raw_th[g] not in ("", None):
-                val = float(raw_th[g])
-                if val > 1.0:
-                    val = val / 100.0
-                if not (0.0 <= val <= 1.0):
-                    raise ValueError(f"等级 {g} 分数线必须在 0~100% 之间")
-                th[g] = round(val, 4)
-        if not (th["A"] >= th["B"] >= th["C"] >= th["D"]):
-            raise ValueError("等级分数线必须满足 A ≥ B ≥ C ≥ D")
-        cur["grade_thresholds"] = th
-    db.run(
-        "INSERT INTO school_settings (school_id, config, updated_at, updated_by) VALUES (?,?,?,?) "
-        "ON CONFLICT(school_id) DO UPDATE SET config=excluded.config, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-        school_id, cur, db.now(), user_id,
-    )
-    return cur
+    from . import policy
+    return policy.save(school_id, 0, 0, changes, [], user_id)["effective"]
 
 
 def rate_to_grade(rate: float | None, policy: dict) -> str:
@@ -161,9 +104,13 @@ def _percentile_label(rank: int | None, of: int) -> str:
     return "后 25%"
 
 
-def apply_family_policy(prof: dict, school_id: int | None) -> dict:
-    """按学校级合规策略对学生/家长端学情数据进行展示过滤（等级制、隐藏排名、隐藏班均分）。"""
-    pol = school_policy(school_id)
+def apply_family_policy(prof: dict, school_id: int | None, student_id: int | None = None) -> dict:
+    """按策略对学生/家长端学情数据进行展示过滤（等级制、隐藏排名、隐藏班均分）。
+
+    策略按学生所在班级的学部和年级解析（学校 → 学部 → 年级逐级继承）。
+    """
+    from . import policy
+    pol = policy.for_student(student_id) if student_id else school_policy(school_id)
     prof["policy"] = pol
     rv = pol["rank_visibility"]
     show_avg = pol["show_class_avg_to_family"]
@@ -337,7 +284,8 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
         entry["max_total"] += mx
         entry["subjects_taken"] += 1
 
-    pol = school_policy(grp["school_id"])
+    from . import policy
+    pol = policy.for_group(grp)
     exam_subj = {str(e["id"]): (e["subject"] or e["title"]) for e in exams}
     students_out = []
     for entry in stu_map.values():

@@ -317,6 +317,17 @@ CREATE TABLE IF NOT EXISTS subject_aliases (
   created_at REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_alias ON subject_aliases(school_id, alias);
+-- 成绩展示与合规策略（v1.1 T2）：学校（0,0）→ 学部（division_id,0）→ 年级（division_id,grade_no），每级只存覆写项
+CREATE TABLE IF NOT EXISTS policy_configs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  division_id INTEGER NOT NULL DEFAULT 0,
+  grade_no INTEGER NOT NULL DEFAULT 0,
+  config TEXT DEFAULT '{}',
+  updated_at REAL,
+  updated_by INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_scope ON policy_configs(school_id, division_id, grade_no);
 """
 
 JSON_FIELDS = {
@@ -518,6 +529,8 @@ def conn() -> sqlite3.Connection:
             org.migrate(_conn)
             from . import subjects   # v1.1 T15：统一学科表
             subjects.migrate(_conn)
+            from . import policy     # v1.1 T2：策略逐级继承
+            policy.migrate(_conn)
         return _conn
 
 

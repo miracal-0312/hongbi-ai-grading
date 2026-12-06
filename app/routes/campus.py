@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, pipeline, render, stats, subjects, sysconf
+from .. import auth, campus, db, org, pipeline, policy, render, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -99,21 +99,64 @@ async def terms_patch(request: Request):
 
 
 # ---------------------------------------------------------------- 2. 学校级合规策略
+def _policy_scope(u: dict, params: dict, write: bool = False) -> tuple[int, int]:
+    """策略设置的层级：学校（0,0）/ 学部 / 年级。写入时：学校级仅校长；学部、年级级校长或该学部负责人。"""
+    sid = u["school_id"]
+    did = int(params.get("division_id") or 0)
+    gno = int(params.get("grade_no") or 0)
+    if did:
+        d = db.one("SELECT * FROM school_divisions WHERE id=? AND school_id=? AND enabled=1", did, sid)
+        if not d:
+            raise ValueError("学部不存在")
+        if gno and not d["grade_min"] <= gno <= d["grade_max"]:
+            raise ValueError("该年级不属于所选学部")
+    elif gno:
+        did = (org.division_of_grade(sid, gno) or {}).get("id") or 0
+        if not did:
+            raise ValueError("本校没有开设该年级")
+    if write:
+        cap = auth.staff_capabilities(u)
+        if not cap["is_principal"]:
+            if not did:
+                raise PermissionError("学校级策略只有校长可以修改")
+            d = db.one("SELECT name FROM school_divisions WHERE id=?", did)
+            if d["name"] not in cap["manage_divisions"]:
+                raise PermissionError("只能修改自己负责学部的策略")
+    return did, gno
+
+
 @auth.require("admin", "teacher")
 async def school_policy_get(request: Request):
-    return ok(campus.school_policy(me(request)["school_id"]))
+    """不带参数：学校级生效策略（兼容旧接口）。带 division_id / grade_no：该级的设置详情（生效值、本级覆写、来源）。"""
+    u = me(request)
+    p = request.query_params
+    if not p.get("division_id") and not p.get("grade_no") and not p.get("detail"):
+        return ok(campus.school_policy(u["school_id"]))
+    did, gno = _policy_scope(u, p)
+    out = policy.scope_view(u["school_id"], did or None, gno or None)
+    out["overrides"] = policy.overrides(u["school_id"])
+    return ok(out)
 
 
 @auth.require("admin")
 async def school_policy_put(request: Request):
     u = me(request)
-    _require_principal(u)
     b = await body(request)
-    after = campus.update_school_policy(u["school_id"], b, u["id"])
+    did, gno = _policy_scope(u, b, write=True)
+    changes = {k: b[k] for k in policy.KEYS if k in b}
+    reset = [k for k in (b.get("reset") or []) if k in policy.KEYS] if (did or gno) else []
+    after = policy.save(u["school_id"], did, gno, changes, reset, u["id"])
+    eff = after["effective"]
+    scope = "学校" if not did else (db.one("SELECT name FROM school_divisions WHERE id=?", did)["name"] +
+                                   (org.grade_name(gno, org.edu_system(u["school_id"])) if gno else ""))
     sysconf.audit(
-        request, "school_settings_update", "学校合规策略",
-        f"成绩={after['score_display']}；排名={after['rank_visibility']}；班均={after['show_class_avg_to_family']}；申诉={after['allow_regrade_request']}",
+        request, "school_settings_update", f"成绩展示策略（{scope}）",
+        f"成绩={eff['score_display']}；排名={eff['rank_visibility']}；班均={eff['show_class_avg_to_family']}；申诉={eff['allow_regrade_request']}"
+        + (f"；本级覆写={'、'.join(policy.LABELS[k] for k in after['own']) or '无（全部沿用上级）'}" if did else ""),
     )
+    if not did and not b.get("detail"):
+        return ok(eff)
+    after["overrides"] = policy.overrides(u["school_id"])
     return ok(after)
 
 
@@ -342,7 +385,7 @@ async def exam_group_summary_get(request: Request):
     if u["role"] in ("student", "parent"):
         st = _group_student(u, g, request)
         res = campus.exam_group_summary(gid, published_only=True)
-        return ok(_family_view(res, st, campus.school_policy(g["school_id"])))
+        return ok(_family_view(res, st, policy.for_student(st["id"])))
     access = _staff_exam_access(u, g)
     res = campus.exam_group_summary(gid, exam_access=access)
     # 排名在当前老师可见的学生范围内计算；不是全部可见时提示前端改用“可见范围内排名”
@@ -629,7 +672,7 @@ async def appeal_create(request: Request):
     e = db.one("SELECT * FROM exams WHERE id=?", sub["exam_id"])
     if not e:
         raise LookupError("考试不存在")
-    pol = campus.school_policy(e["school_id"])
+    pol = policy.for_student(sub["student_id"]) if sub.get("student_id") else campus.school_policy(e["school_id"])
     if not pol.get("allow_regrade_request", True):
         raise PermissionError("学校当前已关闭线上判分复核申请")
     b = await body(request)

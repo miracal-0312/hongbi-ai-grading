@@ -118,7 +118,7 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
             db.update("exams", "id=?", (exam_id,), status_msg=f"AI 正在解第 {q['qno']} 题（{done}/{len(seg_qs)}）…")
             crop = vio.crop_norm(pages[r["page_no"] - 1], r["bbox"], pad=0.004)
             try:
-                res = gw.gateway.ask_json("solve", prompts.build_key_prompt(q.get("stem", ""), q["qtype"], q["score"], exam["subject"]),
+                res = gw.gateway.ask_json("solve", prompts.build_key_prompt(q.get("stem", ""), q["qtype"], q["score"], _stage_subject(exam)),
                                           vio.to_jpeg_b64(crop), text_fallback=q.get("stem", ""))
             except LLMError as e:
                 log.warning("build key q%s failed: %s", q["qno"], e)
@@ -218,9 +218,26 @@ def _identify(exam: dict, qr_student: str, omr_student: str, source_name: str) -
     return None, ""
 
 
+def _stage_subject(exam: dict) -> str:
+    """提示词里的“学段+学科”：按考试第一个班级所在学部（小学 / 初中 / 高中），找不到时只给学科名。"""
+    subj = exam.get("subject") or "数学"
+    cids = exam.get("class_ids") or []
+    if isinstance(cids, str):
+        import json as _j
+        try:
+            cids = _j.loads(cids)
+        except ValueError:
+            cids = []
+    if cids:
+        c = db.one("SELECT division FROM classes WHERE id=?", cids[0])
+        if c and c.get("division") in ("小学", "初中", "高中"):
+            return c["division"] + subj
+    return subj
+
+
 def _grade_one(q: dict, crop: np.ndarray, ink_img: np.ndarray, exam: dict) -> dict:
     if gw.gateway.enabled("grade"):
-        return gw.gateway.ask_json("grade", prompts.grade_prompt(q, exam["subject"], exam["rule"]), vio.to_jpeg_b64(crop),
+        return gw.gateway.ask_json("grade", prompts.grade_prompt(q, _stage_subject(exam), exam["rule"]), vio.to_jpeg_b64(crop),
                                    text_fallback=lambda: "\n".join(ocr_lines(ink_img)))
     return grade_offline(q, ink_img)
 

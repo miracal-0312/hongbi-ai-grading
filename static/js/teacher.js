@@ -611,7 +611,7 @@ async function renderClass(id, refresh) {
   const cnt = k => d.students.filter(s => (s.enroll_status || 'active') === k).length;
   const shown = CLS_FILTER === 'all' ? d.students : d.students.filter(s => (s.enroll_status || 'active') === CLS_FILTER);
   main.innerHTML = `<div class="head"><a href="#/${isAdminView ? 'classes' : 'myclasses'}" class="btn ghost sm">← 班级</a><h1>${esc(c.name)}</h1>
-    ${c.division ? `<span class="pill">${esc(c.division)}</span>` : ''}
+    ${divPill(c.division)}
     ${CAN_TEACH() ? (d.is_head ? '<span class="pill red">班主任</span>' : (d.subject ? `<span class="pill">科任老师 · ${esc(d.subject)}</span>` : '')) : ''}
     ${canMgr ? `<span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}` : ''}
     ${isT ? '<span class="small muted" style="margin-left:auto">调整任教班级请联系学校管理员</span>' : ''}</div>
