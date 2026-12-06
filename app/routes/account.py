@@ -66,8 +66,13 @@ async def login(request: Request):
         sysconf.audit(request if not u else _with_user(request, u), "login_failed", name, str(e), ok=False)
         return auth.err(401, str(e))
     _clear_login_fail(rkey)
-    sysconf.audit(_with_user(request, db.one("SELECT * FROM users WHERE id=?", user["id"])), "login", user["login"])
-    resp = ok({"token": tok, "user": user})
+    u_row = db.one("SELECT * FROM users WHERE id=?", user["id"])
+    prev_ip = u_row.get("last_login_ip") or ""
+    ip_changed = bool(prev_ip and ip and prev_ip != ip)
+    db.update("users", "id=?", (user["id"],), last_login_ip=ip, last_login_at=db.now())
+    detail = f"新 IP 登录（上次 {prev_ip}）" if ip_changed else ""
+    sysconf.audit(_with_user(request, u_row), "login", user["login"], detail)
+    resp = ok({"token": tok, "user": user, "ip_changed": ip_changed, "prev_ip": prev_ip if ip_changed else ""})
     auth.set_auth_cookie(resp, tok)
     return resp
 
@@ -107,6 +112,10 @@ async def register(request: Request):
                 raise ValueError("该学号已属于本校其他班级，请核对班级邀请码或联系老师")
             if st and st["name"] != name:
                 raise ValueError("学号和姓名与名单不一致，请联系老师")
+            if not st and cls.get("strict_roster"):
+                raise ValueError("该班级已开启仅限名单内学生注册，请联系班主任先导入你的学号")
+            if cls.get("archived"):
+                raise ValueError("该班级已归档/毕业，暂不接受新学生注册")
             with db.tx():
                 uid = auth.create_user("student", b.get("login"), b.get("password"), name, cls["school_id"])
                 if st:
@@ -142,7 +151,16 @@ async def register(request: Request):
 
 @auth.require()
 async def whoami(request: Request):
-    resp = ok(auth.public_user(me(request)))
+    u = me(request)
+    pub = auth.public_user(u)
+    pub["last_login_ip"] = u.get("last_login_ip") or ""
+    pub["last_login_at"] = u.get("last_login_at") or 0
+    # X-3：平台管理员与校长最近一次登录 IP 变化时给出异常登录安全提醒
+    if u["role"] == "super" or (u["role"] in ("admin", "teacher") and auth.staff_capabilities(u)["is_principal"]):
+        rec = db.q("SELECT ip, ts FROM audit_logs WHERE user_id=? AND action='login' AND ok=1 ORDER BY id DESC LIMIT 2", u["id"])
+        if len(rec) >= 2 and rec[0].get("ip") and rec[1].get("ip") and rec[0]["ip"] != rec[1]["ip"]:
+            pub["login_alert"] = {"cur_ip": rec[0]["ip"], "prev_ip": rec[1]["ip"], "cur_at": rec[0]["ts"], "prev_at": rec[1]["ts"]}
+    resp = ok(pub)
     tok = auth.token_of(request)
     if tok and request.cookies.get("hb_token") != tok:
         auth.set_auth_cookie(resp, tok)

@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS users (
   status TEXT DEFAULT 'active',                      -- active / disabled
   can_teach INTEGER DEFAULT 0,                       -- 学校负责人是否兼任教师（teacher 默认为 1）
   token_version INTEGER DEFAULT 0,                   -- 修改密码后递增，使旧令牌失效
+  last_login_ip TEXT DEFAULT '',                     -- 最近一次成功登录 IP
+  last_login_at REAL DEFAULT 0,                      -- 最近一次成功登录时间
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS classes (
@@ -43,6 +45,8 @@ CREATE TABLE IF NOT EXISTS classes (
   division TEXT DEFAULT '',                          -- 学部：小学 / 初中 / 高中
   name TEXT NOT NULL, grade TEXT DEFAULT '',
   invite_code TEXT UNIQUE NOT NULL,                  -- 学生、教师入班邀请码
+  archived INTEGER DEFAULT 0,                        -- 毕业/历史班级归档（保留历史成绩）
+  strict_roster INTEGER DEFAULT 0,                   -- 1：仅允许预导入名单内学生注册（S-1 ③）
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS class_teachers (
@@ -242,15 +246,25 @@ def conn() -> sqlite3.Connection:
             if "is_head" not in {r["name"] for r in _conn.execute("PRAGMA table_info(class_teachers)")}:
                 _conn.execute("ALTER TABLE class_teachers ADD COLUMN is_head INTEGER DEFAULT 0")
             _conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_class_head ON class_teachers(class_id) WHERE is_head=1")
-            if "division" not in {r["name"] for r in _conn.execute("PRAGMA table_info(classes)")}:
+            cls_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(classes)")}
+            if "division" not in cls_cols:
                 _conn.execute("ALTER TABLE classes ADD COLUMN division TEXT DEFAULT ''")
+            if "archived" not in cls_cols:
+                _conn.execute("ALTER TABLE classes ADD COLUMN archived INTEGER DEFAULT 0")
+            if "strict_roster" not in cls_cols:
+                _conn.execute("ALTER TABLE classes ADD COLUMN strict_roster INTEGER DEFAULT 0")
             for row in _conn.execute("SELECT id, grade FROM classes WHERE COALESCE(division,'')='' AND COALESCE(grade,'')!=''").fetchall():
                 div = infer_division(row["grade"])
                 if div:
                     _conn.execute("UPDATE classes SET division=? WHERE id=?", (div, row["id"]))
-            if "can_teach" not in {r["name"] for r in _conn.execute("PRAGMA table_info(users)")}:
+            usr_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(users)")}
+            if "can_teach" not in usr_cols:
                 _conn.execute("ALTER TABLE users ADD COLUMN can_teach INTEGER DEFAULT 0")
                 _conn.execute("UPDATE users SET can_teach=1 WHERE role='teacher'")
+            if "last_login_ip" not in usr_cols:
+                _conn.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT DEFAULT ''")
+            if "last_login_at" not in usr_cols:
+                _conn.execute("ALTER TABLE users ADD COLUMN last_login_at REAL DEFAULT 0")
             sub_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(submissions)")}
             for col, ddl in (
                 ("student_read_at", "REAL DEFAULT 0"),

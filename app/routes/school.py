@@ -4,7 +4,12 @@
 """
 from __future__ import annotations
 
+import csv
+import io
+import time
+
 from starlette.requests import Request
+from starlette.responses import Response
 from starlette.routing import Route
 
 from .. import auth, db, sysconf
@@ -142,18 +147,51 @@ async def overview(request: Request):
     ex_fcond = fcond + sl_cond
     ex_fargs = fargs + sl_args
 
-    classes = db.q(f"""SELECT c.id, c.division, c.name, c.grade,
+    classes = db.q(f"""SELECT c.id, c.division, c.name, c.grade, c.archived,
                       (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                       (SELECT COUNT(*) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
                        WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS graded,
                       (SELECT AVG(x.total / NULLIF(x.max_total, 0)) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
                        WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS rate
-                      FROM classes c WHERE c.school_id=?{ccond}{dcond}{gcond} ORDER BY c.division, c.grade, c.name""",
+                      FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}{dcond}{gcond} ORDER BY c.division, c.grade, c.name""",
                    *ex_fargs, *ex_fargs, sid, *cargs, *dargs, *gargs)
     overall = db.one(f"""SELECT AVG(x.total / NULLIF(x.max_total, 0)) AS rate, COUNT(*) AS n FROM submissions x
                         JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id LEFT JOIN classes c ON c.id=s.class_id
                         WHERE s.school_id=? AND x.status='done'{scond}{ex_fcond}{dcond}{gcond}""",
                      sid, *sargs, *ex_fargs, *dargs, *gargs)
+    by_division = db.q(f"""SELECT COALESCE(NULLIF(c.division,''), '未分学部') AS division,
+                          COUNT(DISTINCT c.id) AS classes,
+                          (SELECT COUNT(*) FROM students st JOIN classes c2 ON c2.id=st.class_id
+                           WHERE c2.school_id=? AND COALESCE(c2.archived,0)=0 AND COALESCE(NULLIF(c2.division,''), '未分学部')=COALESCE(NULLIF(c.division,''), '未分学部'){ccond.replace('c.id', 'c2.id')}) AS students,
+                          COUNT(x.id) AS graded,
+                          AVG(x.total / NULLIF(x.max_total, 0)) AS rate,
+                          AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.6 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS pass_rate,
+                          AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.85 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS excellent_rate
+                          FROM classes c
+                          LEFT JOIN students s ON s.class_id=c.id
+                          LEFT JOIN submissions x ON x.student_id=s.id AND x.status='done'
+                            AND x.exam_id IN (SELECT e.id FROM exams e WHERE e.school_id=?{ex_fcond})
+                          WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}
+                          GROUP BY COALESCE(NULLIF(c.division,''), '未分学部')
+                          ORDER BY division""",
+                       sid, *cargs, sid, *ex_fargs, sid, *cargs)
+    by_grade = db.q(f"""SELECT COALESCE(NULLIF(c.division,''), '') AS division,
+                       COALESCE(NULLIF(c.grade,''), '未标注') AS grade,
+                       COUNT(DISTINCT c.id) AS classes,
+                       COUNT(DISTINCT s.id) AS students,
+                       COUNT(x.id) AS graded,
+                       AVG(x.total / NULLIF(x.max_total, 0)) AS rate,
+                       AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.6 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS pass_rate,
+                       AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.85 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS excellent_rate
+                       FROM classes c
+                       LEFT JOIN students s ON s.class_id=c.id
+                       LEFT JOIN submissions x ON x.student_id=s.id AND x.status='done'
+                         AND x.exam_id IN (SELECT e.id FROM exams e WHERE e.school_id=?{ex_fcond})
+                       WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}{dcond}
+                       GROUP BY COALESCE(NULLIF(c.division,''), ''), COALESCE(NULLIF(c.grade,''), '未标注')
+                       ORDER BY division, grade""",
+                    sid, *ex_fargs, sid, *cargs, *dargs)
+    archived_cnt = db.one(f"SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=1{ccond}", sid, *cargs)["n"]
 
     # 近期考试：仅展示当前用户权限可见的考试，并按可见班级统计已批改与得分率
     all_exams = db.q(f"""SELECT e.id, e.school_id, e.title, e.subject, e.created_at, e.class_ids, e.owner_id,
@@ -229,10 +267,69 @@ async def overview(request: Request):
         "avg_rate": round(overall["rate"], 3) if overall and overall["rate"] is not None else None,
         "graded": overall["n"] if overall else 0,
         "recent_exams": recent_exams, "classes": classes, "todo": todo,
-        "divisions": [r["division"] for r in db.q(f"SELECT DISTINCT c.division FROM classes c WHERE c.school_id=?{ccond} AND COALESCE(c.division,'')!='' ORDER BY c.division", sid, *cargs)],
-        "grades": [r["grade"] for r in db.q(f"SELECT DISTINCT c.grade FROM classes c WHERE c.school_id=?{ccond} AND c.grade!='' ORDER BY c.grade", sid, *cargs)],
+        "by_division": by_division, "by_grade": by_grade, "archived_classes": archived_cnt,
+        "divisions": [r["division"] for r in db.q(f"SELECT DISTINCT c.division FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND COALESCE(c.division,'')!='' ORDER BY c.division", sid, *cargs)],
+        "grades": [r["grade"] for r in db.q(f"SELECT DISTINCT c.grade FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND c.grade!='' ORDER BY c.grade", sid, *cargs)],
         "subjects": [r["subject"] for r in db.q("SELECT DISTINCT subject FROM exams WHERE school_id=? AND subject!='' ORDER BY subject", sid)],
     })
+
+
+@auth.require("admin")
+async def scores_csv(request: Request):
+    """按当前管辖范围和筛选条件（学部/年级/学科/时间）导出学生成绩汇总 CSV。"""
+    u = me(request)
+    sid = _sid(request)
+    cap = _cap(request)
+    p = request.query_params
+    panel_cids = auth.school_panel_class_ids(u)
+    ccond, cargs = _scope_sql(panel_cids, "c.id")
+    fcond, fargs = _filters(request)
+    sl_cond, sl_args = "", []
+    if not cap["is_principal"] and not cap["manage_divisions"] and not cap["grade_scopes"] and cap["subject_lead_scopes"]:
+        subjs = sorted({s for _, _, ss in cap["subject_lead_scopes"] for s in auth.parse_subjects(ss)})
+        if subjs:
+            sl_cond = f" AND e.subject IN ({','.join('?' * len(subjs))})"
+            sl_args = subjs
+        else:
+            sl_cond = " AND 1=0"
+    ex_fcond, ex_fargs = fcond + sl_cond, fargs + sl_args
+    dcond, dargs = (" AND c.division=?", [p["division"]]) if p.get("division") else ("", [])
+    gcond, gargs = (" AND c.grade=?", [p["grade"]]) if p.get("grade") else ("", [])
+    acond = "" if p.get("include_archived") == "1" else " AND COALESCE(c.archived,0)=0"
+
+    rows = db.q(f"""SELECT s.id, s.student_no, s.name, COALESCE(c.division,'') AS division, COALESCE(c.grade,'') AS grade,
+                   COALESCE(c.name,'未分班') AS class_name,
+                   COUNT(x.id) AS cnt,
+                   AVG(x.total / NULLIF(x.max_total, 0)) AS avg_rate,
+                   MAX(x.total / NULLIF(x.max_total, 0)) AS max_rate,
+                   MIN(x.total / NULLIF(x.max_total, 0)) AS min_rate
+                   FROM students s
+                   LEFT JOIN classes c ON c.id=s.class_id
+                   LEFT JOIN submissions x ON x.student_id=s.id AND x.status='done'
+                     AND x.exam_id IN (SELECT e.id FROM exams e WHERE e.school_id=?{ex_fcond})
+                   WHERE s.school_id=?{ccond}{dcond}{gcond}{acond}
+                   GROUP BY s.id
+                   ORDER BY division, grade, class_name, s.student_no""",
+                sid, *ex_fargs, sid, *cargs, *dargs, *gargs)
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.writer(buf)
+    w.writerow(["学部", "年级", "班级", "学号", "姓名", "参考场次", "平均得分率", "最高得分率", "最低得分率", "最近考试", "最近得分", "最近满分"])
+    for r in rows:
+        last = db.one(f"""SELECT e.title, x.total, x.max_total FROM submissions x JOIN exams e ON e.id=x.exam_id
+                          WHERE x.student_id=? AND x.status='done' AND e.school_id=?{ex_fcond}
+                          ORDER BY x.id DESC LIMIT 1""", r["id"], sid, *ex_fargs)
+        w.writerow([
+            r["division"], r["grade"], r["class_name"], r["student_no"], r["name"], r["cnt"] or 0,
+            f"{round(r['avg_rate'] * 100, 1)}%" if r["avg_rate"] is not None else "",
+            f"{round(r['max_rate'] * 100, 1)}%" if r["max_rate"] is not None else "",
+            f"{round(r['min_rate'] * 100, 1)}%" if r["min_rate"] is not None else "",
+            last["title"] if last else "",
+            last["total"] if last else "",
+            last["max_total"] if last else "",
+        ])
+    return Response(buf.getvalue().encode("utf-8"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="school_scores.csv"'})
 
 
 @auth.require("admin")
@@ -249,9 +346,11 @@ async def classes_list(request: Request):
     u = me(request)
     panel_cids = auth.school_panel_class_ids(u)
     ccond, cargs = _scope_sql(panel_cids, "c.id")
+    arch_param = request.query_params.get("archived", "0")
+    acond = "" if arch_param == "all" else (" AND COALESCE(c.archived,0)=1" if arch_param == "1" else " AND COALESCE(c.archived,0)=0")
     rows = db.q(f"""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL) AS registered
-                   FROM classes c WHERE c.school_id=?{ccond} ORDER BY c.division, c.grade, c.name""", _sid(request), *cargs)
+                   FROM classes c WHERE c.school_id=?{acond}{ccond} ORDER BY COALESCE(c.archived,0), c.division, c.grade, c.name""", _sid(request), *cargs)
     can_mgr = _cap(request)["can_manage_classes"]
     for r in rows:
         r["teachers"] = db.q("""SELECT u.id, u.name, u.status, ct.subject, ct.is_head FROM class_teachers ct JOIN users u ON u.id=ct.user_id
@@ -279,8 +378,9 @@ async def classes_create(request: Request):
     grade = str(b.get("grade", "")).strip()[:20]
     raw_div = str(b.get("division", "")).strip() or db.infer_division(grade)
     division = _check_division_value(raw_div, cap)
+    strict = 1 if b.get("strict_roster") else 0
     cid = db.insert("classes", school_id=_sid(request), division=division, name=name, grade=grade,
-                    invite_code=auth.new_code(6, "classes", "invite_code"), created_at=db.now())
+                    invite_code=auth.new_code(6, "classes", "invite_code"), strict_roster=strict, archived=0, created_at=db.now())
     sysconf.audit(request, "class_create", name, division)
     return ok({"id": cid})
 
@@ -300,6 +400,12 @@ async def classes_patch(request: Request):
     if "division" in b:
         fields["division"] = _check_division_value(b.get("division", ""), cap)
         notes.append(f"division={fields['division']}")
+    if "strict_roster" in b:
+        fields["strict_roster"] = 1 if b["strict_roster"] else 0
+        notes.append("仅限名单内注册" if fields["strict_roster"] else "开放班级码自助注册")
+    if "archived" in b:
+        fields["archived"] = 1 if b["archived"] else 0
+        notes.append("归档/毕业" if fields["archived"] else "恢复为在读班级")
     if b.get("reset_code"):
         fields["invite_code"] = auth.new_code(6, "classes", "invite_code")
         notes.append("重置邀请码")
@@ -350,6 +456,87 @@ async def classes_delete(request: Request):
         db.run("DELETE FROM classes WHERE id=?", c["id"])
     sysconf.audit(request, "class_delete", c["name"], f"{n} 名学生转入 {target['name']}" if target else "空班")
     return ok({"moved": n})
+
+
+# 年级升学映射与升学顺序（从高到低执行，防止同名冲突）
+_GRADE_CHAIN: dict[str, tuple[str | None, int]] = {
+    "一年级": ("二年级", 1), "二年级": ("三年级", 2), "三年级": ("四年级", 3),
+    "四年级": ("五年级", 4), "五年级": ("六年级", 5), "六年级": (None, 6),
+    "1年级": ("2年级", 1), "2年级": ("3年级", 2), "3年级": ("4年级", 3),
+    "4年级": ("5年级", 4), "5年级": ("6年级", 5), "6年级": (None, 6),
+    "小一": ("小二", 1), "小二": ("小三", 2), "小三": ("小四", 3),
+    "小四": ("小五", 4), "小五": ("小六", 5), "小六": (None, 6),
+    "初一": ("初二", 7), "初二": ("初三", 8), "初三": (None, 9),
+    "七年级": ("八年级", 7), "八年级": ("九年级", 8), "九年级": (None, 9),
+    "7年级": ("8年级", 7), "8年级": ("9年级", 8), "9年级": (None, 9),
+    "高一": ("高二", 10), "高二": ("高三", 11), "高三": (None, 12),
+}
+
+
+@auth.require("admin")
+async def classes_promote(request: Request):
+    """学年升学结转：自动将所辖在读班级升入下一年级，毕业年级自动归档（保留学生与历史成绩）。"""
+    cap = _require_manage(request)
+    sid = _sid(request)
+    b = {}
+    try:
+        b = await body(request)
+    except ValueError:
+        pass
+    dry_run = bool(b.get("dry_run"))
+    div_filter = str(b.get("division") or "").strip()
+    if div_filter:
+        div_filter = _check_division_value(div_filter, cap)
+    grad_year = str(b.get("grad_year") or time.strftime("%Y")).strip()[:10]
+    managed = auth.admin_manage_class_ids(me(request))
+    mcond, margs = _scope_sql(managed, "id")
+    dcond, dargs = (" AND division=?", [div_filter]) if div_filter else ("", [])
+    rows = db.q(f"SELECT * FROM classes WHERE school_id=? AND COALESCE(archived,0)=0{mcond}{dcond} ORDER BY id", sid, *margs, *dargs)
+
+    # 先按年级从高到低排，确保毕业归档 -> 高二升三 -> 高一升二，避免同校班名冲突
+    plan = []
+    for c in rows:
+        gr = (c.get("grade") or "").strip()
+        if gr not in _GRADE_CHAIN:
+            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
+                         "action": "skip", "new_grade": gr, "new_name": c["name"], "order": -1})
+            continue
+        nxt, order = _GRADE_CHAIN[gr]
+        if nxt is None:
+            new_name = c["name"] if c["name"].startswith(f"{grad_year}届") else f"{grad_year}届 {c['name']}"
+            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
+                         "action": "archive", "new_grade": f"{grad_year}届毕业", "new_name": new_name[:30], "order": order + 100})
+        else:
+            new_name = c["name"].replace(gr, nxt, 1) if gr in c["name"] else c["name"]
+            plan.append({"id": c["id"], "division": c.get("division") or "", "old_grade": gr, "old_name": c["name"],
+                         "action": "promote", "new_grade": nxt, "new_name": new_name[:30], "order": order})
+
+    exec_list = sorted([p for p in plan if p["action"] != "skip"], key=lambda x: -x["order"])
+    promoted, archived = 0, 0
+    if not dry_run and exec_list:
+        with db.tx():
+            for item in exec_list:
+                # 若同校已有重名，自动附加后缀避免冲突
+                target_name = item["new_name"]
+                suffix = 2
+                while db.one("SELECT id FROM classes WHERE school_id=? AND lower(trim(name))=lower(?) AND id!=?", sid, target_name, item["id"]):
+                    target_name = f"{item['new_name'][:26]}-{suffix}"
+                    suffix += 1
+                item["new_name"] = target_name
+                if item["action"] == "archive":
+                    db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"], archived=1)
+                    archived += 1
+                else:
+                    db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"])
+                    promoted += 1
+        sysconf.audit(request, "class_promote", div_filter or "全校", f"升学 {promoted} 班，毕业归档 {archived} 班")
+    else:
+        promoted = sum(1 for p in plan if p["action"] == "promote")
+        archived = sum(1 for p in plan if p["action"] == "archive")
+
+    skipped = sum(1 for p in plan if p["action"] == "skip")
+    return ok({"dry_run": dry_run, "promoted": promoted, "archived": archived, "skipped": skipped,
+               "plan": [{k: v for k, v in p.items() if k != "order"} for p in plan]})
 
 
 def _mask_phone(phone: str | None) -> str:
@@ -613,6 +800,44 @@ async def teachers_create(request: Request):
 
 
 @auth.require("admin")
+async def teachers_import(request: Request):
+    """批量导入教职工账号：每行「登录名,姓名[,初始密码[,手机号]]」。"""
+    _require_manage(request)
+    sid = _sid(request)
+    b = await body(request)
+    text = str(b.get("text") or "")
+    def_pw = str(b.get("default_password") or "123456").strip()
+    if len(def_pw) < 6:
+        raise ValueError("默认初始密码至少 6 位")
+    added, skipped, bad = 0, [], []
+    with db.tx():
+        for idx, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [x.strip() for x in line.replace("，", ",").replace("\t", ",").split(",")]
+            if len(parts) < 2 or not parts[0] or not parts[1]:
+                bad.append({"line": idx, "text": line, "reason": "至少需要 登录名,姓名"})
+                continue
+            login_name, name = parts[0], parts[1]
+            if login_name.lower() in ("login", "登录名", "账号") and name in ("name", "姓名"):
+                continue
+            pw = parts[2] if len(parts) >= 3 and parts[2] else def_pw
+            phone = parts[3][:20] if len(parts) >= 4 else ""
+            if db.one("SELECT id FROM users WHERE login=?", login_name):
+                skipped.append({"line": idx, "login": login_name, "name": name, "reason": "登录名已存在"})
+                continue
+            try:
+                auth.create_user("teacher", login_name, pw, name, sid, phone)
+                added += 1
+            except ValueError as e:
+                bad.append({"line": idx, "text": line, "reason": str(e)})
+    if added:
+        sysconf.audit(request, "teacher_import", f"{added} 名教职工", f"跳过 {len(skipped)}，错误 {len(bad)}")
+    return ok({"added": added, "skipped": skipped, "bad": bad})
+
+
+@auth.require("admin")
 async def teachers_patch(request: Request):
     cap = _require_manage(request)
     t = _own_staff(request, pint(request), manage=True)
@@ -842,8 +1067,10 @@ async def audit_list(request: Request):
 
 routes = [
     Route("/api/school/overview", overview),
+    Route("/api/school/scores.csv", scores_csv),
     Route("/api/school/teacher-code/reset", reset_teacher_code, methods=["POST"]),
     Route("/api/school/classes", classes_list), Route("/api/school/classes", classes_create, methods=["POST"]),
+    Route("/api/school/classes/promote", classes_promote, methods=["POST"]),
     Route("/api/school/classes/{id:int}", classes_patch, methods=["PATCH"]),
     Route("/api/school/classes/{id:int}", classes_delete, methods=["DELETE"]),
     Route("/api/school/classes/{id:int}/students", class_students_list),
@@ -854,6 +1081,7 @@ routes = [
     Route("/api/school/students/{id:int}", student_delete, methods=["DELETE"]),
     Route("/api/school/parent-links/delete", unlink_parent, methods=["POST"]),
     Route("/api/school/teachers", teachers_list), Route("/api/school/teachers", teachers_create, methods=["POST"]),
+    Route("/api/school/teachers/import", teachers_import, methods=["POST"]),
     Route("/api/school/teachers/{id:int}", teachers_patch, methods=["PATCH"]),
     Route("/api/school/teachers/{id:int}/exams", teacher_exams),
     Route("/api/school/teachers/{id:int}/transfer", teachers_transfer, methods=["POST"]),

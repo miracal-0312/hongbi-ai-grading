@@ -443,12 +443,15 @@ async def models_usage(request: Request):
     rows = db.q(f"""SELECT model_name, task, COUNT(*) AS calls, SUM(ok) AS ok_calls, AVG(latency_ms) AS avg_ms,
                    SUM(input_tokens) AS tin, SUM(output_tokens) AS tout, SUM(cost) AS cost
                    FROM llm_calls WHERE ts>=? AND task!='test' {cond} GROUP BY model_name, task ORDER BY calls DESC""", since, *args)
+    by_task = db.q(f"""SELECT task, COUNT(*) AS calls, SUM(ok) AS ok_calls,
+                      SUM(input_tokens) AS tin, SUM(output_tokens) AS tout, SUM(cost) AS cost
+                      FROM llm_calls WHERE ts>=? AND task!='test' {cond} GROUP BY task ORDER BY calls DESC""", since, *args)
     by_school = []
     if u["role"] == "super":
         by_school = db.q("""SELECT COALESCE(s.name, '未归属') AS school, COUNT(*) AS calls, SUM(l.cost) AS cost FROM llm_calls l
                             LEFT JOIN schools s ON s.id=l.school_id WHERE l.ts>=? AND l.task!='test' GROUP BY l.school_id ORDER BY calls DESC""", since)
     errors = db.q(f"SELECT ts, model_name, task, error FROM llm_calls WHERE ok=0 AND ts>=? {cond} ORDER BY id DESC LIMIT 20", since, *args)
-    return ok({"rows": rows, "errors": errors, "by_school": by_school})
+    return ok({"rows": rows, "by_task": by_task, "errors": errors, "by_school": by_school})
 
 
 # ---------------------------------------------------------------- 系统设置、操作日志、系统状态

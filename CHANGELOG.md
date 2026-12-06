@@ -4,6 +4,41 @@
 
 ---
 
+## v0.9.0 校长与校务进阶：升学结转、批量导师、汇总导出与清单收尾（2026-12-06）
+
+面向真实 K12 学校全学年校务管理，补齐学年升学结转、教职工批量导入、校长级学部/年级横向对比看板与全校成绩汇总导出，并完成 [docs/产品与设计问题清单.md](docs/产品与设计问题清单.md) 中 `S-1 ③`、`A-6` 与 `X-3` 的全部收尾。
+
+### 新增与变更
+
+- **学年一键升学结转与毕业归档**（`app/db.py`、`app/routes/school.py`、`static/js/school.js`）：
+  - `classes` 表新增 `archived` 列（`0/1`，自动迁移旧库），班级管理支持切换查看“在读班级”与“已归档 / 毕业”，并支持单个班级手动归档/恢复（归档班保留全部学生与历史成绩，禁止新学生注册）。
+  - 新增 `POST /api/school/classes/promote`（支持 `dry_run: true` 预览模式与按学部筛选）：自动按高到低顺序将各年级升入下一年级（如一年级→二年级…高一→高二→高三），毕业年级（六年级/初三/高三）自动冠届次并归档，零重名冲突，记录 `class_promote` 操作日志。
+- **教职工批量导入**（`app/routes/school.py`、`static/js/school.js`）：
+  - 新增 `POST /api/school/teachers/import`（支持 Excel 复制粘贴 `登录名,姓名[,初始密码[,手机号]]`），自动校验重名与格式错误并汇总返回 `{added, skipped, bad}`，记录 `teacher_import` 操作日志。
+- **校长级对比看板与全校成绩汇总导出**（`app/routes/school.py`、`app/routes/platform.py`、`static/js/school.js`）：
+  - `/api/school/overview` 新增返回 `by_division`（学部横向对比）、`by_grade`（年级横向对比，含均分率、及格率、优秀率）与 `archived_classes`，校长概览页可视化展示多学部/多年级对比。
+  - 新增 `GET /api/school/scores.csv`：按当前管辖范围及学部/年级/学科/时间筛选一键导出 UTF-8 BOM 成绩汇总 CSV。
+  - `/api/models/usage` 新增 `by_task`（按批改/解题任务汇总调用次数与估算费用，补全 A-6）。
+- **班级名单严格注册开关与新 IP 登录安全提醒**（S-1 ③、X-3，`app/db.py`、`app/routes/account.py`、`static/js/core.js`）：
+  - `classes` 表新增 `strict_roster` 开关，开启后学生凭班级码自助注册时仅允许预导入名单内学号认领，拦截名单外冒名建档。
+  - `users` 表新增 `last_login_ip` / `last_login_at`；平台管理员与校长从新 IP 登录时，审计日志标注异常变化，`/api/auth/me` 返回 `login_alert` 并在界面顶部弹出安全提醒条。
+
+### 接口变化
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/school/scores.csv` | 按当前权限与筛选条件导出全校/学部/年级成绩汇总 CSV |
+| POST | `/api/school/classes/promote` | 学年升学结转（支持 `dry_run` 预览、`division`、`grad_year`） |
+| POST | `/api/school/teachers/import` | 批量导入教职工账号 `{text, default_password?}` |
+| GET | `/api/school/classes?archived=` | 支持按 `0`（在读）/ `1`（已归档）/ `all` 筛选班级 |
+| POST / PATCH | `/api/school/classes` | 新增支持 `strict_roster` 与 `archived` 字段 |
+
+### 测试
+
+新增 `test_v09_staff_import_strict_roster_csv_and_promotion` 回归测试，覆盖批量导入教职工、严格名单注册开关、全校成绩汇总 CSV、学年升学结转预览与毕业归档、模型按任务下钻及新 IP 登录提醒。
+
+---
+
 ## v0.8.0 安全闭环与学生/家长端全面升级（2026-12-06）
 
 清零 [docs/产品与设计问题清单.md](docs/产品与设计问题清单.md) 中全部剩余 P0 安全漏洞，全面补齐学生端、家长端学习与家校互动闭环，并增强跨端卷面缩放、移动端响应式与磁盘文件清理能力。

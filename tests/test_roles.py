@@ -968,3 +968,80 @@ def test_v08_student_parent_closed_loop_and_file_cleanup(srv, world):
     assert _raw_get(srv, tpl_img, T)[0] == 404
 
 
+# ---------------------------------------------------------------- v0.9 校长与校务进阶
+def test_v09_staff_import_strict_roster_csv_and_promotion(srv, world):
+    """验证批量导入教职工、严格名单注册开关（S-1③）、全校对比与成绩 CSV、学年升学结转、模型按任务统计及新 IP 提醒（X-3）。"""
+    S, A = world["S"], world["A"]
+
+    # 1. 批量导入教职工（含表头、正常行、重复行、错误行）
+    s_imp, r_imp = call(srv, "POST", "/api/school/teachers/import", {
+        "default_password": "init1234",
+        "text": "登录名,姓名\nv09_t1,刘老师,,13811112222\nv09_t2,周老师,custom99\ndemo_teacher,重复老师\nonlyonecol\n",
+    }, A)
+    assert s_imp == 200 and r_imp["added"] == 2 and len(r_imp["skipped"]) == 1 and len(r_imp["bad"]) == 1
+    assert call(srv, "POST", "/api/auth/login", {"login": "v09_t1", "password": "init1234"})[0] == 200
+    assert call(srv, "POST", "/api/auth/login", {"login": "v09_t2", "password": "custom99"})[0] == 200
+
+    # 2. 班级严格名单注册开关（S-1 ③）
+    s_sc, sc_cls = call(srv, "POST", "/api/school/classes", {"name": "v09严审班", "grade": "高一", "strict_roster": True}, A)
+    assert s_sc == 200
+    cls_info = [c for c in call(srv, "GET", "/api/school/classes", None, A)[1] if c["id"] == sc_cls["id"]][0]
+    assert cls_info["strict_roster"] == 1
+    # 名单外学号被拒
+    s_rej, d_rej = call(srv, "POST", "/api/auth/register", {
+        "role": "student", "code": cls_info["invite_code"], "student_no": "209999", "name": "陌生人", "login": "v09_stranger", "password": "123456",
+    })
+    assert s_rej == 400 and "名单内" in d_rej["detail"]
+    # 预导入名单后允许认领
+    call(srv, "POST", f"/api/school/classes/{sc_cls['id']}/students/import", {"text": "209001,名单内生"}, A)
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "student", "code": cls_info["invite_code"], "student_no": "209001", "name": "名单内生", "login": "v09_valid_stu", "password": "123456",
+    })[0] == 200
+
+    # 3. 校长概览学部/年级对比 + 全校成绩汇总 CSV + 模型用量 by_task
+    ov = call(srv, "GET", "/api/school/overview", None, A)[1]
+    assert "by_division" in ov and "by_grade" in ov and "archived_classes" in ov
+    st_csv, raw_csv = _raw_get(srv, "/api/school/scores.csv", A)
+    assert st_csv == 200
+    csv_txt = raw_csv.decode("utf-8-sig")
+    assert "学部,年级,班级,学号,姓名" in csv_txt and "王芳" in csv_txt
+    usage = call(srv, "GET", "/api/models/usage?days=30", None, A)[1]
+    assert "by_task" in usage
+
+    # 4. 独立新校测试学年升学结转（高一→高二→高三→毕业归档，零重名冲突）
+    s_new, nsch = call(srv, "POST", "/api/platform/schools", {
+        "name": "v09升学测试校", "admin_login": "v09_prom_adm", "admin_password": "123456", "admin_name": "升学校长",
+    }, S)
+    assert s_new == 200
+    PA = call(srv, "POST", "/api/auth/login", {"login": "v09_prom_adm", "password": "123456"})[1]["token"]
+    c1 = call(srv, "POST", "/api/school/classes", {"name": "高一（1）班", "grade": "高一"}, PA)[1]["id"]
+    c2 = call(srv, "POST", "/api/school/classes", {"name": "高二（1）班", "grade": "高二"}, PA)[1]["id"]
+    c3 = call(srv, "POST", "/api/school/classes", {"name": "高三（1）班", "grade": "高三"}, PA)[1]["id"]
+    call(srv, "POST", "/api/school/students", {"student_no": "3001", "name": "高三毕业生", "class_id": c3}, PA)
+    c3_code = [c for c in call(srv, "GET", "/api/school/classes", None, PA)[1] if c["id"] == c3][0]["invite_code"]
+    # 预览模式不改库
+    s_dry, r_dry = call(srv, "POST", "/api/school/classes/promote", {"dry_run": True, "grad_year": "2026"}, PA)
+    assert s_dry == 200 and r_dry["promoted"] == 2 and r_dry["archived"] == 1
+    assert len(call(srv, "GET", "/api/school/classes?archived=0", None, PA)[1]) == 3
+    # 正式执行结转
+    s_run, r_run = call(srv, "POST", "/api/school/classes/promote", {"dry_run": False, "grad_year": "2026"}, PA)
+    assert s_run == 200 and r_run["promoted"] == 2 and r_run["archived"] == 1
+    active_cls = {c["id"]: c for c in call(srv, "GET", "/api/school/classes?archived=0", None, PA)[1]}
+    arch_cls = {c["id"]: c for c in call(srv, "GET", "/api/school/classes?archived=1", None, PA)[1]}
+    assert active_cls[c1]["grade"] == "高二" and active_cls[c1]["name"] == "高二（1）班"
+    assert active_cls[c2]["grade"] == "高三" and active_cls[c2]["name"] == "高三（1）班"
+    assert c3 in arch_cls and arch_cls[c3]["archived"] == 1 and "2026届" in arch_cls[c3]["name"]
+    # 归档班级禁止新学生注册
+    assert call(srv, "POST", "/api/auth/register", {
+        "role": "student", "code": c3_code, "student_no": "3099", "name": "毕业班新注册", "login": "v09_grad_reg", "password": "123456",
+    })[0] == 400
+
+    # 5. X-3：平台管理员从不同 IP 登录触发安全提醒
+    call(srv, "POST", "/api/auth/login", {"login": "root", "password": "root123"}, None, {"X-Forwarded-For": "10.1.1.1"})
+    s_ip2, d_ip2 = call(srv, "POST", "/api/auth/login", {"login": "root", "password": "root123"}, None, {"X-Forwarded-For": "10.2.2.2"})
+    assert s_ip2 == 200 and d_ip2["ip_changed"] is True and d_ip2["prev_ip"] == "10.1.1.1"
+    me_alert = call(srv, "GET", "/api/auth/me", None, d_ip2["token"])[1]
+    assert me_alert["login_alert"]["cur_ip"] == "10.2.2.2" and me_alert["login_alert"]["prev_ip"] == "10.1.1.1"
+
+
+

@@ -35,44 +35,103 @@ async function renderSchool() {
       ${d.divisions.length > 1 ? `<select name="division"><option value="">全部学部</option>${d.divisions.map(g => `<option ${OVF.division === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>` : ''}
       <select name="grade"><option value="">全部年级</option>${d.grades.map(g => `<option ${OVF.grade === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       <select name="subject"><option value="">全部学科</option>${d.subjects.map(g => `<option ${OVF.subject === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
-      <span style="margin-left:auto" class="row"><span class="small muted">平均得分率（按 ${d.graded} 份答卷加权）</span><b style="font-size:22px;color:var(--red)">${pct(d.avg_rate)}</b></span></form>
-    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(360px,1fr))">
-      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">各班成绩</h3>${d.classes.length ? `<table><tr><th>班级</th><th class="n">学生</th><th class="n">答卷</th><th style="width:38%">平均得分率</th><th></th></tr>
+      <span style="margin-left:auto" class="row"><span class="small muted">平均得分率（按 ${d.graded} 份答卷加权）</span><b style="font-size:22px;color:var(--red)">${pct(d.avg_rate)}</b>
+        <button type="button" class="btn alt sm" id="expcsv">导出成绩汇总 CSV</button></span></form>
+    ${(d.by_division || []).length > 1 ? `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:10px">学部横向对比</h3>
+      <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))">${d.by_division.map(dv => `<div class="paper" style="padding:12px 14px">
+        <div class="row" style="margin-bottom:6px"><b>${esc(dv.division)}</b><span class="small muted" style="margin-left:auto">${dv.classes} 班 · ${dv.students} 人</span></div>
+        <div style="margin-bottom:6px">${rateBar(dv.rate)}</div>
+        <div class="small muted">答卷 ${dv.graded} 份 · 及格率 ${pct(dv.pass_rate)} · 优秀率 ${pct(dv.excellent_rate)}</div></div>`).join('')}</div></div>` : ''}
+    ${(d.by_grade || []).length > 1 ? `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">年级横向对比</h3>
+      <div class="tbl-wrap"><table><tr><th>学部 / 年级</th><th class="n">班级数</th><th class="n">学生数</th><th class="n">答卷数</th><th style="width:28%">平均得分率</th><th class="n">及格率</th><th class="n">优秀率</th></tr>
+      ${d.by_grade.map(g => `<tr><td>${g.division ? `<span class="pill">${esc(g.division)}</span> ` : ''}<b>${esc(g.grade)}</b></td><td class="n">${g.classes}</td><td class="n">${g.students}</td><td class="n">${g.graded}</td>
+        <td>${rateBar(g.rate)}</td><td class="n">${pct(g.pass_rate)}</td><td class="n">${pct(g.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
+    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr))">
+      <div class="card"><div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">各班成绩</h3>${d.archived_classes ? `<a class="small muted" href="#/classes">含 ${d.archived_classes} 个已归档/毕业班 →</a>` : ''}</div>${d.classes.length ? `<div class="tbl-wrap"><table><tr><th>班级</th><th class="n">学生</th><th class="n">答卷</th><th style="width:38%">平均得分率</th><th></th></tr>
         ${d.classes.map(c => `<tr><td>${esc(c.name)}<div class="small muted">${esc([c.division, c.grade].filter(Boolean).join(' · '))}</div></td><td class="n">${c.students}</td><td class="n">${c.graded}</td><td>${rateBar(c.rate)}</td>
-        <td class="n"><a class="btn ghost sm" href="#/class/${c.id}">查看</a></td></tr>`).join('')}</table>` : '<div class="muted">暂无管辖班级</div>'}</div>
-      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">待复核</th><th class="n">得分率</th></tr>
+        <td class="n"><a class="btn ghost sm" href="#/class/${c.id}">查看</a></td></tr>`).join('')}</table></div>` : '<div class="muted">暂无管辖班级</div>'}</div>
+      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<div class="tbl-wrap"><table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">待复核</th><th class="n">得分率</th></tr>
         ${d.recent_exams.map(e => `<tr><td><a href="#/exam/${e.id}/stats">${esc(e.title)}</a><div class="small muted">${esc(e.subject || '')} · ${fmtDate(e.created_at)}</div></td>
-          <td>${esc(e.teacher || '')}${e.teacher_status && e.teacher_status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}</td><td class="n">${e.graded}</td><td class="n">${e.review || ''}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table>` : '<div class="muted">暂无</div>'}</div></div>`;
+          <td>${esc(e.teacher || '')}${e.teacher_status && e.teacher_status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}</td><td class="n">${e.graded}</td><td class="n">${e.review || ''}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table></div>` : '<div class="muted">暂无</div>'}</div></div>`;
   const rst = $('#reset'); if (rst) rst.onclick = guard(async () => { if (!confirm('重置教师邀请码？旧码立即失效，已注册的教师不受影响。')) return; await api('/api/school/teacher-code/reset', { method: 'POST' }); toast('已重置'); renderSchool(); });
   $('#ovf').onchange = e => { OVF = { days: '', division: '', grade: '', subject: '', ...Object.fromEntries(new FormData(e.currentTarget)) }; renderSchool(); };
+  $('#expcsv').onclick = () => download('/api/school/scores.csv?' + new URLSearchParams(OVF), `${d.school.name}_成绩汇总.csv`);
 }
 
 /* ---------------------------------------------------------------- 班级管理 */
+let CLS_ARCH = '0';
 async function renderClasses() {
   const canMgr = CAN_MANAGE_CLASSES();
-  const [list, allTeachers] = await Promise.all([api('/api/school/classes'), canMgr ? api('/api/school/teachers') : Promise.resolve([])]);
+  const [list, allTeachers] = await Promise.all([api(`/api/school/classes?archived=${CLS_ARCH}`), canMgr ? api('/api/school/teachers') : Promise.resolve([])]);
   const activeTeachers = allTeachers.filter(t => t.status === 'active' && (t.role === 'teacher' || t.can_teach));
   const divChoices = CAN_MANAGE_SCHOOL() ? DIVISIONS : (ME.manage_divisions || []);
-  main.innerHTML = `<div class="head"><h1>${canMgr ? '班级管理' : '本年级班级'}</h1>${canMgr ? '<button class="btn red" id="new">＋ 新建班级</button>' : '<span class="small muted">年级负责人只读视图</span>'}</div>
-    <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>班级</th><th>学部 / 年级</th><th>班主任</th>${canMgr ? '<th>班级邀请码</th>' : ''}<th>任课教师</th><th class="n">学生</th><th class="n">已注册</th><th></th></tr>
-    ${list.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${c.division ? `<span class="pill">${esc(c.division)}</span> ` : ''}${esc(c.grade) || '<span class="muted">—</span>'}</td>
+  main.innerHTML = `<div class="head"><h1>${canMgr ? '班级管理' : '本年级班级'}</h1>
+    <div class="row" id="archtab" style="gap:4px">
+      <button type="button" class="btn ${CLS_ARCH === '0' ? '' : 'ghost'} sm" data-arch="0">在读班级</button>
+      <button type="button" class="btn ${CLS_ARCH === '1' ? '' : 'ghost'} sm" data-arch="1">已归档 / 毕业</button>
+    </div>
+    ${canMgr ? '<button class="btn alt sm" id="promote">学年升学结转</button><button class="btn red" id="new">＋ 新建班级</button>' : '<span class="small muted">年级负责人只读视图</span>'}</div>
+    <div class="card" style="padding:6px 12px">${list.length ? `<div class="tbl-wrap"><table><tr><th>班级</th><th>学部 / 年级</th><th>班主任</th>${canMgr ? '<th>班级邀请码</th>' : ''}<th>任课教师</th><th class="n">学生</th><th class="n">已注册</th><th></th></tr>
+    ${list.map(c => `<tr><td><b>${esc(c.name)}</b>${c.strict_roster ? ' <span class="pill ok" title="仅允许预导入名单内学生自助注册">仅限名单</span>' : ''}${c.archived ? ' <span class="pill">已归档</span>' : ''}</td><td>${c.division ? `<span class="pill">${esc(c.division)}</span> ` : ''}${esc(c.grade) || '<span class="muted">—</span>'}</td>
       <td>${c.head_teacher ? `<span class="pill red">班主任</span> ${esc(c.head_teacher.name)}${c.head_teacher.status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}` : '<span class="pill warn">未指定</span>'}</td>
       ${canMgr ? `<td><span class="code sm">${esc(c.invite_code)}</span> ${copyBtn(c.invite_code)} <button class="btn ghost sm" data-reset="${c.id}">重置</button></td>` : ''}
       <td class="small">${c.teachers.map(t => `${esc(t.name)}${t.is_head ? '（班主任' + (t.subject ? '·' + esc(t.subject) : '') + '）' : (t.subject ? `（${esc(t.subject)}）` : '')}${t.status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}`).join('、') || '<span class="pill warn">未分配</span>'}</td>
       <td class="n">${c.students}</td><td class="n">${c.registered}</td>
-      <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/class/${c.id}">${canMgr ? '学生与家长' : '查看名单'}</a>${canMgr ? ` <button class="btn ghost sm" data-edit="${c.id}">修改</button> <button class="btn ghost sm" data-del="${c.id}">删除</button>` : ''}</td></tr>`).join('')}</table>`
-    : '<div class="empty"><b>还没有班级</b></div>'}</div>
-    <p class="small muted">每个班级归属一个学部（小学 / 初中 / 高中）并最多指定 1 位班主任；校长管理全校，学部负责人管理本学部班级，年级负责人只读查看本年级数据。</p>`;
+      <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/class/${c.id}">${canMgr ? '学生与家长' : '查看名单'}</a>${canMgr ? ` <button class="btn ghost sm" data-edit="${c.id}">修改</button> <button class="btn ghost sm" data-arch-tog="${c.id}">${c.archived ? '恢复' : '归档'}</button> <button class="btn ghost sm" data-del="${c.id}">删除</button>` : ''}</td></tr>`).join('')}</table></div>`
+    : `<div class="empty"><b>${CLS_ARCH === '1' ? '暂无已归档或毕业班级' : '还没有班级'}</b></div>`}</div>
+    <p class="small muted">每个班级归属一个学部（小学 / 初中 / 高中）并最多指定 1 位班主任；每学年可使用「学年升学结转」一键将各年级升入下一年级并自动归档毕业年级（历史成绩完整保留）。</p>`;
+  $('#archtab').onclick = ev => { const v = ev.target.dataset.arch; if (!v) return; CLS_ARCH = v; renderClasses(); };
   if (!canMgr) return;
   const form = (c = {}, withHead = false) => `<div class="grid2"><div><label class="f">班级名称</label><input type="text" name="name" required value="${esc(c.name || '')}" placeholder="如 高三（2）班"></div>
     <div><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">按年级自动推断</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${c.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
-    <div><label class="f">年级（如 高三 / 初二）</label><input type="text" name="grade" value="${esc(c.grade || '')}" placeholder="如 高三"></div></div>${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>` : ''}`;
-  $('#new').onclick = () => modal(`<h2>新建班级</h2>${form()}`, async d => { await api('/api/school/classes', { method: 'POST', json: d }); toast('已创建'); renderClasses(); });
+    <div><label class="f">年级（如 高三 / 初二）</label><input type="text" name="grade" value="${esc(c.grade || '')}" placeholder="如 高三"></div></div>
+    <label class="small"><input type="checkbox" name="strict_roster" ${c.strict_roster ? 'checked' : ''}> 仅允许预导入名单内学生自助注册（防陌生人凭班级码冒名建档）</label>
+    ${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>` : ''}`;
+  $('#new').onclick = () => modal(`<h2>新建班级</h2>${form()}`, async (d, f) => {
+    await api('/api/school/classes', { method: 'POST', json: { ...d, strict_roster: !!f.elements.strict_roster?.checked } });
+    toast('已创建'); renderClasses();
+  });
+  $('#promote').onclick = guard(async () => {
+    const year = String(new Date().getFullYear());
+    const initDiv = CAN_MANAGE_SCHOOL() ? '' : (divChoices[0] || '');
+    const preview = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: initDiv, grad_year: year } });
+    const renderPlan = pl => pl.length ? `<div class="tbl-wrap" style="max-height:280px;overflow:auto"><table class="small"><tr><th>原班级</th><th>动作</th><th>结转后</th></tr>
+      ${pl.map(x => `<tr><td>${esc(x.old_name)} <span class="muted">${esc(x.old_grade || '未标年级')}</span></td>
+        <td>${x.action === 'promote' ? '<span class="pill ok">升入下一年级</span>' : x.action === 'archive' ? '<span class="pill warn">毕业归档</span>' : '<span class="pill">跳过</span>'}</td>
+        <td><b>${esc(x.new_name)}</b> <span class="muted">${esc(x.new_grade)}</span></td></tr>`).join('')}</table></div>` : '<div class="muted small">当前范围没有可结转的在读班级</div>';
+    const m = modal(`<h2>学年升学结转</h2>
+      <p class="small muted" style="margin:0">自动把一年级→二年级…高一→高二→高三；毕业年级（六年级/初三/高三）将冠届次并归档，学生与历史成绩全部保留。</p>
+      <div class="grid2">
+        <div><label class="f">范围学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校全部学部</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${initDiv === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
+        <div><label class="f">毕业届次年份</label><input type="text" name="grad_year" value="${esc(year)}" required></div>
+      </div>
+      <div id="pplan">${renderPlan(preview.plan)}</div>
+      <div class="small muted" id="psum">预计升学 <b>${preview.promoted}</b> 班，毕业归档 <b>${preview.archived}</b> 班，跳过 ${preview.skipped} 班。</div>`,
+      async d => {
+        const r = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: false, division: d.division, grad_year: d.grad_year } });
+        toast(`结转完成：升学 ${r.promoted} 班，毕业归档 ${r.archived} 班`);
+        renderClasses();
+      }, { wide: true });
+    const reloadPrev = guard(async () => {
+      const f = $('form', m);
+      const pv = await api('/api/school/classes/promote', { method: 'POST', json: { dry_run: true, division: f.elements.division.value, grad_year: f.elements.grad_year.value } });
+      $('#pplan', m).innerHTML = renderPlan(pv.plan);
+      $('#psum', m).innerHTML = `预计升学 <b>${pv.promoted}</b> 班，毕业归档 <b>${pv.archived}</b> 班，跳过 ${pv.skipped} 班。`;
+    });
+    $('select[name=division]', m).onchange = reloadPrev;
+    $('input[name=grad_year]', m).onchange = reloadPrev;
+  });
   main.onclick = guard(async ev => {
-    const t = ev.target, c = list.find(x => x.id === +(t.dataset.reset || t.dataset.edit || t.dataset.del));
+    const t = ev.target, c = list.find(x => x.id === +(t.dataset.reset || t.dataset.edit || t.dataset.del || t.dataset.archTog));
     if (!c) return;
     if (t.dataset.reset && confirm(`重置 ${c.name} 的班级邀请码？旧码立即失效。`)) { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { reset_code: true } }); toast('已重置'); renderClasses(); }
-    if (t.dataset.edit) modal(`<h2>修改班级</h2>${form(c, true)}`, async d => { await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, division: d.division, grade: d.grade, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null } }); toast('已保存'); renderClasses(); });
+    if (t.dataset.archTog && confirm(c.archived ? `将 ${c.name} 恢复为在读班级？` : `将 ${c.name} 归档（毕业）？历史成绩仍完整保留。`)) {
+      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { archived: !c.archived } }); toast(c.archived ? '已恢复' : '已归档'); renderClasses();
+    }
+    if (t.dataset.edit) modal(`<h2>修改班级</h2>${form(c, true)}`, async (d, f) => {
+      await api(`/api/school/classes/${c.id}`, { method: 'PATCH', json: { name: d.name, division: d.division, grade: d.grade, strict_roster: !!f.elements.strict_roster?.checked, head_teacher_id: d.head_teacher_id ? +d.head_teacher_id : null } });
+      toast('已保存'); renderClasses();
+    });
     if (t.dataset.del) {
       if (!c.students) { if (confirm(`删除空班级 ${c.name}？`)) { await api(`/api/school/classes/${c.id}`, { method: 'DELETE' }); toast('已删除'); renderClasses(); } return; }
       const others = list.filter(x => x.id !== c.id);
@@ -197,7 +256,7 @@ async function renderTeachers() {
   const active = list.filter(t => t.status === 'active' && (t.role === 'teacher' || t.can_teach));
   const isP = CAN_MANAGE_SCHOOL();
   const canEditStaff = u => isP || !(u.admin_level === 'principal' || u.admin_level === 'division_head');
-  main.innerHTML = `<div class="head"><h1>教师与负责人</h1><span class="small muted">可任命学部/年级负责人与备课组长，并给任意负责人配置兼任教师权限</span><button class="btn red" id="new">＋ 新增教师</button></div>
+  main.innerHTML = `<div class="head"><h1>教师与负责人</h1><span class="small muted">可任命学部/年级负责人与备课组长，并给任意负责人配置兼任教师权限</span><button class="btn alt sm" id="imp">批量导入教职工</button><button class="btn red" id="new">＋ 新增教师</button></div>
     <div class="card" style="padding:6px 12px">${list.length ? `<table><tr><th>姓名</th><th>登录名</th><th>校内职务</th><th>任教班级</th><th class="n">名下考试</th><th>最近登录</th><th>状态</th><th></th></tr>
     ${list.map(t => `<tr><td><b>${esc(t.name)}</b><div class="small muted">${esc(t.phone || '')}</div></td><td>${esc(t.login)}</td>
       <td class="small">${formatStaffRoles(t.staff_roles) || '<span class="pill">教师</span>'}${t.staff_roles?.length && t.can_teach ? ' <span class="pill ok">兼任教师</span>' : ''}</td>
@@ -215,6 +274,16 @@ async function renderTeachers() {
       <div><label class="f">登录名</label><input type="text" name="login" required></div><div><label class="f">初始密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div></div>
       <div><label class="f">任教班级（可稍后分配）</label>${classPicker()}</div>`,
     async d => { await api('/api/school/teachers', { method: 'POST', json: { ...d, classes: pickedClasses(d) } }); toast('已创建，请把登录名和初始密码告诉教师'); renderTeachers(); }, { wide: true });
+  $('#imp').onclick = () => modal(`<h2>批量导入教职工</h2>
+      <p class="small muted" style="margin:0">每行一位教师，格式：<code>登录名,姓名,初始密码,手机号</code>（初始密码和手机号可留空，支持从 Excel 复制粘贴）。导入后可在列表中分配班级或任命职务。</p>
+      <div><label class="f">默认初始密码（当行内省略密码时使用，至少 6 位）</label><input type="text" name="default_password" value="123456" required minlength="6"></div>
+      <div><label class="f">教职工名单</label><textarea name="text" rows="8" required placeholder="t_zhang,张伟,123456,13800001111&#10;t_li,李敏"></textarea></div>`,
+    async d => {
+      const r = await api('/api/school/teachers/import', { method: 'POST', json: d });
+      const msg = `导入完成：新增 ${r.added} 名` + (r.skipped.length ? `，跳过重名 ${r.skipped.length} 名` : '') + (r.bad.length ? `，格式错误 ${r.bad.length} 行` : '');
+      toast(msg, r.bad.length > 0 && r.added === 0);
+      renderTeachers();
+    }, { wide: true });
   main.onclick = guard(async ev => {
     const t = ev.target, tid = +(t.dataset.roles || t.dataset.assign || t.dataset.pw || t.dataset.status || t.dataset.edit || t.dataset.transfer); const u = list.find(x => x.id === tid); if (!u) return;
     if (t.dataset.roles) return staffRolesModal(u, isP, classes, renderTeachers);
@@ -256,8 +325,11 @@ async function renderUsage() {
 }
 
 function usageHTML(u) {
-  return `<div class="card" style="margin-bottom:14px">${u.rows.length ? `<table><tr><th>模型</th><th>任务</th><th class="n">调用</th><th class="n">成功率</th><th class="n">平均耗时</th><th class="n">输入 token</th><th class="n">输出 token</th><th class="n">估算费用</th></tr>
-    ${u.rows.map(r => `<tr><td>${esc(r.model_name)}</td><td>${esc(r.task)}</td><td class="n">${r.calls}</td><td class="n">${pct(r.ok_calls / r.calls)}</td><td class="n">${(r.avg_ms / 1000).toFixed(1)}s</td><td class="n">${r.tin || 0}</td><td class="n">${r.tout || 0}</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table>` : '<div class="muted small">这段时间没有调用记录（离线模式不调用模型）</div>'}
+  const taskName = { grade: '答卷批改', solve: '原卷解题' };
+  return `<div class="card" style="margin-bottom:14px">
+    ${(u.by_task || []).length ? `<div class="row" style="margin-bottom:12px">${u.by_task.map(t => `<span class="pill ink">${esc(taskName[t.task] || t.task)}：${t.calls} 次${t.cost ? ` · 约 ¥${t.cost.toFixed(2)}` : ''}</span>`).join('')}</div>` : ''}
+    ${u.rows.length ? `<div class="tbl-wrap"><table><tr><th>模型</th><th>任务</th><th class="n">调用</th><th class="n">成功率</th><th class="n">平均耗时</th><th class="n">输入 token</th><th class="n">输出 token</th><th class="n">估算费用</th></tr>
+    ${u.rows.map(r => `<tr><td>${esc(r.model_name)}</td><td>${esc(taskName[r.task] || r.task)}</td><td class="n">${r.calls}</td><td class="n">${pct(r.ok_calls / r.calls)}</td><td class="n">${(r.avg_ms / 1000).toFixed(1)}s</td><td class="n">${r.tin || 0}</td><td class="n">${r.tout || 0}</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table></div>` : '<div class="muted small">这段时间没有调用记录（离线模式不调用模型）</div>'}
     ${(u.by_school || []).length ? `<h3 style="font-size:15px;margin:14px 0 6px">按学校</h3><table>${u.by_school.map(r => `<tr><td>${esc(r.school)}</td><td class="n">${r.calls} 次</td><td class="n">${r.cost ? r.cost.toFixed(2) : '—'}</td></tr>`).join('')}</table>` : ''}
     ${u.errors.length ? `<h3 style="font-size:15px;margin:14px 0 6px">最近的错误</h3><table class="small">${u.errors.map(e => `<tr><td class="muted" style="white-space:nowrap">${new Date(e.ts * 1000).toLocaleString()}</td><td>${esc(e.model_name)}</td><td>${esc(e.task)}</td><td>${esc(e.error)}</td></tr>`).join('')}</table>` : ''}</div>`;
 }

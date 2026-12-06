@@ -162,6 +162,14 @@ async function route() {
     $('button', bar).onclick = () => { setAct(null); location.hash = '#/schools'; };
     main.prepend(bar);
   }
+  if (ME.login_alert && sessionStorage.getItem('hb_ip_ack') !== String(ME.login_alert.cur_at)) {
+    const ab = document.createElement('div'); ab.className = 'actbar';
+    ab.style.cssText = 'background:#fdf1dc;border-color:#e8c78a;color:#7a4b00';
+    ab.innerHTML = `<span><b>安全提醒</b>：您本次登录 IP（<code>${esc(ME.login_alert.cur_ip)}</code>）与上次登录 IP（<code>${esc(ME.login_alert.prev_ip)}</code>）不同。如非本人操作，请立即<a href="#/account" style="text-decoration:underline;font-weight:700">修改密码</a>。</span>
+      <button class="btn ghost sm" style="margin-left:auto">我知道了</button>`;
+    $('button', ab).onclick = () => { try { sessionStorage.setItem('hb_ip_ack', String(ME.login_alert.cur_at)); } catch { } ab.remove(); };
+    main.prepend(ab);
+  }
 }
 addEventListener('hashchange', () => ME && route());
 
