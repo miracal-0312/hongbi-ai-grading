@@ -7,12 +7,39 @@ from collections import defaultdict
 from . import db
 
 
-def exam_stats(exam_id: int) -> dict:
-    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no FROM submissions s
-                   LEFT JOIN students st ON st.id = s.student_id WHERE s.exam_id=? AND s.status='done'""", exam_id)
+def _exam_subs(exam_id: int) -> list[dict]:
+    """本场考试已批改的答卷；同一学生有多份时只取最新一份（重复上传不影响统计）。"""
+    rows = db.q("""SELECT s.id, s.total, s.max_total, s.student_id, st.name, st.student_no, st.class_id, c.name AS class_name
+                   FROM submissions s LEFT JOIN students st ON st.id = s.student_id LEFT JOIN classes c ON c.id = st.class_id
+                   WHERE s.exam_id=? AND s.status='done' ORDER BY s.id""", exam_id)
+    latest = {}
+    for r in rows:
+        if r["student_id"]:
+            latest[r["student_id"]] = r["id"]
+    return [r for r in rows if not r["student_id"] or latest[r["student_id"]] == r["id"]]
+
+
+def _summary(totals: list[float], mx: float) -> dict:
+    return {"count": len(totals), "avg": round(statistics.mean(totals), 2), "max": max(totals), "min": min(totals),
+            "pass_rate": round(sum(1 for t in totals if t >= 0.6 * mx) / len(totals), 3),
+            "excellent_rate": round(sum(1 for t in totals if t >= 0.85 * mx) / len(totals), 3)}
+
+
+def exam_stats(exam_id: int, class_id: int | None = None) -> dict:
+    all_subs = _exam_subs(exam_id)
     qs = db.q("SELECT qno, qtype, score, knowledge FROM questions WHERE exam_id=? ORDER BY sort", exam_id)
+    # 分班对比（始终基于全部答卷）
+    classes = []
+    if all_subs:
+        mx0 = float(all_subs[0]["max_total"] or sum(float(q["score"] or 0) for q in qs) or 1)
+        groups: dict = defaultdict(list)
+        for r in all_subs:
+            if r["class_id"]:
+                groups[(r["class_id"], r["class_name"] or "?")].append(float(r["total"] or 0))
+        classes = sorted(({"class_id": k[0], "name": k[1], **_summary(v, mx0)} for k, v in groups.items()), key=lambda x: x["name"])
+    subs = [r for r in all_subs if r["class_id"] == class_id] if class_id else all_subs
     if not subs:
-        return {"count": 0, "questions": [], "knowledge": [], "distribution": [], "ranking": []}
+        return {"count": 0, "questions": [], "knowledge": [], "distribution": [], "ranking": [], "classes": classes, "class_id": class_id}
     totals = [float(s["total"] or 0) for s in subs]
     mx = float(subs[0]["max_total"] or sum(float(q["score"] or 0) for q in qs) or 1)
     ids = [s["id"] for s in subs]
@@ -40,7 +67,7 @@ def exam_stats(exam_id: int) -> dict:
     bins = [0] * 10
     for t in totals:
         bins[min(9, int(t / mx * 10))] += 1
-    ranking = sorted(({"name": s["name"] or "未识别", "student_no": s["student_no"] or "", "total": s["total"], "id": s["id"]} for s in subs),
+    ranking = sorted(({"name": s["name"] or "未识别", "student_no": s["student_no"] or "", "class_name": s["class_name"] or "", "total": s["total"], "id": s["id"]} for s in subs),
                      key=lambda r: -(r["total"] or 0))
     return {
         "count": len(subs), "max_total": mx, "avg": round(statistics.mean(totals), 2), "max": max(totals), "min": min(totals),
@@ -49,7 +76,8 @@ def exam_stats(exam_id: int) -> dict:
         "questions": qrows,
         "knowledge": sorted(({"name": k, "rate": round(v[0] / v[1], 3) if v[1] else 0, "questions": sorted(v[2], key=lambda x: int(x) if x.isdigit() else 0)}
                              for k, v in kn.items()), key=lambda r: r["rate"]),
-        "ranking": ranking,
+        "ranking": ranking, "classes": classes, "class_id": class_id,
+        "excellent_rate": round(sum(1 for t in totals if t >= 0.85 * mx) / len(totals), 3),
     }
 
 

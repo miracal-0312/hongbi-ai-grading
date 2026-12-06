@@ -168,6 +168,7 @@ def make_marks(q: dict, region: dict, lines: list, res: dict, sc: dict, unanswer
         return marks
     rubric = q.get("rubric") or []
     placed = False
+    per_line: dict[int, int] = {}                                    # 同一行有多个得分点时依次往右排，避免图标重叠
     for i, st in enumerate(res.get("steps") or []):
         if i >= len(rubric) or not isinstance(st, dict):
             continue
@@ -176,7 +177,11 @@ def make_marks(q: dict, region: dict, lines: list, res: dict, sc: dict, unanswer
             ln = lines[li - 1]
             got, mx = sc["step_scores"][i] if i < len(sc["step_scores"]) else 0, float(rubric[i].get("score") or 0)
             typ = "check" if got >= mx and mx > 0 else ("half" if got > 0 else "cross")
-            marks.append(_mark(p, typ, ln[0] + ln[2] + 0.024, ln[1] + ln[3] / 2))
+            k = per_line.get(li, 0)
+            per_line[li] = k + 1
+            m = _mark(p, typ, ln[0] + ln[2] + 0.024 + k * 0.032, ln[1] + ln[3] / 2)
+            m["step"] = i                                           # 记录对应的得分点，老师改步骤分时同步改卷面
+            marks.append(m)
             placed = True
     el = int(res.get("error_line") or 0)
     if not sc["correct"] and 1 <= el <= len(lines):
@@ -276,6 +281,8 @@ def process_submission(sid: int) -> None:
         student_id, how = (sub["student_id"], "manual") if sub["student_id"] else _identify(exam, qr_student, omr_student, sub["source_name"])
         if not student_id:
             issues.append("没有识别出学生，请在复核页手动选择" + (f"（学号涂卡识别为 {omr_student}）" if omr_student else ""))
+        elif db.one("SELECT id FROM submissions WHERE exam_id=? AND student_id=? AND id!=?", exam["id"], student_id, sid):
+            issues.append("这名学生在本场考试已有另一份答卷，请核对是否重复上传（统计时只计最新的一份）")
 
         db.run("DELETE FROM items WHERE submission_id=?", sid)
         regions_by_q: dict[str, dict] = {}
@@ -351,6 +358,30 @@ def process_submission(sid: int) -> None:
     except Exception as e:  # noqa: BLE001
         log.error("submission %s failed: %s\n%s", sid, e, traceback.format_exc())
         db.update("submissions", "id=?", (sid,), status="error", status_msg=str(e))
+
+
+def _tick(got: float, mx: float) -> str:
+    return "check" if mx > 0 and got >= mx else ("half" if got > 0 else "cross")
+
+
+def retick_marks(marks: list, score: float, max_score: float, step_scores: list | None, rubric: list | None) -> list:
+    """老师改分后同步卷面批红：分数文字、✓/✗/半对图标；改为满分时去掉错误波浪线和“正确：…”提示。"""
+    full = max_score > 0 and score >= max_score
+    out = []
+    for m in marks or []:
+        m = dict(m)
+        t = m.get("type")
+        if t == "score":
+            m["text"] = f"{score:g}"
+        elif t in ("check", "half", "cross"):
+            if "step" in m and step_scores and rubric and m["step"] < len(step_scores) and m["step"] < len(rubric):
+                m["type"] = _tick(float(step_scores[m["step"]] or 0), float(rubric[m["step"]].get("score") or 0))
+            else:
+                m["type"] = _tick(score, max_score)
+        elif full and (t == "wave" or (t == "text" and str(m.get("text", "")).startswith("正确："))):
+            continue
+        out.append(m)
+    return out
 
 
 def recompute_total(sid: int) -> None:

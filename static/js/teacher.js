@@ -24,8 +24,12 @@ async function renderExams() {
       : `<div class="card empty"><b>${all.length ? '没有符合筛选条件的考试' : '还没有考试'}</b>${all.length ? '' : isT ? '点“新建考试”开始。还没有任教班级的话，先到“我的班级”用班级邀请码加入。' : '本校教师创建考试后会显示在这里。'}</div>`}`;
   if (isT) $('#new').onclick = guard(newExamModal);
   const f = $('#exf'); if (f) { f.onchange = f.onsubmit = e => { e.preventDefault?.(); EXF = Object.fromEntries(new FormData(f)); renderExams(); }; f.q.oninput = () => { clearTimeout(f._t); f._t = setTimeout(() => { EXF.q = f.q.value; renderExams().then(() => { const q = $('#exf input[name=q]'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }); }, 300); }; }
-  if (all.some(e => e.status === 'building' || e.ndone < e.nsub)) timer = setTimeout(route, 2500);
+  const busy = l => l.some(e => e.status === 'building' || e.ndone + (e.nerr || 0) < e.nsub);
+  if (busy(all)) poll(() => api('/api/exams'), l => l.map(e => [e.id, e.status, e.ndone, e.nsub, e.nreview, e.npub]), () => renderExams(), l => !busy(l));
 }
+
+const SUBJECTS = ['语文', '数学', '英语', '物理', '化学', '生物', '历史', '地理', '政治', '科学', '信息技术'];
+function subjectList() { return `<datalist id="subjlist">${SUBJECTS.map(x => `<option value="${x}">`).join('')}</datalist>`; }
 
 async function newExamModal() {
   const classes = await api('/api/teacher/classes');
@@ -34,7 +38,7 @@ async function newExamModal() {
   m.innerHTML = `<form class="card" style="display:flex;flex-direction:column;gap:12px">
     <h2>新建考试</h2>
     <div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" required placeholder="例如：高三数学 12 月月考"></div>
-    <div><label class="f">学科</label><select name="subject"><option>数学</option><option>物理</option><option>化学</option><option>生物</option></select></div></div>
+    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(classes.find(c => c.subject)?.subject || '数学')}" required>${subjectList()}</div></div>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map((c, i) => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls" value="${c.id}" ${i ? '' : 'checked'}> ${esc(c.name)}</label>`).join('')}</div></div>
     <div><label class="f">试卷类型</label><div class="kindopt">
       <label><input type="radio" name="kind" value="A" checked><b>标准答题卡</b><div class="small muted">系统生成答题卡（定位块、学号涂卡、二维码），学生在答题卡上作答。识别最准，适合正式考试。</div></label>
@@ -69,14 +73,45 @@ async function renderExam(id, tab) {
   if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
   main.innerHTML = `<div class="head"><a href="#/exams" class="btn ghost sm">← 考试</a><h1>${esc(e.title)}</h1>
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
-    ${e.can_edit ? '<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>' : '<span class="pill">只读</span>'}</div>
-    ${e.status_msg ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;${e.status === 'building' ? 'background:var(--warnsoft)' : ''}">${e.status === 'building' ? '⏳ ' : ''}${esc(e.status_msg)}</div>` : ''}
+    <span class="small muted">${esc(e.subject || '')}</span>
+    ${e.can_edit ? `<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>
+      <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span>'}</div>
+    ${e.status_msg ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;${e.status === 'building' ? 'background:var(--warnsoft)' : ''}">${e.status === 'building' ? '⏳ ' : ''}<span id="bstatus">${esc(e.status_msg)}</span></div>` : ''}
     <nav class="tabs">${tabs.map(([k, t]) => `<a href="#/exam/${id}/${k}" class="${k === tab ? 'on' : ''}">${t}</a>`).join('')}</nav>
     <section id="tab"></section>`;
   if (e.can_edit) $('#rule').value = e.rule;
   if (e.can_edit) $('#rule').onchange = guard(async ev => { await api(`/api/exams/${id}`, { method: 'PATCH', json: { rule: ev.target.value } }); toast('评分规则已更新，对之后批改的答卷生效'); });
-  if (e.status === 'building') timer = setTimeout(route, 2000);
+  if (e.can_edit) {
+    $('#editexam').onclick = guard(editExamModal);
+    $('#delexam').onclick = guard(async () => {
+      const subs = await api(`/api/exams/${id}/submissions`);
+      if (!confirm(`删除考试“${e.title}”？${subs.length ? `\n\n其中 ${subs.length} 份答卷、成绩和批改记录会一起删除，学生和家长也将看不到，无法恢复。` : ''}`)) return;
+      if (subs.length && prompt(`请输入考试名称确认删除：${e.title}`) !== e.title) return toast('名称不一致，已取消', true);
+      await api(`/api/exams/${id}`, { method: 'DELETE' }); LEAVE_GUARD = null; toast('已删除'); location.hash = '#/exams';
+    });
+  }
+  if (e.status === 'building') poll(() => api(`/api/exams/${id}`), x => [x.status, x.status_msg], x => {
+    if (x.status === 'building') { const b = $('#bstatus'); if (b) b.textContent = x.status_msg; return; }
+    if (LEAVE_GUARD && LEAVE_GUARD()) {
+      const b = $('#bstatus'); if (b) b.innerHTML = `${esc(x.status_msg)} <button class="btn sm" id="reloadexam">刷新页面查看结果</button>（你有未保存的修改，请先保存）`;
+      const r = $('#reloadexam'); if (r) r.onclick = () => { LEAVE_GUARD = null; route(); };
+    } else route();
+  }, x => x.status !== 'building');
   ({ key: tabKey, tpl: tabTpl, subs: tabSubs, stats: tabStats }[tab] || tabKey)(e);
+}
+
+async function editExamModal() {
+  const e = EXAM, classes = await api('/api/teacher/classes');
+  const cur = new Set(e.class_ids || []);
+  modal(`<h2>编辑考试</h2><div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" value="${esc(e.title)}" required></div>
+    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(e.subject || '')}" required>${subjectList()}</div></div>
+    <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
+    <div class="small muted" style="margin-top:4px">去掉某个班级后，该班学生的答卷仍然保留，但不再计入名单对照。</div></div>`,
+    async d => {
+      const class_ids = classes.filter(c => d['cls' + c.id]).map(c => c.id);
+      if (!class_ids.length) throw new Error('请至少选择一个班级');
+      await api(`/api/exams/${e.id}`, { method: 'PATCH', json: { title: d.title, subject: d.subject, class_ids } }); toast('已保存'); route();
+    });
 }
 
 function originalUploader(label) {
@@ -92,21 +127,35 @@ function bindOriginal() {
   });
 }
 
+let QS_SAVED = '[]', QOPEN = new Set();
+const qsDirty = () => JSON.stringify(QS) !== QS_SAVED;
 function tabKey(e) {
-  QS = JSON.parse(JSON.stringify(e.questions));
+  QS = JSON.parse(JSON.stringify(e.questions)); QS_SAVED = JSON.stringify(QS); QOPEN = new Set();
+  LEAVE_GUARD = qsDirty;
   const T = $('#tab');
   T.innerHTML = `<div class="card" style="margin-bottom:14px"><div class="row">
       <div style="flex:1;min-width:240px"><b>题目、标准答案与解析</b><div class="small muted">${CFG?.solve ? '上传原卷后，AI 会自动识别每道题、解出答案、生成得分点和解析。AI 的答案请老师审核后再批改。' : '当前没有配置解题模型，不能自动解题，请手动填写答案。请平台管理员在“模型与厂商”里配置后可自动生成。'}</div></div>
       ${originalUploader(e.kind === 'B' ? (e.pages.length ? '重新上传原卷' : '上传原卷') : '上传原卷让 AI 解题')}
       <button class="btn" id="save">保存</button></div></div>
     ${e.kind === 'B' && !e.pages.length ? `<div class="card empty"><b>先上传原卷</b>“在试卷上作答”需要一份空白原卷（照片或 PDF）作为模板，系统会自动切题。</div>` : ''}
-    <div id="qlist"></div>${e.kind === 'B' ? '<button class="btn ghost" id="addq">＋ 添加题目</button>' : ''}`;
+    <div id="qsync"></div><div id="qlist"></div>${e.kind === 'B' ? '<button class="btn ghost" id="addq">＋ 添加题目</button>' : ''}`;
   bindOriginal();
   drawQs();
   $('#save').onclick = guard(saveQs);
   if ($('#addq')) $('#addq').onclick = () => { const n = QS.length ? Math.max(...QS.map(q => +q.qno || 0)) + 1 : 1; QS.push({ qno: String(n), qtype: 'solve', score: 12, answer: '', rubric: [], solution: [] }); drawQs(); };
 }
+/* B 类：题目与切题区域按题号对应，不一致时提醒（否则会漏批或错位） */
+function syncWarn() {
+  const box = $('#qsync'); if (!box || EXAM.kind !== 'B') return;
+  const rq = new Set(EXAM.regions.filter(r => r.qno && r.kind !== 'name').map(r => String(r.qno)));
+  const qq = new Set(QS.map(q => String(q.qno)));
+  const noReg = [...qq].filter(x => !rq.has(x)), noQ = [...rq].filter(x => !qq.has(x));
+  box.innerHTML = noReg.length || noQ.length ? `<div class="card small" style="background:var(--warnsoft);margin-bottom:12px;padding:10px 14px">题目和切题区域对不上：
+    ${noReg.length ? `第 ${noReg.map(esc).join('、')} 题没有切题区域（学生作答不会被批改）` : ''}${noReg.length && noQ.length ? '；' : ''}${noQ.length ? `区域里的第 ${noQ.map(esc).join('、')} 题没有题目和答案` : ''}。
+    请到 <a href="#/exam/${EXAM.id}/tpl">原卷与切题</a> 调整区域，或在这里增删题目。</div>` : '';
+}
 function drawQs() {
+  $$('#qlist .qcard details').forEach(d => { const i = +d.closest('.qcard').dataset.i; d.open ? QOPEN.add(i) : QOPEN.delete(i); });
   $('#qlist').innerHTML = QS.map((q, i) => `<div class="qcard" data-i="${i}">
     <div class="top"><div><label class="f">题号</label><input type="text" data-k="qno" value="${esc(q.qno)}"></div>
       <div><label class="f">题型</label><select data-k="qtype">${Object.entries(QTYPE).map(([k, v]) => `<option value="${k}" ${q.qtype === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -115,7 +164,7 @@ function drawQs() {
       <div class="row" style="gap:6px">${q.ai_generated ? '<span class="pill warn" title="由 AI 生成，请核对">AI</span>' : ''}${EXAM.kind === 'B' ? `<button class="btn ghost sm" data-del="${i}">删除</button>` : ''}</div></div>
     <div class="two"><div><label class="f">题干</label><textarea data-k="stem" rows="2" placeholder="可留空">${esc(q.stem)}</textarea></div>
       <div><label class="f">知识点（用“、”分隔）</label><input type="text" data-k="knowledge" value="${esc(q.knowledge)}" placeholder="如 导数的应用"></div></div>
-    <details ${q.qtype === 'solve' ? 'open' : ''}><summary>标准解答、得分点与解析</summary>
+    <details ${QOPEN.has(i) || (q.qtype === 'solve' && !QOPEN.size) ? 'open' : ''}><summary>标准解答、得分点与解析</summary>
       ${q.qtype === 'solve' ? `<label class="f" style="margin-top:8px">得分点（分值之和应等于本题分值）</label><div data-rub="${i}">${(q.rubric || []).map((r, j) => `<div class="rub"><input type="text" data-rk="point" data-j="${j}" value="${esc(r.point)}" placeholder="得分点"><input type="number" step="0.5" data-rk="score" data-j="${j}" value="${esc(r.score)}"><button type="button" class="btn ghost sm" data-rdel="${j}">×</button></div>`).join('')}</div>
       <button type="button" class="btn ghost sm" data-radd="${i}">＋ 得分点</button>` : ''}
       <div class="two"><div><label class="f">标准解答（每行一步）</label><textarea data-k="solution" rows="5">${esc((q.solution || []).join('\n'))}</textarea></div>
@@ -138,6 +187,7 @@ function drawQs() {
       if (t.dataset.rdel != null) { q.rubric.splice(+t.dataset.rdel, 1); drawQs(); }
     });
   });
+  syncWarn();
 }
 async function saveQs() {
   for (const q of QS) {
@@ -148,7 +198,7 @@ async function saveQs() {
     q.solution = (q.solution || []).filter(l => String(l).trim());
   }
   await api(`/api/exams/${EXAM.id}/questions`, { method: 'PUT', json: { questions: QS } });
-  toast('已保存'); EXAM = await api(`/api/exams/${EXAM.id}`); QS = JSON.parse(JSON.stringify(EXAM.questions)); drawQs();
+  toast('已保存'); EXAM = await api(`/api/exams/${EXAM.id}`); QS = JSON.parse(JSON.stringify(EXAM.questions)); QS_SAVED = JSON.stringify(QS); drawQs();
 }
 
 /* ---------------------------------------------------------------- 模板 */
@@ -156,6 +206,8 @@ let REGS = [], selReg = -1;
 function tabTpl(e) {
   const T = $('#tab');
   REGS = JSON.parse(JSON.stringify(e.regions)); selReg = -1;
+  const regSaved = JSON.stringify(REGS);
+  if (e.kind === 'B') LEAVE_GUARD = () => JSON.stringify(REGS) !== regSaved;
   if (e.kind === 'A') {
     const L = e.layout || {};
     T.innerHTML = `<div class="split"><div id="pages"></div><div class="side card">
@@ -189,7 +241,13 @@ function tabTpl(e) {
   bindOriginal();
   drawTpl(true);
   $('#addr').onclick = () => { const n = REGS.filter(r => r.qno).length ? Math.max(...REGS.map(r => +r.qno || 0)) + 1 : 1; REGS.push({ page_no: 1, qno: String(n), kind: 'solve', bbox: [0.1, 0.1, 0.8, 0.1], extra: {} }); selReg = REGS.length - 1; drawTpl(true); };
-  $('#saver').onclick = guard(async () => { await api(`/api/exams/${e.id}/regions`, { method: 'PUT', json: { regions: REGS } }); toast('区域已保存'); });
+  $('#saver').onclick = guard(async () => {
+    await api(`/api/exams/${e.id}/regions`, { method: 'PUT', json: { regions: REGS } });
+    const qq = new Set(e.questions.map(q => String(q.qno))), rq = REGS.filter(r => r.qno && r.kind !== 'name').map(r => String(r.qno));
+    const extra = rq.filter(x => !qq.has(x)), lack = [...qq].filter(x => !rq.includes(x));
+    toast(extra.length || lack.length ? `区域已保存。注意：${lack.length ? `第 ${lack.join('、')} 题没有区域` : ''}${extra.length ? ` 第 ${extra.join('、')} 题还没有题目和答案` : ''}` : '区域已保存', !!(extra.length || lack.length));
+    route();
+  });
 }
 function drawTpl(editable) {
   const names = { student_id: '学号涂卡', name: '姓名', choice: '选择', fill: '填空', solve: '解答' };
@@ -225,32 +283,77 @@ function drawTpl(editable) {
 }
 
 /* ---------------------------------------------------------------- 答卷批改 */
+const IDENT = { qr: '二维码', omr: '学号涂卡', filename: '文件名', manual: '手动' };
+const SUBF = {};   // 每场考试的筛选条件：{ status, cls, q }
+function subMatch(s, f) {
+  if (f.cls && String(s.class_id || '') !== f.cls) return false;
+  if (f.q && !((s.name || '') + (s.student_no || '') + (s.source_name || '')).includes(f.q)) return false;
+  switch (f.status) {
+    case 'review': return s.status === 'done' && s.needs_review && !s.published;
+    case 'unknown': return s.status === 'done' && !s.student_id;
+    case 'error': return s.status === 'error';
+    case 'busy': return s.status === 'queued' || s.status === 'processing';
+    case 'unpub': return s.status === 'done' && !s.published;
+    case 'pub': return !!s.published;
+    case 'dup': return s.dup;
+    default: return true;
+  }
+}
 async function tabSubs(e) {
   const T = $('#tab');
-  const subs = await api(`/api/exams/${e.id}/submissions`);
+  const [subs, cov] = await Promise.all([api(`/api/exams/${e.id}/submissions`), api(`/api/exams/${e.id}/coverage`)]);
+  const f = SUBF[e.id] = SUBF[e.id] || { status: '', cls: '', q: '' };
   const busy = subs.some(s => s.status === 'queued' || s.status === 'processing');
   const noKey = e.questions.filter(q => !q.answer).length;
   const ro = !e.can_edit;
+  const list = subs.filter(s => subMatch(s, f));
+  const cnt = k => subs.filter(s => subMatch(s, { status: k })).length;
+  const classes = [...new Map(subs.filter(s => s.class_id).map(s => [s.class_id, s.class_name])).entries()];
+  const statusRow = s => s.status === 'done' ? '<span class="pill ok">已批改</span>'
+    : s.status === 'error' ? `<span class="pill red">失败</span> <span class="small muted">${esc(s.status_msg)}</span>`
+    : `<span class="pill warn">${s.status === 'queued' ? '排队中' : '处理中'}</span> <span class="small muted">${esc(s.status_msg)}</span>`;
   T.innerHTML = `${noKey && !ro ? `<div class="card small" style="background:var(--warnsoft);margin-bottom:12px;padding:10px 14px">还有 ${noKey} 道题没有标准答案，这些题无法批改。请先到“答案与解析”补全。</div>` : ''}
     <div class="drop" id="drop" ${ro ? 'hidden' : ''}><b style="color:var(--ink)">拖入学生答卷，或 <span class="btn red sm" style="vertical-align:middle">选择文件<input type="file" id="subs" accept="image/*,.pdf" multiple></span></b>
-      <div class="small" style="margin-top:6px">每个文件是一名学生的答卷（照片或 PDF）。一个 PDF 里有多名学生时，按每份 ${e.pages.length || 1} 页自动拆分。学生通过答卷上的二维码、学号涂卡或文件名（含姓名或学号）自动识别。</div></div>
-    <div class="row" style="margin:14px 0"><b style="margin-right:auto">共 ${subs.length} 份${busy ? '，正在批改…' : ''}</b>
-      <button class="btn alt sm" id="csv">导出成绩 CSV</button>${ro ? '' : '<button class="btn sm" id="pub">发布已复核的成绩</button>'}</div>
-    <div class="card" style="padding:6px 12px">${subs.length ? `<table><tr><th>答卷</th><th>学生</th><th>状态</th><th class="n">得分</th><th>复核</th><th>发布</th><th></th></tr>
-      ${subs.map(s => `<tr><td class="small">${esc(s.source_name)}</td>
-        <td>${s.name ? `${esc(s.name)} <span class="small muted">${esc(s.student_no)}</span>` : '<span class="pill red">未识别</span>'}${s.identify ? ` <span class="small muted">· ${{ qr: '二维码', omr: '学号涂卡', filename: '文件名', manual: '手动' }[s.identify] || ''}</span>` : ''}</td>
-        <td>${s.status === 'done' ? '<span class="pill ok">已批改</span>' : s.status === 'error' ? `<span class="pill red" title="${esc(s.status_msg)}">失败</span> <span class="small muted">${esc(s.status_msg)}</span>` : `<span class="pill warn">${s.status === 'queued' ? '排队中' : '处理中'}</span> <span class="small muted">${esc(s.status_msg)}</span>`}</td>
+      <div class="small" style="margin-top:6px">每个文件是一名学生的答卷（照片或 PDF）。一个 PDF 里有多名学生时，按每份 ${e.pages.length || 1} 页自动拆分；页数不能整除时会提示，不会乱拆。学生通过答卷上的二维码、学号涂卡或文件名（含姓名或学号）自动识别。</div>
+      <label class="small" style="display:inline-block;margin-top:6px"><input type="checkbox" id="single"> 每个文件整体算一名学生（不按页数拆分）</label></div>
+    <div class="card" style="margin:14px 0;padding:12px 16px"><div class="row" style="gap:18px">
+      <span>应交 <b>${cov.expected}</b></span><span>实交 <b>${cov.submitted}</b></span>
+      <span>缺考 <b style="color:${cov.missing.length ? 'var(--red)' : 'inherit'}">${cov.missing.length}</b></span>
+      ${cov.duplicates.length ? `<span>重复 <b style="color:var(--warn)">${cov.duplicates.length}</b> 人</span>` : ''}
+      ${cov.unidentified ? `<span>未识别学生 <b style="color:var(--red)">${cov.unidentified}</b> 份</span>` : ''}
+      ${cov.missing.length ? '<a href="javascript:void 0" id="showmiss" class="small">查看缺考名单</a>' : ''}</div>
+      <div id="misslist" hidden class="small" style="margin-top:8px">${cov.missing.map(st => `<span class="pill">${esc(st.name)} ${esc(st.student_no)}${st.class_name ? ' · ' + esc(st.class_name) : ''}</span>`).join(' ')}</div>
+      ${cov.duplicates.length ? `<div class="small muted" style="margin-top:6px">重复上传：${cov.duplicates.map(d => esc(d.student.name)).join('、')}。成绩统计只计每人最新的一份，多余的可以在下方“重复”筛选里删除。</div>` : ''}</div>
+    <div class="row" style="margin-bottom:10px;gap:8px">
+      <div class="row" id="sfilter" style="gap:4px">${[['', '全部', subs.length], ['review', '待复核', cnt('review')], ['unknown', '未识别', cnt('unknown')], ['error', '失败', cnt('error')], ['busy', '处理中', cnt('busy')], ['unpub', '未发布', cnt('unpub')], ['pub', '已发布', cnt('pub')], ['dup', '重复', cnt('dup')]]
+        .filter(([k, , n]) => !k || n).map(([k, t, n]) => `<button class="btn ${f.status === k ? '' : 'ghost'} sm" data-f="${k}">${t} ${n}</button>`).join('')}</div>
+      ${classes.length > 1 ? `<select id="fcls"><option value="">全部班级</option>${classes.map(([id, n]) => `<option value="${id}" ${f.cls === String(id) ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}
+      <input type="text" id="fq" placeholder="搜索姓名、学号、文件名" value="${esc(f.q)}" style="width:200px">
+      <span style="margin-left:auto" class="row"><button class="btn alt sm" id="csv">导出成绩 CSV</button>${ro ? '' : '<button class="btn sm" id="pub">发布全部已复核</button>'}</span></div>
+    ${ro ? '' : `<div class="row small" id="bulk" style="margin-bottom:8px;gap:8px"><label><input type="checkbox" id="selall"> 全选当前列表</label><span class="muted" id="selinfo">未选择</span>
+      <button class="btn ghost sm" data-bulk="publish">发布选中</button><button class="btn ghost sm" data-bulk="unpublish">撤回选中</button>
+      <button class="btn ghost sm" data-bulk="regrade">重新批改选中</button><button class="btn ghost sm" data-bulk="delete" style="color:var(--red)">删除选中</button>
+      ${cnt('error') ? `<button class="btn ghost sm" data-bulk="retryfail">重试全部失败（${cnt('error')}）</button>` : ''}
+      <button class="btn ghost sm" data-bulk="regradeall" title="修改了标准答案或评分规则后使用">全部重新批改</button></div>`}
+    <div class="card" style="padding:6px 12px">${list.length ? `<table><tr>${ro ? '' : '<th></th>'}<th>答卷</th><th>学生</th><th>状态</th><th class="n">得分</th><th>复核</th><th>发布</th><th></th></tr>
+      ${list.map(s => `<tr>${ro ? '' : `<td><input type="checkbox" data-sel="${s.id}"></td>`}<td class="small">${esc(s.source_name)}</td>
+        <td>${s.name ? `${esc(s.name)} <span class="small muted">${esc(s.student_no)}${s.class_name && classes.length > 1 ? ' · ' + esc(s.class_name) : ''}</span>` : '<span class="pill red">未识别</span>'}${s.identify ? ` <span class="small muted">· ${IDENT[s.identify] || ''}</span>` : ''}
+          ${s.dup ? `<span class="pill warn" title="${s.dup_old ? '同一学生有更新的答卷，这份不计入统计' : '同一学生有多份答卷，统计只计这份最新的'}">${s.dup_old ? '重复（旧）' : '重复（最新）'}</span>` : ''}</td>
+        <td>${statusRow(s)}</td>
         <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}` : ''}</td>
         <td>${s.status === 'done' ? (s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
         <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}</td>
-        <td class="n">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">查看批改</a>` : ''} ${ro ? '' : `<button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td></tr>`).join('')}</table>`
-      : '<div class="empty">还没有答卷</div>'}</div>`;
+        <td class="n" style="white-space:nowrap">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">${s.needs_review && !ro ? '复核' : '查看'}</a>` : ''}
+          ${!ro && s.status === 'error' ? `<button class="btn sm" data-retry="${s.id}">重试</button>` : ''} ${ro ? '' : `<button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td></tr>`).join('')}</table>`
+      : `<div class="empty">${subs.length ? '没有符合筛选条件的答卷' : '还没有答卷'}</div>`}</div>`;
+  const rerender = () => tabSubs(e);
   const up = guard(async files => {
     if (!files.length) return;
-    const fd = new FormData(); [...files].forEach(f => fd.append('files', f));
+    const fd = new FormData(); [...files].forEach(x => fd.append('files', x));
+    if ($('#single')?.checked) fd.append('split', 'single');
     toast(`正在上传 ${files.length} 个文件…`);
     const r = await api(`/api/exams/${e.id}/submissions`, { method: 'POST', body: fd });
-    toast(`已加入批改队列：${r.created.length} 份`); route();
+    toast(`已加入批改队列：${r.created.length} 份`); rerender();
   });
   if (!ro) $('#subs').onchange = ev => up(ev.target.files);
   const d = $('#drop');
@@ -258,94 +361,172 @@ async function tabSubs(e) {
   d.ondragleave = () => d.classList.remove('on');
   d.ondrop = ev => { ev.preventDefault(); d.classList.remove('on'); up(ev.dataTransfer.files); };
   $('#csv').onclick = () => download(`/api/exams/${e.id}/scores.csv`, `成绩_${e.title}.csv`);
-  if (!ro) $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看`); route(); });
-  T.onclick = guard(async ev => { const id = ev.target.dataset.del; if (id && confirm('删除这份答卷？')) { await api(`/api/submissions/${id}`, { method: 'DELETE' }); route(); } });
-  if (busy) timer = setTimeout(route, 2000);
+  const sm = $('#showmiss'); if (sm) sm.onclick = () => { $('#misslist').hidden = !$('#misslist').hidden; };
+  $('#sfilter').onclick = ev => { const k = ev.target.dataset.f; if (k == null) return; f.status = k; rerender(); };
+  const fc = $('#fcls'); if (fc) fc.onchange = () => { f.cls = fc.value; rerender(); };
+  $('#fq').oninput = () => { clearTimeout(T._q); T._q = setTimeout(() => { f.q = $('#fq').value.trim(); rerender().then(() => { const q = $('#fq'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }); }, 300); };
+  const sel = () => $$('[data-sel]', T).filter(x => x.checked).map(x => +x.dataset.sel);
+  const upd = () => { const n = sel().length; const el = $('#selinfo'); if (el) el.textContent = n ? `已选 ${n} 份` : '未选择'; };
+  if (!ro) {
+    $('#selall').onchange = ev => { $$('[data-sel]', T).forEach(x => x.checked = ev.target.checked); upd(); };
+    $$('[data-sel]', T).forEach(x => x.onchange = upd);
+    $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看。待复核的答卷请复核后再发布`); rerender(); });
+    $('#bulk').onclick = guard(async ev => {
+      const a = ev.target.dataset.bulk; if (!a) return;
+      const ids = sel();
+      if (['publish', 'unpublish', 'regrade', 'delete'].includes(a) && !ids.length) return toast('请先勾选答卷', true);
+      if (a === 'publish') { if (!confirm(`发布选中的 ${ids.length} 份答卷？待复核的会一并视为已复核。没有关联学生的不会发布。`)) return; const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: { ids } }); toast(`当前共发布 ${r.published} 份`); }
+      if (a === 'unpublish') { if (!confirm(`撤回选中的 ${ids.length} 份答卷？学生和家长将暂时看不到。`)) return; const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: { ids, unpublish: true } }); toast(`已撤回 ${r.unpublished} 份`); }
+      if (a === 'regrade') { if (!confirm(`重新批改选中的 ${ids.length} 份？老师改过的分数会被覆盖，已发布的会先撤回。`)) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { ids } }); toast(`已加入队列 ${r.queued} 份`); }
+      if (a === 'retryfail') { const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { scope: 'failed' } }); toast(`已重新加入队列 ${r.queued} 份`); }
+      if (a === 'regradeall') { if (!confirm('全部重新批改？适用于修改了标准答案或评分规则之后。老师改过的分数会被覆盖，已发布的会先撤回。')) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { scope: 'all' } }); toast(`已加入队列 ${r.queued} 份`); }
+      if (a === 'delete') { if (!confirm(`删除选中的 ${ids.length} 份答卷？无法恢复。`)) return; for (const i of ids) await api(`/api/submissions/${i}`, { method: 'DELETE' }); toast(`已删除 ${ids.length} 份`); }
+      rerender();
+    });
+  }
+  T.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.del && confirm('删除这份答卷？')) { await api(`/api/submissions/${t.dataset.del}`, { method: 'DELETE' }); rerender(); }
+    if (t.dataset.retry) { await api(`/api/submissions/${t.dataset.retry}/regrade`, { method: 'POST' }); toast('已重新加入批改队列'); rerender(); }
+  });
+  if (busy) poll(() => api(`/api/exams/${e.id}/submissions`), l => l.map(s => [s.id, s.status, s.status_msg]), () => {
+    const y = scrollY, checked = sel(); return rerender().then(() => { scrollTo(0, y); checked.forEach(i => { const c = $(`[data-sel="${i}"]`, T); if (c) c.checked = true; }); upd(); });
+  }, l => !l.some(s => s.status === 'queued' || s.status === 'processing'));
 }
 
 /* ---------------------------------------------------------------- 成绩分析 */
+const STATC = {};
 async function tabStats(e) {
-  const s = await api(`/api/exams/${e.id}/stats`);
+  const cid = STATC[e.id] || '';
+  const s = await api(`/api/exams/${e.id}/stats${cid ? '?class_id=' + cid : ''}`);
   const T = $('#tab');
-  if (!s.count) { T.innerHTML = '<div class="card empty"><b>还没有批改完成的答卷</b>批改后这里会显示分数分布、每题得分率和知识点薄弱项。</div>'; return; }
+  const clsBar = s.classes && s.classes.length > 1 ? `<div class="row" style="margin-bottom:12px;gap:4px" id="cbar"><button class="btn ${cid ? 'ghost' : ''} sm" data-c="">全部班级</button>${s.classes.map(c => `<button class="btn ${+cid === c.class_id ? '' : 'ghost'} sm" data-c="${c.class_id}">${esc(c.name)}</button>`).join('')}</div>` : '';
+  const bindBar = () => { const b = $('#cbar'); if (b) b.onclick = ev => { const c = ev.target.dataset.c; if (c == null) return; STATC[e.id] = c; tabStats(e); }; };
+  if (!s.count) { T.innerHTML = clsBar + '<div class="card empty"><b>还没有批改完成的答卷</b>批改后这里会显示分数分布、每题得分率和知识点薄弱项。</div>'; bindBar(); return; }
   const maxBin = Math.max(...s.distribution.map(d => d.count), 1);
-  T.innerHTML = `<div class="kpis" style="margin-bottom:14px">${[['人数', s.count], ['平均分', fmt(s.avg)], ['最高分', fmt(s.max)], ['最低分', fmt(s.min)], ['及格率', pct(s.pass_rate)], ['标准差', fmt(s.std)], ['满分', fmt(s.max_total)]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+  const cmp = s.classes && s.classes.length > 1 ? `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">分班对比</h3>
+    <table><tr><th>班级</th><th class="n">人数</th><th class="n">平均分</th><th class="n">最高分</th><th class="n">最低分</th><th class="n">及格率</th><th class="n">优秀率</th><th style="width:22%">平均得分率</th></tr>
+    ${s.classes.map(c => `<tr ${+cid === c.class_id ? 'style="background:#eef1f8"' : ''}><td>${esc(c.name)}</td><td class="n">${c.count}</td><td class="n"><b>${fmt(c.avg)}</b></td><td class="n">${fmt(c.max)}</td><td class="n">${fmt(c.min)}</td><td class="n">${pct(c.pass_rate)}</td><td class="n">${pct(c.excellent_rate)}</td>
+      <td><div class="bar ${c.avg / s.max_total >= .8 ? 'ok' : ''}"><i style="width:${c.avg / s.max_total * 100}%"></i></div></td></tr>`).join('')}</table>
+    <div class="small muted" style="margin-top:6px">及格线 60%，优秀线 85%。同一学生重复上传时只计最新一份。</div></div>` : '';
+  T.innerHTML = `${clsBar}<div class="kpis" style="margin-bottom:14px">${[['人数', s.count], ['平均分', fmt(s.avg)], ['最高分', fmt(s.max)], ['最低分', fmt(s.min)], ['及格率', pct(s.pass_rate)], ['优秀率', pct(s.excellent_rate)], ['标准差', fmt(s.std)], ['满分', fmt(s.max_total)]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+    ${cmp}
     <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));margin-bottom:14px">
       <div class="card"><h3 style="font-size:16px">分数分布（按得分率）</h3>
         <div class="distr">${s.distribution.map(d => `<div style="height:${d.count / maxBin * 100}%;opacity:${d.count ? 1 : .15}"><span>${d.count || ''}</span></div>`).join('')}</div>
         <div class="distrl">${s.distribution.map((d, i) => `<span>${i * 10}</span>`).join('')}</div></div>
-      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">知识点掌握（班级得分率，低在前）</h3>
+      <div class="card"><h3 style="font-size:16px;margin-bottom:8px">知识点掌握（得分率，低在前）</h3>
         <table>${s.knowledge.map(k => `<tr><td>${esc(k.name)} <span class="small muted">第 ${k.questions.join('、')} 题</span></td><td style="width:40%"><div class="bar ${k.rate >= .8 ? 'ok' : ''}"><i style="width:${k.rate * 100}%"></i></div></td><td class="n">${pct(k.rate)}</td></tr>`).join('')}</table></div></div>
     <div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">每题得分情况</h3>
       <table><tr><th>题号</th><th>题型</th><th>知识点</th><th class="n">分值</th><th class="n">平均分</th><th>得分率</th><th class="n">正确率</th><th>主要错误</th></tr>
       ${s.questions.map(q => `<tr><td>${esc(q.qno)}</td><td>${QTYPE[q.qtype] || ''}</td><td class="small">${esc(q.knowledge)}</td><td class="n">${fmt(q.score)}</td><td class="n">${fmt(q.avg)}</td>
         <td style="width:16%"><div class="bar ${q.rate >= .8 ? 'ok' : ''}"><i style="width:${q.rate * 100}%"></i></div></td><td class="n">${pct(q.correct_rate)}</td>
         <td class="small">${q.errors.map(([k, n]) => `${esc(k)} ×${n}`).join('，')}</td></tr>`).join('')}</table></div>
-    <div class="card"><h3 style="font-size:16px;margin-bottom:8px">成绩排名</h3><table><tr><th>#</th><th>学生</th><th class="n">得分</th><th></th></tr>
-      ${s.ranking.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)} <span class="small muted">${esc(r.student_no)}</span></td><td class="n"><b>${fmt(r.total)}</b></td><td class="n"><a class="btn ghost sm" href="#/sub/${r.id}">答卷</a></td></tr>`).join('')}</table></div>`;
+    <div class="card"><h3 style="font-size:16px;margin-bottom:8px">成绩排名</h3><table><tr><th>#</th><th>学生</th>${s.classes.length > 1 ? '<th>班级</th>' : ''}<th class="n">得分</th><th></th></tr>
+      ${s.ranking.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)} <span class="small muted">${esc(r.student_no)}</span></td>${s.classes.length > 1 ? `<td class="small">${esc(r.class_name)}</td>` : ''}<td class="n"><b>${fmt(r.total)}</b></td><td class="n"><a class="btn ghost sm" href="#/sub/${r.id}">答卷</a></td></tr>`).join('')}</table></div>`;
+  bindBar();
 }
 
 /* ---------------------------------------------------------------- 复核 */
-let SUB = null, selItem = -1;
-async function renderReview(sid) {
+let SUB = null, RV_CACHE = { exam: null, roster: null, subs: null, at: 0 };
+async function reviewContext(examId, fresh) {
+  if (fresh || !RV_CACHE.exam || RV_CACHE.exam.id !== examId || Date.now() - RV_CACHE.at > 60000) {
+    const [exam, roster, subs] = await Promise.all([api(`/api/exams/${examId}`), api(`/api/exams/${examId}/roster`), api(`/api/exams/${examId}/submissions`)]);
+    RV_CACHE = { exam, roster, subs, at: Date.now() };
+  }
+  return RV_CACHE;
+}
+async function renderReview(sid, opt = {}) {
   const p = await api(`/api/submissions/${sid}`);
-  const students = await api(`/api/exams/${p.exam.id}/roster`);
-  const exam = await api(`/api/exams/${p.exam.id}`);
-  const subs = await api(`/api/exams/${p.exam.id}/submissions`);
+  const { exam, roster: students, subs } = await reviewContext(p.exam.id, opt.fresh);
   SUB = p; const s = p.submission; const ro = !p.can_edit;
   const qmap = Object.fromEntries(p.questions.map(q => [q.qno, q]));
   const regs = {}; exam.regions.forEach(r => { if (r.qno && !regs[r.qno]) regs[r.qno] = r; });
   const done = subs.filter(x => x.status === 'done'), idx = done.findIndex(x => x.id === sid);
   const prev = done[idx - 1], next = done[idx + 1];
+  const nextRev = [...done.slice(idx + 1), ...done.slice(0, Math.max(idx, 0))].find(x => x.needs_review && !x.published && x.id !== sid);
   const marks = p.items.flatMap(i => i.marks || []);
+  const pending = p.items.filter(it => it.needs_review && !it.reviewed).length;
+  const sideY = $('.split>.side')?.scrollTop || 0, winY = scrollY, selQ = $('.item.sel')?.dataset.i;
   main.innerHTML = `<div class="head"><a href="#/exam/${p.exam.id}/subs" class="btn ghost sm">← ${esc(p.exam.title)}</a>
       <h1>${p.student ? esc(p.student.name) : '未识别学生'} 的答卷</h1>
-      ${prev ? `<a class="btn ghost sm" href="#/sub/${prev.id}">上一份</a>` : ''}${next ? `<a class="btn ghost sm" href="#/sub/${next.id}">下一份</a>` : ''}</div>
+      ${prev ? `<a class="btn ghost sm" href="#/sub/${prev.id}" title="快捷键 ←">上一份</a>` : ''}${next ? `<a class="btn ghost sm" href="#/sub/${next.id}" title="快捷键 →">下一份</a>` : ''}
+      ${nextRev && !ro ? `<a class="btn sm" href="#/sub/${nextRev.id}" title="快捷键 N">下一份待复核</a>` : ''}</div>
     <div class="split"><div id="sheets">${sheetsHTML(s.pages, marks, '')}</div>
     <div class="side">
       <div class="card" style="margin-bottom:12px"><div class="row" style="align-items:flex-start;flex-wrap:nowrap;gap:14px">
         <div class="stamp"><div><b>${fmt(s.total)}</b><span>/ ${fmt(s.max_total)}</span></div></div>
         <div style="flex:1"><label class="f">学生</label><select id="stu" ${ro ? 'disabled' : ''}><option value="">— 请选择 —</option>${students.map(x => `<option value="${x.id}" ${x.id === s.student_id ? 'selected' : ''}>${esc(x.name)}（${esc(x.student_no)}）</option>`).join('')}</select>
-          <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + ({ qr: '二维码', omr: '学号涂卡', filename: '文件名', manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
+          <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + ({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
         ${(s.issues || []).length ? `<div style="margin-top:10px;background:var(--warnsoft);border-radius:8px;padding:8px 10px" class="small">${s.issues.map(esc).join('<br>')}</div>` : ''}
+        ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（视为全部已复核）。</div>` : ''}
         <div class="row" style="margin-top:12px">
           ${ro ? `<span class="pill ${s.published ? 'ok' : ''}">${s.published ? '已发布' : '未发布'}</span>` : `<button class="btn ${s.published ? 'alt' : 'red'}" id="pubone">${s.published ? '取消发布' : '确认并发布'}</button>`}
           <button class="btn alt" id="pdf">下载批红 PDF</button>${ro ? '' : '<button class="btn ghost" id="regrade">重新批改</button>'}</div></div>
       <div id="items">${p.items.map((it, i) => {
         const q = qmap[it.qno] || {}; const rv = it.needs_review && !it.reviewed;
+        const rub = q.rubric || [], steps = it.step_scores || [];
+        const canSteps = !ro && q.qtype === 'solve' && rub.length;
         return `<div class="item ${rv ? 'rev' : ''}" data-i="${i}">
           <div class="row" style="flex-wrap:nowrap"><b style="font-size:16px">第 ${esc(it.qno)} 题</b><span class="pill">${QTYPE[q.qtype] || ''}</span>
             ${it.correct ? '<span class="pill ok">正确</span>' : it.score > 0 ? '<span class="pill warn">部分</span>' : '<span class="pill red">错误</span>'}
-            ${rv ? '<span class="pill warn">待复核</span>' : ''}${it.confidence === 'low' ? '<span class="pill red">置信度低</span>' : ''}
-            <span style="margin-left:auto" class="row"><input type="number" class="scorein" step="0.5" min="0" max="${it.max_score}" value="${it.score}" data-id="${it.id}" ${ro ? 'disabled' : ''}> <span class="small muted">/ ${fmt(it.max_score)}</span></span></div>
+            ${rv ? '<span class="pill warn">待复核</span>' : it.reviewed && it.needs_review ? '<span class="pill ok">已复核</span>' : ''}${it.confidence === 'low' ? '<span class="pill red">置信度低</span>' : ''}
+            <span style="margin-left:auto" class="row"><input type="number" class="scorein" step="0.5" min="0" max="${it.max_score}" value="${it.score}" data-id="${it.id}" ${ro || canSteps ? 'disabled' : ''} title="${canSteps ? '解答题按下方得分点给分，总分自动相加' : ''}"> <span class="small muted">/ ${fmt(it.max_score)}</span></span></div>
           ${q.qtype !== 'solve' || it.student_answer ? `<div class="cmp"><div><b>正确答案</b>${esc(q.answer || '—')}</div><div class="${it.correct ? '' : 'bad'}"><b>学生答案</b>${esc(it.student_answer || '（空）')}</div></div>` : ''}
-          ${it.feedback ? `<div class="small">${esc(it.feedback)}</div>` : ''}
+          ${rub.length ? `<div class="steps small">${rub.map((r, j) => `<div class="row" style="flex-wrap:nowrap;gap:6px;margin-top:4px"><span style="flex:1">${esc(r.point || `得分点 ${j + 1}`)}</span>
+              ${canSteps ? `<input type="number" class="stepin" step="0.5" min="0" max="${r.score}" value="${steps[j] ?? ''}" data-id="${it.id}" data-j="${j}" style="width:70px;min-height:30px;padding:2px 6px">` : `<b>${fmt(steps[j])}</b>`}<span class="muted">/ ${fmt(r.score)}</span></div>`).join('')}</div>` : ''}
+          <div class="fb" data-id="${it.id}">${it.feedback ? `<div class="small" style="margin-top:4px">${esc(it.feedback)}</div>` : ''}</div>
           ${it.error_location ? `<div class="small muted">出错位置：${esc(it.error_location)}</div>` : ''}
-          ${(it.step_scores || []).length ? `<div class="small muted" style="margin-top:4px">${(q.rubric || []).map((r, j) => `${esc(r.point)}：${fmt(it.step_scores[j])}/${fmt(r.score)}`).join('；')}</div>` : ''}
+          ${ro ? '' : `<div class="row small" style="margin-top:6px;gap:6px">${rv ? `<button class="btn sm" data-ok="${it.id}">确认</button>` : ''}<button class="btn ghost sm" data-fb="${it.id}">${it.feedback ? '改评语' : '写评语'}</button></div>`}
           ${it.recognized ? `<details class="small" style="margin-top:4px"><summary class="muted">识别到的作答</summary><pre style="white-space:pre-wrap;margin:4px 0;font:inherit">${esc(it.recognized)}</pre></details>` : ''}
         </div>`;
       }).join('')}</div></div></div>`;
   attachMarks($('#sheets'), marks);
-  $('#items').onclick = ev => {
-    if (ev.target.classList.contains('scorein')) return;
-    const el = ev.target.closest('.item'); if (!el) return;
-    $$('.item').forEach(x => x.classList.toggle('sel', x === el));
-    const it = p.items[+el.dataset.i], r = regs[it.qno];
-    if (r) highlight($('#sheets'), r.page_no, r.bbox);
-  };
-  $('#items').onchange = guard(async ev => {
-    const t = ev.target; if (!t.classList.contains('scorein')) return;
-    await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.id, score: +t.value }] } });
-    toast('分数已修改'); renderReview(sid);
+  const side = $('.split>.side'); if (side) side.scrollTop = sideY; if (opt.keep) scrollTo(0, winY);
+  const select = el => { $$('.item').forEach(x => x.classList.toggle('sel', x === el)); const it = p.items[+el.dataset.i], r = regs[it.qno]; if (r) highlight($('#sheets'), r.page_no, r.bbox); };
+  if (selQ != null && opt.keep) { const el = $(`.item[data-i="${selQ}"]`); if (el) select(el); }
+  $('#items').onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.ok) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.ok }] } }); toast('已确认'); return renderReview(sid, { keep: true }); }
+    if (t.dataset.fb) {
+      const it = p.items.find(x => x.id === +t.dataset.fb);
+      return modal(`<h2>第 ${esc(it.qno)} 题评语</h2><textarea name="feedback" rows="4" placeholder="学生和家长在试卷解析里能看到">${esc(it.feedback || '')}</textarea>`,
+        async v => { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: it.id, feedback: v.feedback }] } }); toast('评语已保存'); renderReview(sid, { keep: true }); });
+    }
+    if (t.matches('input,button,textarea,summary')) return;
+    const el = t.closest('.item'); if (el) select(el);
   });
-  if (ro) { $('#pdf').onclick = () => download(withToken(`/api/submissions/${sid}/marked.pdf`), `批红_${p.student?.name || sid}.pdf`); return; }
-  $('#stu').onchange = guard(async ev => { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { student_id: +ev.target.value || null } }); toast('已更新学生'); renderReview(sid); });
+  $('#items').onchange = guard(async ev => {
+    const t = ev.target;
+    if (t.classList.contains('scorein')) {
+      await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.id, score: +t.value }] } });
+      toast('分数已修改，卷面批红已同步'); return renderReview(sid, { keep: true });
+    }
+    if (t.classList.contains('stepin')) {
+      const vals = $$(`.stepin[data-id="${t.dataset.id}"]`).map(x => +x.value || 0);
+      await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.id, step_scores: vals }] } });
+      toast('步骤分已修改，总分和卷面批红已同步'); return renderReview(sid, { keep: true });
+    }
+  });
+  document.onkeydown = ev => {
+    if (!location.hash.startsWith('#/sub/') || ev.target.matches('input,textarea,select')) return;
+    if (ev.key === 'ArrowLeft' && prev) location.hash = `#/sub/${prev.id}`;
+    if (ev.key === 'ArrowRight' && next) location.hash = `#/sub/${next.id}`;
+    if ((ev.key === 'n' || ev.key === 'N') && nextRev && !ro) location.hash = `#/sub/${nextRev.id}`;
+  };
+  $('#pdf').onclick = () => download(`/api/submissions/${sid}/marked.pdf`, `批红_${p.student?.name || sid}.pdf`);
+  if (ro) return;
+  $('#stu').onchange = guard(async ev => {
+    const r = await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { student_id: +ev.target.value || null } });
+    toast(r.duplicates ? '已更新学生。注意：这名学生在本场考试已有另一份答卷，统计只计最新一份' : '已更新学生', !!r.duplicates);
+    renderReview(sid, { keep: true, fresh: true });
+  });
   $('#pubone').onclick = guard(async () => {
     await api(`/api/submissions/${sid}`, { method: 'PATCH', json: s.published ? { published: false } : { review_all: true, published: true } });
-    toast(s.published ? '已取消发布' : '已确认并发布，学生端可以查看'); renderReview(sid);
+    toast(s.published ? '已取消发布' : '已确认并发布，学生端可以查看');
+    if (!s.published && nextRev) { RV_CACHE.at = 0; location.hash = `#/sub/${nextRev.id}`; } else renderReview(sid, { keep: true, fresh: true });
   });
-  $('#pdf').onclick = () => download(withToken(`/api/submissions/${sid}/marked.pdf`), `批红_${p.student?.name || sid}.pdf`);
-  $('#regrade').onclick = guard(async () => { if (!confirm('重新批改会覆盖老师修改过的分数，确定吗？')) return; await api(`/api/submissions/${sid}/regrade`, { method: 'POST' }); toast('已加入批改队列'); location.hash = `#/exam/${p.exam.id}/subs`; });
+  $('#regrade').onclick = guard(async () => { if (!confirm('重新批改会覆盖老师修改过的分数和评语，确定吗？')) return; await api(`/api/submissions/${sid}/regrade`, { method: 'POST' }); toast('已加入批改队列'); location.hash = `#/exam/${p.exam.id}/subs`; });
 }
 
 
@@ -369,13 +550,15 @@ async function renderClass(id, refresh) {
   const d = await api(`/api/classes/${id}`);
   const c = d.class, isT = ME.role === 'teacher';
   main.innerHTML = `<div class="head"><a href="#/${isT ? 'myclasses' : 'classes'}" class="btn ghost sm">← 班级</a><h1>${esc(c.name)}</h1>
-    <span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}</div>
+    <span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}
+    ${isT ? '<button class="btn ghost sm" id="leave" style="margin-left:auto">退出这个班级</button>' : ''}</div>
     <div class="split narrow"><div class="card" style="padding:6px 12px">
       ${d.students.length ? `<table><tr><th>学号</th><th>姓名</th><th>账号</th><th>家长绑定码</th><th class="n">家长</th><th class="n">已批改</th><th></th></tr>
       ${d.students.map(s => `<tr><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
         <td>${s.registered ? `<span class="pill ok">已注册</span> <span class="small muted">${esc(s.login || '')}</span>` : '<span class="pill">未注册</span>'}</td>
         <td><span class="code sm">${esc(s.bind_code)}</span> <button class="btn ghost sm" data-reset="${s.id}" title="重置后旧绑定码失效，已绑定的家长不受影响">重置</button></td>
-        <td class="n">${s.parents}</td><td class="n">${s.exams}</td><td class="n"><a class="btn ghost sm" href="#/student/${s.id}">学情档案</a></td></tr>`).join('')}</table>`
+        <td class="n">${s.parents}</td><td class="n">${s.exams}</td><td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/student/${s.id}">学情档案</a>
+          ${isT ? `<button class="btn ghost sm" data-ren="${s.id}">改名</button>${!s.registered && !s.exams ? ` <button class="btn ghost sm" data-rm="${s.id}">移出</button>` : ''}` : ''}</td></tr>`).join('')}</table>`
       : '<div class="empty">还没有学生。在右侧导入名单，或把班级邀请码发给学生自助注册。</div>'}</div>
     <div class="side card"><h3 style="font-size:16px;margin-bottom:6px">导入学生名单</h3>
       <p class="small muted">每行一名：学号,姓名（可以从 Excel 复制）。学生之后用班级邀请码加学号、姓名注册，会自动认领名单里的记录。</p>
@@ -391,7 +574,14 @@ async function renderClass(id, refresh) {
     if (r.conflicts.length) return importConflicts(r, text, url, isT, refresh);
     refresh();
   });
-  main.onclick = guard(async ev => { const sid = ev.target.dataset.reset; if (!sid || !confirm('重置这名学生的家长绑定码？')) return; await api(`/api/students/${sid}/bind-code/reset`, { method: 'POST' }); toast('已重置'); refresh(); });
+  const lv = $('#leave'); if (lv) lv.onclick = guard(async () => { if (!confirm(`退出 ${c.name}？退出后你不能再查看这个班的学生，也不能给这个班新建考试；已建的考试不受影响。`)) return; await api(`/api/teacher/classes/${id}/leave`, { method: 'POST' }); toast('已退出'); location.hash = '#/myclasses'; });
+  main.onclick = guard(async ev => {
+    const t = ev.target, st = d.students.find(x => x.id === +(t.dataset.ren || t.dataset.rm || t.dataset.reset));
+    if (t.dataset.reset) { if (!confirm('重置这名学生的家长绑定码？')) return; await api(`/api/students/${t.dataset.reset}/bind-code/reset`, { method: 'POST' }); toast('已重置'); return refresh(); }
+    if (t.dataset.ren && st) return modal(`<h2>修改姓名</h2><div class="small muted">学号 ${esc(st.student_no)}。学号和转班请联系学校管理员。</div><div><label class="f">姓名</label><input type="text" name="name" value="${esc(st.name)}" required></div>`,
+      async v => { await api(`/api/classes/${id}/students/${st.id}`, { method: 'PATCH', json: v }); toast('已修改'); refresh(); });
+    if (t.dataset.rm && st && confirm(`把 ${st.name}（${st.student_no}）移出本班？只适用于误导入、还没注册也没有答卷的学生。`)) { await api(`/api/classes/${id}/students/${st.id}`, { method: 'DELETE' }); toast('已移出'); refresh(); }
+  });
 }
 
 /* 导入名单时，学号已属于其他班级的学生不会被自动转走：列出来让操作人核对 */

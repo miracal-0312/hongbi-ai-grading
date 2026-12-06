@@ -26,6 +26,47 @@ async def my_classes(request: Request):
 
 
 @auth.require("teacher")
+async def leave_class(request: Request):
+    u = me(request)
+    cid = pint(request)
+    if not db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"]):
+        raise LookupError("你没有任教这个班级")
+    db.run("DELETE FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"])
+    return ok()
+
+
+@auth.require("teacher", "admin")
+async def class_student_patch(request: Request):
+    """教师修改任教班级学生的姓名（学号、转班仍由学校管理员处理）。"""
+    c = auth.check_class(me(request), pint(request))
+    st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
+    if not st:
+        raise LookupError("学生不在这个班级")
+    b = await body(request)
+    name = str(b.get("name", "")).strip()[:30]
+    if not name:
+        raise ValueError("请填写姓名")
+    db.update("students", "id=?", (st["id"],), name=name)
+    if st["user_id"]:
+        db.update("users", "id=?", (st["user_id"],), name=name)
+    return ok()
+
+
+@auth.require("teacher", "admin")
+async def class_student_remove(request: Request):
+    """移出误导入的学生：只允许还没注册账号、也没有答卷的学生；其余情况请学校管理员处理。"""
+    c = auth.check_class(me(request), pint(request))
+    st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
+    if not st:
+        raise LookupError("学生不在这个班级")
+    if st["user_id"] or db.one("SELECT id FROM submissions WHERE student_id=?", st["id"]):
+        raise ValueError(f"{st['name']} 已注册账号或已有答卷，不能直接移出，请联系学校管理员转班或处理")
+    db.run("DELETE FROM parent_links WHERE student_id=?", st["id"])
+    db.run("DELETE FROM students WHERE id=?", st["id"])
+    return ok()
+
+
+@auth.require("teacher")
 async def join_class(request: Request):
     u = me(request)
     b = await body(request)
@@ -81,6 +122,7 @@ async def exams_list(request: Request):
                     (SELECT COUNT(*) FROM questions q WHERE q.exam_id=e.id) AS nq,
                     (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub,
                     (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='done') AS ndone,
+                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='error') AS nerr,
                     (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.needs_review=1 AND s.status='done') AS nreview,
                     (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.published=1) AS npub
                     FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE {where} ORDER BY e.id DESC""", *args)
@@ -195,6 +237,8 @@ async def sheet_pdf(request: Request):
     def build():
         pages = []
         if request.query_params.get("students"):
+            if not exam_students(e):
+                raise ValueError("参加考试的班级里还没有学生名单，无法生成每人一份的答题卡。请先导入名单，或下载空白答题卡")
             for st in exam_students(e):
                 pages += SH.render_pages(lay, e["id"], student=st)
         return SH.pages_to_pdf(pages or SH.render_pages(lay, e["id"]))
@@ -217,9 +261,21 @@ async def submissions_upload(request: Request):
         raise ValueError("请先准备模板（答题卡类自动生成；试卷作答类需要先上传原卷）")
     npages = len(exam["pages"])
     created = []
-    for name, data in await save_uploads(request):
+    uploads = await save_uploads(request)
+    single = (await request.form()).get("split") == "single"      # 老师确认“整个文件就是一名学生”
+    plan = []
+    for name, data in uploads:
         rels = await run_in_threadpool(store_pages, data, name)
-        groups = [rels[i:i + npages] for i in range(0, len(rels), npages)] if len(rels) > npages and len(rels) % npages == 0 else [rels]
+        n = len(rels)
+        if single or n <= npages:
+            groups = [rels]
+        elif n % npages == 0:
+            groups = [rels[i:i + npages] for i in range(0, n, npages)]
+        else:
+            raise ValueError(f"“{name}”共 {n} 页，本场考试每份答卷 {npages} 页，不能整除，可能多扫或漏扫了页。"
+                             f"请检查后重新上传；如果这个文件确实是同一名学生的答卷，请选择“整个文件算一份”再上传")
+        plan.append((name, groups))
+    for name, groups in plan:
         for gi, g in enumerate(groups):
             sid = db.insert("submissions", exam_id=e["id"], source_name=name if len(groups) == 1 else f"{name}#{gi + 1}", raw=g, created_at=db.now())
             worker.enqueue(pipeline.process_submission, sid)
@@ -230,9 +286,38 @@ async def submissions_upload(request: Request):
 @auth.require("teacher", "admin")
 async def submissions_list(request: Request):
     e = auth.check_exam(me(request), pint(request))
-    return ok(db.q("""SELECT s.id, s.source_name, s.status, s.status_msg, s.total, s.max_total, s.needs_review, s.published,
-                      s.identify, s.issues, s.student_id, st.name, st.student_no FROM submissions s
-                      LEFT JOIN students st ON st.id=s.student_id WHERE s.exam_id=? ORDER BY s.id""", e["id"]))
+    rows = db.q("""SELECT s.id, s.source_name, s.status, s.status_msg, s.total, s.max_total, s.needs_review, s.published,
+                   s.identify, s.issues, s.student_id, s.created_at, st.name, st.student_no, st.class_id, c.name AS class_name
+                   FROM submissions s LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
+                   WHERE s.exam_id=? ORDER BY s.id""", e["id"])
+    latest = {}
+    for r in rows:
+        if r["student_id"]:
+            latest[r["student_id"]] = r["id"]
+    counts: dict = {}
+    for r in rows:
+        if r["student_id"]:
+            counts[r["student_id"]] = counts.get(r["student_id"], 0) + 1
+    for r in rows:
+        r["dup"] = counts.get(r["student_id"], 0) > 1
+        r["dup_old"] = r["dup"] and latest[r["student_id"]] != r["id"]      # 重复答卷中较早的一份（统计不计入）
+    return ok(rows)
+
+
+@auth.require("teacher", "admin")
+async def exam_coverage(request: Request):
+    """应交 / 实交 / 缺考 / 重复：按本场考试适用班级的名单对照。"""
+    e = auth.check_exam(me(request), pint(request))
+    roster = exam_students(e)
+    subs = db.q("SELECT id, student_id FROM submissions WHERE exam_id=? AND student_id IS NOT NULL ORDER BY id", e["id"])
+    got: dict = {}
+    for x in subs:
+        got.setdefault(x["student_id"], []).append(x["id"])
+    missing = [st for st in roster if st["id"] not in got]
+    dups = [{"student": next((st for st in roster if st["id"] == k), {"id": k, "name": "?"}), "ids": v} for k, v in got.items() if len(v) > 1]
+    unknown = db.one("SELECT COUNT(*) AS n FROM submissions WHERE exam_id=? AND student_id IS NULL AND status='done'", e["id"])["n"]
+    return ok({"expected": len(roster), "submitted": len([k for k in got if any(st["id"] == k for st in roster)]),
+               "missing": missing, "duplicates": dups, "unidentified": unknown})
 
 
 def submission_payload(sid: int, for_family: bool = False) -> dict:
@@ -268,22 +353,39 @@ async def submission_patch(request: Request):
         raise LookupError("答卷不存在")
     e = auth.check_exam(u, sub["exam_id"], write=True)
     b = await body(request)
+    warn = {}
     if "student_id" in b:
         stid = b["student_id"] or None
         if stid and stid not in {s["id"] for s in exam_students(e)}:
             raise ValueError("这名学生不在本场考试的班级里")
         db.update("submissions", "id=?", (sid,), student_id=stid, identify="manual")
+        if stid:
+            others = [r["id"] for r in db.q("SELECT id FROM submissions WHERE exam_id=? AND student_id=? AND id!=?", e["id"], stid, sid)]
+            if others:
+                warn["duplicates"] = others
+    qrub = {q["qno"]: q.get("rubric") or [] for q in db.q("SELECT qno, rubric FROM questions WHERE exam_id=?", e["id"])}
     for it in b.get("items") or []:
         row = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", it.get("id"), sid)
         if not row:
             continue
-        fields = {"reviewed": 1}
+        mx = float(row["max_score"] or 0)
+        fields = {"reviewed": 1}                                  # 任何修改（包括单纯“确认”）都视为已复核
+        steps = None
+        if isinstance(it.get("step_scores"), list):
+            rub = qrub.get(row["qno"]) or []
+            if len(it["step_scores"]) != len(rub):
+                raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
+            steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(it["step_scores"], rub)]
+            fields["step_scores"] = steps
+            it["score"] = sum(steps)
         if "score" in it:
-            sc = max(0.0, min(float(row["max_score"] or 0), float(it["score"])))
-            fields.update(score=sc, correct=int(sc >= float(row["max_score"] or 0) > 0),
-                          marks=[dict(m, text=f"{sc:g}") if m["type"] == "score" else m for m in (row["marks"] or [])])
+            sc = max(0.0, min(mx, float(it["score"])))
+            if steps is None and row["step_scores"] and abs(sc - float(row["score"] or 0)) > 1e-9:
+                fields["step_scores"] = []                        # 只改了总分：旧的分步得分已不再成立
+            fields.update(score=sc, correct=int(mx > 0 and sc >= mx),
+                          marks=pipeline.retick_marks(row["marks"], sc, mx, steps, qrub.get(row["qno"])))
         if "feedback" in it:
-            fields["feedback"] = str(it["feedback"])
+            fields["feedback"] = str(it["feedback"])[:2000]
         db.update("items", "id=?", (row["id"],), **fields)
     if b.get("review_all"):
         db.run("UPDATE items SET reviewed=1 WHERE submission_id=?", sid)
@@ -292,7 +394,7 @@ async def submission_patch(request: Request):
         if b["published"] and not db.one("SELECT student_id FROM submissions WHERE id=?", sid)["student_id"]:
             raise ValueError("请先为这份答卷选择学生，再发布")
         db.update("submissions", "id=?", (sid,), published=int(bool(b["published"])))
-    return ok()
+    return ok({"ok": True, **warn})
 
 
 @auth.require("teacher")
@@ -319,11 +421,40 @@ async def submission_delete(request: Request):
 
 @auth.require("teacher")
 async def exam_publish(request: Request):
+    """批量发布（ids 为空时发布全部已复核答卷）或撤回（unpublish=true）。"""
     e = auth.check_exam(me(request), pint(request), write=True)
     b = await body(request)
-    cond = "" if b.get("include_review") else " AND needs_review=0"
-    db.run(f"UPDATE submissions SET published=1 WHERE exam_id=? AND status='done' AND student_id IS NOT NULL{cond}", e["id"])
+    ids = [int(i) for i in (b.get("ids") or [])]
+    idcond, idargs = (f" AND id IN ({','.join('?' * len(ids))})", ids) if ids else ("", [])
+    if b.get("unpublish"):
+        n = db.one(f"SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1{idcond}", e["id"], *idargs)["c"]
+        db.run(f"UPDATE submissions SET published=0 WHERE exam_id=?{idcond}", e["id"], *idargs)
+        return ok({"unpublished": n, "published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
+    cond = "" if (b.get("include_review") or ids) else " AND needs_review=0"
+    if ids:   # 选中发布即视为老师已复核
+        db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({','.join('?' * len(ids))}) AND submission_id IN (SELECT id FROM submissions WHERE exam_id=?)", *ids, e["id"])
+        for i in ids:
+            pipeline.recompute_total(i)
+    db.run(f"UPDATE submissions SET published=1 WHERE exam_id=? AND status='done' AND student_id IS NOT NULL{cond}{idcond}", e["id"], *idargs)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
+
+
+@auth.require("teacher")
+async def exam_regrade(request: Request):
+    """批量重新批改：ids 指定的答卷，或 scope=failed（全部失败的）/ all（全部）。会覆盖老师改过的分数。"""
+    e = auth.check_exam(me(request), pint(request), write=True)
+    b = await body(request)
+    if b.get("ids"):
+        ids = [int(i) for i in b["ids"]]
+        rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND id IN ({','.join('?' * len(ids))}) AND status IN ('done','error')", e["id"], *ids)
+    elif b.get("scope") == "all":
+        rows = db.q("SELECT id FROM submissions WHERE exam_id=? AND status IN ('done','error')", e["id"])
+    else:
+        rows = db.q("SELECT id FROM submissions WHERE exam_id=? AND status='error'", e["id"])
+    for r in rows:
+        db.update("submissions", "id=?", (r["id"],), status="queued", status_msg="重新批改排队中", published=0)
+        worker.enqueue(pipeline.process_submission, r["id"])
+    return ok({"queued": len(rows)})
 
 
 @auth.require("teacher", "admin", "student", "parent")
@@ -339,7 +470,8 @@ async def submission_pdf(request: Request):
 
 @auth.require("teacher", "admin")
 async def exam_stats(request: Request):
-    return ok(stats.exam_stats(auth.check_exam(me(request), pint(request))["id"]))
+    cid = request.query_params.get("class_id")
+    return ok(stats.exam_stats(auth.check_exam(me(request), pint(request))["id"], int(cid) if cid else None))
 
 
 @auth.require("teacher", "admin")
@@ -361,6 +493,9 @@ async def exam_csv(request: Request):
 
 routes = [
     Route("/api/teacher/classes", my_classes), Route("/api/teacher/classes/join", join_class, methods=["POST"]),
+    Route("/api/teacher/classes/{id:int}/leave", leave_class, methods=["POST"]),
+    Route("/api/classes/{id:int}/students/{sid:int}", class_student_patch, methods=["PATCH"]),
+    Route("/api/classes/{id:int}/students/{sid:int}", class_student_remove, methods=["DELETE"]),
     Route("/api/classes/{id:int}", class_detail),
     Route("/api/classes/{id:int}/students/import", class_import, methods=["POST"]),
     Route("/api/students/{id:int}/bind-code/reset", reset_bind_code, methods=["POST"]),
@@ -376,6 +511,8 @@ routes = [
     Route("/api/exams/{id:int}/submissions", submissions_list),
     Route("/api/exams/{id:int}/submissions", submissions_upload, methods=["POST"]),
     Route("/api/exams/{id:int}/publish", exam_publish, methods=["POST"]),
+    Route("/api/exams/{id:int}/regrade", exam_regrade, methods=["POST"]),
+    Route("/api/exams/{id:int}/coverage", exam_coverage),
     Route("/api/exams/{id:int}/stats", exam_stats), Route("/api/exams/{id:int}/scores.csv", exam_csv),
     Route("/api/submissions/{id:int}", submission_get), Route("/api/submissions/{id:int}", submission_patch, methods=["PATCH"]),
     Route("/api/submissions/{id:int}", submission_delete, methods=["DELETE"]),

@@ -43,7 +43,7 @@ async function renderPaper(sid, focus, back, who) {
         ${q.knowledge ? `<div class="row">${q.knowledge.split(/[、，,]/).filter(Boolean).map(k => `<span class="pill">${esc(k)}</span>`).join('')}</div>` : ''}
       </div></details>`; }).join('')}</div></div>`;
   attachMarks($('#sheets'), marks);
-  $('#pdf').onclick = () => download(withToken(`/api/submissions/${sid}/marked.pdf`), `${p.exam.title}.pdf`);
+  $('#pdf').onclick = () => download(`/api/submissions/${sid}/marked.pdf`, `${p.exam.title}.pdf`);
   if (focus) { const el = $(`details[data-q="${CSS.escape(focus)}"]`); el && el.scrollIntoView({ block: 'start' }); }
 }
 

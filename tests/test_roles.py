@@ -405,3 +405,144 @@ def test_security_patches_transfer_import_sync_and_login_ratelimit(srv, world):
     for _ in range(10):
         assert call(srv, "POST", "/api/auth/login", {"login": "ratelimit_user", "password": "wrong"})[0] == 401
     assert call(srv, "POST", "/api/auth/login", {"login": "ratelimit_user", "password": "wrong"})[0] == 429
+
+# ---------------------------------------------------------------- 教师端
+def _subs(srv, tok, eid):
+    return call(srv, "GET", f"/api/exams/{eid}/submissions", None, tok)[1]
+
+
+def _multipart(srv, tok, path, files, fields=None):
+    import uuid
+    bd = uuid.uuid4().hex
+    chunks = []
+    for k, v in (fields or {}).items():
+        chunks.append(f'--{bd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    for name, data in files:
+        chunks.append(f'--{bd}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\nContent-Type: application/pdf\r\n\r\n'.encode() + data + b"\r\n")
+    chunks.append(f"--{bd}--\r\n".encode())
+    req = urllib.request.Request(srv + path, data=b"".join(chunks), method="POST",
+                                 headers={"Authorization": "Bearer " + tok, "Content-Type": f"multipart/form-data; boundary={bd}"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _pdf(n):
+    import io
+    from PIL import Image
+    pages = [Image.new("RGB", (400, 560), "white") for _ in range(n)]
+    buf = io.BytesIO()
+    pages[0].save(buf, "PDF", save_all=True, append_images=pages[1:])
+    return buf.getvalue()
+
+
+def test_review_step_scores_feedback_and_marks(srv, world):
+    T = world["T"]
+    eb = [e for e in world["exams"] if e["kind"] == "B"][0]
+    sub = [s for s in _subs(srv, T, eb["id"]) if s["status"] == "done"][0]
+    p = call(srv, "GET", f"/api/submissions/{sub['id']}", None, T)[1]
+    qmap = {q["qno"]: q for q in p["questions"]}
+    it = next(i for i in p["items"] if qmap[i["qno"]]["qtype"] == "solve" and qmap[i["qno"]].get("rubric"))
+    rub = qmap[it["qno"]]["rubric"]
+    steps = [0] * len(rub)
+    r = call(srv, "PATCH", f"/api/submissions/{sub['id']}", {"items": [{"id": it["id"], "step_scores": steps, "feedback": "第一步就错了"}]}, T)
+    assert r[0] == 200, r
+    p2 = call(srv, "GET", f"/api/submissions/{sub['id']}", None, T)[1]
+    it2 = next(i for i in p2["items"] if i["id"] == it["id"])
+    assert it2["score"] == 0 and it2["feedback"] == "第一步就错了" and it2["reviewed"]
+    assert not any(m["type"] == "check" for m in it2["marks"])                 # 卷面不再有对勾
+    assert any(m["type"] == "score" and m["text"] == "0" for m in it2["marks"])
+    full = [r_["score"] for r_ in rub]
+    call(srv, "PATCH", f"/api/submissions/{sub['id']}", {"items": [{"id": it["id"], "step_scores": full}]}, T)
+    it3 = next(i for i in call(srv, "GET", f"/api/submissions/{sub['id']}", None, T)[1]["items"] if i["id"] == it["id"])
+    assert it3["correct"] and not any(m["type"] in ("cross", "half", "wave") for m in it3["marks"])
+    assert call(srv, "PATCH", f"/api/submissions/{sub['id']}", {"items": [{"id": it["id"], "step_scores": [1]}]}, T)[0] in (200, 400)
+    # 家长视角能看到评语
+    assert call(srv, "PATCH", f"/api/submissions/{sub['id']}", {"items": [{"id": it["id"], "feedback": "很好"}]}, world["T2"])[0] == 403
+
+
+def test_duplicates_coverage_and_stats_dedupe(srv, world):
+    T = world["T"]
+    ea = [e for e in world["exams"] if e["kind"] == "A"][0]
+    subs = [s for s in _subs(srv, T, ea["id"]) if s["status"] == "done" and s["student_id"]]
+    a, b = subs[0], subs[1]
+    before = call(srv, "GET", f"/api/exams/{ea['id']}/stats", None, T)[1]["count"]
+    r = call(srv, "PATCH", f"/api/submissions/{b['id']}", {"student_id": a["student_id"]}, T)[1]
+    assert r.get("duplicates") == [a["id"]]
+    cov = call(srv, "GET", f"/api/exams/{ea['id']}/coverage", None, T)[1]
+    assert cov["duplicates"] and cov["expected"] >= cov["submitted"]
+    assert any(m["id"] == b["student_id"] for m in cov["missing"])
+    flags = {s["id"]: s for s in _subs(srv, T, ea["id"])}
+    assert flags[a["id"]]["dup"] and flags[a["id"]]["dup_old"] and not flags[b["id"]]["dup_old"]
+    assert call(srv, "GET", f"/api/exams/{ea['id']}/stats", None, T)[1]["count"] == before - 1   # 重复的只计一份
+    call(srv, "PATCH", f"/api/submissions/{b['id']}", {"student_id": b["student_id"]}, T)        # 还原
+
+
+def test_batch_publish_unpublish_and_retry(srv, world):
+    T = world["T"]
+    ea = [e for e in world["exams"] if e["kind"] == "A"][0]
+    ids = [s["id"] for s in _subs(srv, T, ea["id"]) if s["status"] == "done"][:2]
+    r = call(srv, "POST", f"/api/exams/{ea['id']}/publish", {"ids": ids, "unpublish": True}, T)[1]
+    assert r["unpublished"] >= 1
+    assert all(not s["published"] for s in _subs(srv, T, ea["id"]) if s["id"] in ids)
+    call(srv, "POST", f"/api/exams/{ea['id']}/publish", {"ids": ids}, T)
+    assert all(s["published"] for s in _subs(srv, T, ea["id"]) if s["id"] in ids and s["student_id"])
+    assert call(srv, "POST", f"/api/exams/{ea['id']}/regrade", {"scope": "failed"}, T)[1]["queued"] == 0
+    assert call(srv, "POST", f"/api/exams/{ea['id']}/regrade", {"scope": "all"}, world["T2"])[0] == 403
+
+
+def test_exam_edit_split_and_sheet_checks(srv, world):
+    T = world["T"]
+    cls = call(srv, "GET", "/api/teacher/classes", None, T)[1][0]
+    s, d = call(srv, "POST", "/api/exams", {"title": "拆页测试", "subject": "信息技术", "kind": "A", "class_ids": [cls["id"]],
+                                          "layout": {"choice": 4, "multi": 0, "fill": 0, "solve": [230, 230, 230]}}, T)
+    assert s == 200
+    eid = d["id"]
+    e = call(srv, "GET", f"/api/exams/{eid}", None, T)[1]
+    assert e["subject"] == "信息技术"
+    n = len(e["pages"])
+    assert n >= 2
+    s, d = _multipart(srv, T, f"/api/exams/{eid}/submissions", [("多扫一页.pdf", _pdf(n * 2 + 1))])
+    assert s == 400 and "不能整除" in d["detail"]
+    s, d = _multipart(srv, T, f"/api/exams/{eid}/submissions", [("整份.pdf", _pdf(n + 1))], {"split": "single"})
+    assert s == 200 and len(d["created"]) == 1
+    s, d = _multipart(srv, T, f"/api/exams/{eid}/submissions", [("两人.pdf", _pdf(n * 2))])
+    assert s == 200 and len(d["created"]) == 2
+    assert call(srv, "PATCH", f"/api/exams/{eid}", {"title": "拆页测试（改）"}, T)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{eid}", None, T)[1]["title"] == "拆页测试（改）"
+    assert call(srv, "DELETE", f"/api/exams/{eid}", None, T)[0] == 200
+
+
+def test_teacher_class_maintenance(srv, world):
+    A = world["A"]
+    s, d = call(srv, "POST", "/api/school/teachers", {"login": "t_cls", "password": "123456", "name": "孙老师"}, A)
+    TT = call(srv, "POST", "/api/auth/login", {"login": "t_cls", "password": "123456"})[1]["token"]
+    cid = _cls(srv, A, "教师维护班")
+    code = [c for c in call(srv, "GET", "/api/school/classes", None, A)[1] if c["id"] == cid][0]["invite_code"]
+    call(srv, "POST", "/api/teacher/classes/join", {"code": code, "subject": "数学"}, TT)
+    call(srv, "POST", f"/api/classes/{cid}/students/import", {"text": "206601,误导入"}, TT)
+    st = [x for x in call(srv, "GET", f"/api/classes/{cid}", None, TT)[1]["students"] if x["student_no"] == "206601"][0]
+    assert call(srv, "PATCH", f"/api/classes/{cid}/students/{st['id']}", {"name": "改名后"}, TT)[0] == 200
+    assert call(srv, "DELETE", f"/api/classes/{cid}/students/{st['id']}", None, TT)[0] == 200
+    # 无名单时下载“每人一份”答题卡给出明确提示
+    s, d = call(srv, "POST", "/api/exams", {"title": "空班考试", "kind": "A", "class_ids": [cid]}, TT)
+    req = urllib.request.Request(srv + f"/api/exams/{d['id']}/sheet.pdf?students=1", headers={"Authorization": "Bearer " + TT})
+    try:
+        urllib.request.urlopen(req)
+        assert False, "应该报错"
+    except urllib.error.HTTPError as e:
+        assert e.code == 400 and "名单" in json.loads(e.read())["detail"]
+    assert call(srv, "POST", f"/api/teacher/classes/{cid}/leave", None, TT)[0] == 200
+    assert call(srv, "GET", f"/api/classes/{cid}", None, TT)[0] == 403
+
+
+def test_exam_stats_per_class(srv, world):
+    T = world["T"]
+    ea = [e for e in world["exams"] if e["kind"] == "A"][0]
+    s = call(srv, "GET", f"/api/exams/{ea['id']}/stats", None, T)[1]
+    assert "classes" in s and s["classes"] and "excellent_rate" in s
+    cid = s["classes"][0]["class_id"]
+    s2 = call(srv, "GET", f"/api/exams/{ea['id']}/stats?class_id={cid}", None, T)[1]
+    assert s2["class_id"] == cid and s2["count"] <= s["count"]

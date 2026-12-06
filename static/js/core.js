@@ -74,10 +74,33 @@ function drawNav(active) {
     <div class="who"><b>${esc(ME.name)}</b>${esc(ME.school_name || ROLE_NAME[ME.role])}${ME.class_name ? ' · ' + esc(ME.class_name) : ''}</div>`;
 }
 
+/* 页面有未保存的修改时，离开前提示。页面在 render 里设置 LEAVE_GUARD = () => 是否有未保存修改 */
+let LEAVE_GUARD = null, CUR_HASH = location.hash;
+addEventListener('beforeunload', e => { if (LEAVE_GUARD && LEAVE_GUARD()) { e.preventDefault(); e.returnValue = ''; } });
+/* 后台轮询：只在数据变化时调用 onChange，不整页重绘；stop(d) 为真时停止 */
+function poll(fetcher, sig, onChange, stop, ms = 2500) {
+  let last = null;
+  const myRoute = location.hash;
+  const tick = async () => {
+    if (location.hash !== myRoute) return;
+    let d; try { d = await fetcher(); } catch { timer = setTimeout(tick, ms * 2); return; }
+    if (location.hash !== myRoute) return;
+    const s = JSON.stringify(sig(d));
+    if (last !== null && s !== last) await onChange(d);
+    last = s;
+    if (!stop(d)) timer = setTimeout(tick, ms);
+  };
+  timer = setTimeout(tick, ms);
+}
+
 const ROUTES = {};  // 各身份模块注册：ROUTES[name] = { roles: [...], render: async (params) => {} }
 function register(name, roles, render, navKey) { ROUTES[name] = { roles, render, navKey: navKey || name }; }
 
 async function route() {
+  if (LEAVE_GUARD && location.hash !== CUR_HASH && LEAVE_GUARD()) {
+    if (!confirm('当前页面有未保存的修改，离开后会丢失。确定离开吗？')) { history.replaceState(null, '', CUR_HASH || '#/'); return; }
+  }
+  LEAVE_GUARD = null; CUR_HASH = location.hash;
   clearTimeout(timer);
   main.onclick = null;
   const parts = (location.hash.replace(/^#\/?/, '').split('?')[0] || DEFAULT[ME.role]).split('/');
