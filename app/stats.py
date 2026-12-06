@@ -4,7 +4,7 @@ from __future__ import annotations
 import statistics
 from collections import defaultdict
 
-from . import db
+from . import campus, db
 
 
 def _exam_subs(exam_id: int) -> list[dict]:
@@ -90,19 +90,29 @@ def exam_stats(exam_id: int, class_id: int | None = None, allowed_class_ids: lis
                              for k, v in kn.items()), key=lambda r: r["rate"]),
         "ranking": ranking, "classes": classes, "class_id": class_id,
         "excellent_rate": round(sum(1 for t in totals if t >= 0.85 * mx) / len(totals), 3),
+        "score_bands": campus.score_bands(totals, mx),
+        "warnings": campus.exam_early_warnings(exam_id, subs, mx),
     }
 
 
-def student_profile(student_id: int, published_only: bool = False, subjects: set[str] | None = None, owner_id: int | None = None) -> dict:
-    st = db.one("""SELECT s.id, s.name, s.student_no, s.class_id, c.name AS class_name, sc.name AS school_name FROM students s
+def student_profile(student_id: int, published_only: bool = False, subjects: set[str] | None = None,
+                    owner_id: int | None = None, term_id: int | None = None) -> dict:
+    st = db.one("""SELECT s.id, s.name, s.student_no, s.class_id, s.school_id, COALESCE(s.enroll_status,'active') AS enroll_status,
+                   c.name AS class_name, sc.name AS school_name FROM students s
                    LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN schools sc ON sc.id=s.school_id WHERE s.id=?""", student_id)
     if not st:
         return {}
-    cond = " AND s.published=1" if published_only else ""
+    conds = ["s.student_id=?", "s.status='done'"]
+    args: list = [student_id]
+    if published_only:
+        conds.append("s.published=1")
+    if term_id:
+        conds.append("e.term_id=?")
+        args.append(term_id)
     raw_subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.student_read_at,
                         s.parent_ack_at, s.parent_ack_by, s.parent_ack_note, s.created_at,
-                        e.title, e.subject, e.owner_id FROM submissions s
-                        JOIN exams e ON e.id = s.exam_id WHERE s.student_id=? AND s.status='done'{cond} ORDER BY s.id""", student_id)
+                        e.title, e.subject, e.owner_id, e.term_id, e.group_id FROM submissions s
+                        JOIN exams e ON e.id = s.exam_id WHERE {' AND '.join(conds)} ORDER BY s.id""", *args)
     # 同一场考试若有重复答卷，只取最新一份
     latest_by_exam: dict[int, int] = {}
     for s in raw_subs:
@@ -152,6 +162,7 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
         cavg, crank = _class_avg_and_rank(s["exam_id"], st.get("class_id"), s["total"], published_only=published_only)
         exams_out.append({
             "submission_id": s["id"], "exam_id": s["exam_id"], "title": s["title"], "subject": s["subject"] or "",
+            "term_id": s.get("term_id"), "group_id": s.get("group_id"),
             "total": s["total"], "max_total": s["max_total"], "published": s["published"], "created_at": s["created_at"],
             "class_avg": cavg, "rank": crank,
             "student_read_at": s.get("student_read_at") or 0,

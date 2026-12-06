@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, db, sysconf
+from .. import auth, campus, db, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -135,9 +135,12 @@ def _check_division_value(div: str, cap: dict) -> str:
 
 # ---------------------------------------------------------------- 概览
 def _filters(request: Request, alias_exam: str = "e") -> tuple[str, list]:
-    """概览筛选：时间范围（天）、学科。"""
+    """概览筛选：学期、时间范围（天）、学科。"""
     p = request.query_params
     conds, args = [], []
+    if p.get("term_id"):
+        conds.append(f"{alias_exam}.term_id=?")
+        args.append(int(p["term_id"]))
     days = int(p.get("days") or 0)
     if days > 0:
         conds.append(f"{alias_exam}.created_at>=?")
@@ -301,6 +304,8 @@ async def overview(request: Request):
         "divisions": [r["division"] for r in db.q(f"SELECT DISTINCT c.division FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND COALESCE(c.division,'')!='' ORDER BY c.division", sid, *cargs)],
         "grades": [r["grade"] for r in db.q(f"SELECT DISTINCT c.grade FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND c.grade!='' ORDER BY c.grade", sid, *cargs)],
         "subjects": [r["subject"] for r in db.q("SELECT DISTINCT subject FROM exams WHERE school_id=? AND subject!='' ORDER BY subject", sid)],
+        "terms": campus.list_terms(sid),
+        "policy": campus.school_policy(sid),
     })
 
 
@@ -574,9 +579,12 @@ async def classes_promote(request: Request):
                           reason=f"promote:{pid}")
                 if item["action"] == "archive":
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"], archived=1)
+                    db.run("UPDATE students SET enroll_status='graduated' WHERE class_id=? AND COALESCE(enroll_status,'active')='active'", item["id"])
                     archived += 1
                 else:
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"])
+                    for st_row in db.q("SELECT id, student_no FROM students WHERE class_id=?", item["id"]):
+                        campus.record_class_history(st_row["id"], sid, item["id"], st_row["student_no"], f"升学至 {target_name}")
                     promoted += 1
             snap = {str(i["id"]): {"before": before[i["id"]],
                                    "after": {"name": i["new_name"], "grade": i["new_grade"], "archived": 1 if i["action"] == "archive" else before[i["id"]]["archived"]}}
@@ -690,11 +698,15 @@ async def students_list(request: Request):
         conds.append("s.user_id IS NULL")
     if p.get("status") == "disabled":
         conds.append("u.status='disabled'")
+    if p.get("enroll_status") in campus.ENROLL_STATUSES:
+        conds.append("COALESCE(s.enroll_status,'active')=?")
+        args.append(p["enroll_status"])
     where = " AND ".join(conds)
     size, page = 50, max(1, int(p.get("page") or 1))
     total = db.one(f"SELECT COUNT(*) AS n FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE {where}", *args)["n"]
     rows = db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name, c.division, c.strict_roster, s.bind_code,
                    CASE WHEN s.user_id IS NULL THEN s.activation_code ELSE '' END AS activation_code, s.user_id,
+                   COALESCE(s.enroll_status,'active') AS enroll_status,
                    u.login, u.status AS account_status,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=s.user_id) AS last_login,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id) AS exams
@@ -727,7 +739,9 @@ async def students_create(request: Request):
         raise ValueError(f"学号 {no} 已经存在")
     stid = db.insert("students", school_id=c["school_id"], class_id=c["id"], student_no=no, name=name,
                      bind_code=auth.new_code(8, "students", "bind_code"),
-                     activation_code=auth.new_code(6, "students", "activation_code"))
+                     activation_code=auth.new_code(6, "students", "activation_code"),
+                     enroll_status="active")
+    campus.record_class_history(stid, c["school_id"], c["id"], no, "入学建档")
     sysconf.audit(request, "student_create", f"{name}（{no}）", c["name"])
     return ok({"id": stid})
 
@@ -738,11 +752,16 @@ async def student_patch(request: Request):
     st = _own_student(request, pint(request), manage=True)
     b = await body(request)
     fields, notes = {}, []
+    moved_cls = None
     if b.get("class_id"):
         c = _own_class(request, b["class_id"], manage=True)
         if c["id"] != st["class_id"]:
             fields["class_id"] = c["id"]
+            moved_cls = c
             notes.append(f"转入 {c['name']}")
+    if b.get("enroll_status") in campus.ENROLL_STATUSES and b["enroll_status"] != (st.get("enroll_status") or "active"):
+        fields["enroll_status"] = b["enroll_status"]
+        notes.append(f"学籍状态改为 {campus.ENROLL_STATUSES[b['enroll_status']]}")
     if str(b.get("name", "")).strip() and b["name"].strip() != st["name"]:
         fields["name"] = b["name"].strip()[:30]
         notes.append(f"姓名改为 {fields['name']}")
@@ -760,6 +779,8 @@ async def student_patch(request: Request):
         notes.append("重置注册激活码")
     with db.tx():
         db.update("students", "id=?", (st["id"],), **fields)
+        if moved_cls:
+            campus.record_class_history(st["id"], st["school_id"], moved_cls["id"], fields.get("student_no", st["student_no"]), f"转班至 {moved_cls['name']}")
         if st["user_id"]:
             if "name" in fields:
                 db.update("users", "id=?", (st["user_id"],), name=fields["name"])

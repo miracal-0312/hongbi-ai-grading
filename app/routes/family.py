@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, stats, sysconf
+from .. import auth, campus, db, stats, sysconf
 from .common import body, me, ok, pint
 
 MAX_PARENTS_PER_STUDENT = 6
@@ -21,9 +21,12 @@ async def student_home(request: Request):
     sid = auth.student_id_of(u["id"])
     if not sid:
         raise LookupError("没有找到你的学生档案，请联系老师")
-    prof = stats.student_profile(sid, published_only=True)
+    term_id = int(request.query_params["term_id"]) if request.query_params.get("term_id") else None
+    prof = stats.student_profile(sid, published_only=True, term_id=term_id)
+    campus.apply_family_policy(prof, u["school_id"])
     st = db.one("SELECT bind_code FROM students WHERE id=?", sid)
     prof["bind_code"] = st["bind_code"]
+    prof["terms"] = campus.list_terms(u["school_id"]) if u.get("school_id") else []
     parents = db.q("""SELECT u.name, u.phone, p.relation, p.created_at FROM parent_links p JOIN users u ON u.id=p.parent_id
                       WHERE p.student_id=? ORDER BY p.created_at""", sid)
     for p in parents:
@@ -147,6 +150,13 @@ async def parent_ack_submission(request: Request):
     now = db.now()
     by = f"{u['name']}（{rel}）"
     db.update("submissions", "id=?", (sub["id"],), parent_ack_at=now, parent_ack_by=by, parent_ack_note=note)
+    ex = db.one("SELECT id, title, owner_id, school_id FROM exams WHERE id=?", sub["exam_id"])
+    st = db.one("SELECT name FROM students WHERE id=?", sub["student_id"])
+    if ex and ex.get("owner_id"):
+        campus.notify(
+            ex["owner_id"], "parent_ack", f"家长已阅签字：{(st or {}).get('name', '')} · {ex['title']}",
+            f"{by} 已查阅并签字{'：' + note if note else ''}", f"#/sub/{sub['id']}", ex.get("school_id"),
+        )
     return ok({"parent_ack_at": now, "parent_ack_by": by, "parent_ack_note": note})
 
 

@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, db, pipeline, stats, sysconf, worker
+from .. import auth, campus, db, pipeline, stats, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -174,10 +174,13 @@ async def student_profile(request: Request):
     u = me(request)
     st = auth.check_student(u, pint(request))
     scope = auth.student_profile_scope(u, st)
+    term_id = int(request.query_params["term_id"]) if request.query_params.get("term_id") else None
     prof = stats.student_profile(st["id"], published_only=scope["published_only"],
-                                 subjects=scope["subjects"], owner_id=scope["owner_id"])
+                                 subjects=scope["subjects"], owner_id=scope["owner_id"], term_id=term_id)
     prof["is_head"] = scope["is_head"]
     prof["scope_label"] = scope.get("scope_label", "")
+    if u["role"] in ("student", "parent"):
+        campus.apply_family_policy(prof, st["school_id"])
     return ok(prof)
 
 
@@ -185,7 +188,17 @@ async def student_profile(request: Request):
 @auth.require("teacher", "admin")
 async def exams_list(request: Request):
     u = me(request)
-    rows = db.q("""SELECT e.id, e.school_id, e.title, e.subject, e.kind, e.rule, e.status, e.status_msg, e.created_at, e.class_ids, e.owner_id,
+    p = request.query_params
+    conds, args = ["e.school_id=?"], [u["school_id"]]
+    if p.get("term_id"):
+        conds.append("e.term_id=?")
+        args.append(int(p["term_id"]))
+    if p.get("group_id"):
+        conds.append("e.group_id=?")
+        args.append(int(p["group_id"]))
+    rows = db.q(f"""SELECT e.id, e.school_id, e.title, e.subject, e.kind, e.rule, e.status, e.status_msg, e.created_at, e.class_ids, e.owner_id,
+                   e.term_id, e.group_id, COALESCE(e.blind_review,0) AS blind_review,
+                   COALESCE(t.name,'') AS term_name, COALESCE(g.title,'') AS group_title,
                    u.name AS owner_name,
                    (SELECT COUNT(*) FROM questions q WHERE q.exam_id=e.id) AS nq,
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id) AS nsub,
@@ -193,7 +206,10 @@ async def exams_list(request: Request):
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.status='error') AS nerr,
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.needs_review=1 AND s.status='done') AS nreview,
                    (SELECT COUNT(*) FROM submissions s WHERE s.exam_id=e.id AND s.published=1) AS npub
-                   FROM exams e LEFT JOIN users u ON u.id=e.owner_id WHERE e.school_id=? ORDER BY e.id DESC""", u["school_id"])
+                   FROM exams e LEFT JOIN users u ON u.id=e.owner_id
+                   LEFT JOIN terms t ON t.id=e.term_id
+                   LEFT JOIN exam_groups g ON g.id=e.group_id
+                   WHERE {' AND '.join(conds)} ORDER BY e.id DESC""", *args)
     names = {c["id"]: c["name"] for c in db.q("SELECT id, name FROM classes WHERE school_id=?", u["school_id"])}
     out = []
     for r in rows:
@@ -203,6 +219,7 @@ async def exams_list(request: Request):
         # 升学结转改过名的班级，按考试时间显示当时的班名
         r["class_names"] = [db.class_name_at(c, r.get("created_at") or 0, names.get(c, "已删除的班级"))
                             for c in (r["class_ids"] or []) if allowed is None or c in allowed]
+        r["is_grader"] = campus.is_exam_grader(u, r)
         out.append(r)
     return ok(out)
 
@@ -218,7 +235,14 @@ async def exams_create(request: Request):
     cids = [int(c) for c in b.get("class_ids") or [] if int(c) in mine]
     if not cids:
         raise ValueError("请至少选择一个任教班级（没有班级时，先在“我的班级”里用班级邀请码加入）")
+    term_id = int(b["term_id"]) if b.get("term_id") else campus.current_term_id(u["school_id"])
+    if term_id and not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", term_id, u["school_id"]):
+        raise ValueError("所选学期不存在")
+    group_id = int(b["group_id"]) if b.get("group_id") else None
+    if group_id and not db.one("SELECT id FROM exam_groups WHERE id=? AND school_id=?", group_id, u["school_id"]):
+        raise ValueError("所选统考批次不存在")
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
+                    term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
                     title=str(b.get("title") or "").strip() or "未命名考试", subject=str(b.get("subject") or "数学"), kind=kind,
                     rule=b.get("rule") if b.get("rule") in ("answer_first", "steps") else "answer_first", created_at=db.now())
     if kind == "A":
@@ -232,6 +256,8 @@ async def exam_get(request: Request):
     e = auth.check_exam(u, pint(request))
     out = pipeline.load_exam(e["id"])
     out["can_edit"] = (not u.get("acting_super")) and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
+    out["is_grader"] = campus.is_exam_grader(u, e)
+    out["can_grade"] = out["can_edit"] or out["is_grader"]
     return ok(out)
 
 
@@ -243,6 +269,18 @@ async def exam_patch(request: Request):
     fields = {k: b[k] for k in ("title", "subject") if k in b}
     if b.get("rule") in ("answer_first", "steps"):
         fields["rule"] = b["rule"]
+    if "blind_review" in b:
+        fields["blind_review"] = 1 if b["blind_review"] else 0
+    if "term_id" in b:
+        tid = int(b["term_id"]) if b["term_id"] else None
+        if tid and not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", tid, u["school_id"]):
+            raise ValueError("所选学期不存在")
+        fields["term_id"] = tid
+    if "group_id" in b:
+        gid = int(b["group_id"]) if b["group_id"] else None
+        if gid and not db.one("SELECT id FROM exam_groups WHERE id=? AND school_id=?", gid, u["school_id"]):
+            raise ValueError("所选统考批次不存在")
+        fields["group_id"] = gid
     if isinstance(b.get("class_ids"), list):
         mine = set(auth.teacher_class_ids(u["id"]))
         cids = [int(c) for c in b["class_ids"] if int(c) in mine]
@@ -282,7 +320,8 @@ async def exam_delete(request: Request):
         if sub_ids:
             marks = ",".join("?" * len(sub_ids))
             db.run(f"DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id IN ({marks}))", *sub_ids)
-        for t, col in (("items", "submission_id IN (SELECT id FROM submissions WHERE exam_id=?)"), ("submissions", "exam_id=?"),
+        for t, col in (("regrade_requests", "exam_id=?"), ("exam_graders", "exam_id=?"),
+                       ("items", "submission_id IN (SELECT id FROM submissions WHERE exam_id=?)"), ("submissions", "exam_id=?"),
                        ("questions", "exam_id=?"), ("regions", "exam_id=?"), ("template_pages", "exam_id=?"), ("exams", "id=?")):
             db.run(f"DELETE FROM {t} WHERE {col}", e["id"])
     db.cleanup_files(files)
@@ -501,6 +540,10 @@ async def submission_get(request: Request):
         db.update("submissions", "id=?", (sub["id"],), student_read_at=db.now())
     p = submission_payload(sub["id"], for_family=u["role"] in ("student", "parent"))
     p["can_edit"] = (not u.get("acting_super")) and p["exam"]["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
+    if u["role"] in ("student", "parent"):
+        e_row = db.one("SELECT school_id FROM exams WHERE id=?", sub["exam_id"])
+        p["policy"] = campus.school_policy(e_row["school_id"] if e_row else None)
+        p["appeals"] = db.q("SELECT id, item_id, qno, reason, status, reply, created_at, handled_at FROM regrade_requests WHERE submission_id=? ORDER BY id DESC", sub["id"])
     return ok(p)
 
 
@@ -553,8 +596,32 @@ async def submission_patch(request: Request):
     if "published" in b:
         if b["published"] and not db.one("SELECT student_id FROM submissions WHERE id=?", sid)["student_id"]:
             raise ValueError("请先为这份答卷选择学生，再发布")
-        db.update("submissions", "id=?", (sid,), published=int(bool(b["published"])))
+        was_pub = bool(sub.get("published"))
+        now_pub = int(bool(b["published"]))
+        db.update("submissions", "id=?", (sid,), published=now_pub)
+        if now_pub and not was_pub:
+            _notify_published(e, [sid])
     return ok({"ok": True, **warn})
+
+
+def _notify_published(exam: dict, sub_ids: list[int]) -> None:
+    if not sub_ids:
+        return
+    marks = ",".join("?" * len(sub_ids))
+    rows = db.q(
+        f"""SELECT s.id, s.student_id, st.user_id, st.name
+            FROM submissions s JOIN students st ON st.id=s.student_id
+            WHERE s.id IN ({marks}) AND s.published=1""",
+        *sub_ids,
+    )
+    for r in rows:
+        if r.get("user_id"):
+            campus.notify(r["user_id"], "score_pub", f"新成绩已发布：{exam['title']}",
+                          "点击查看批改后的试卷与逐题解析。", f"#/paper/{r['id']}", exam.get("school_id"))
+        pids = [p["parent_id"] for p in db.q("SELECT parent_id FROM parent_links WHERE student_id=?", r["student_id"])]
+        if pids:
+            campus.notify(pids, "score_pub", f"{r['name']} 新成绩已发布：{exam['title']}",
+                          "点击查看试卷解析并签字确认。", f"#/kpaper/{r['student_id']}/{r['id']}", exam.get("school_id"))
 
 
 @auth.require("teacher")
@@ -607,7 +674,15 @@ async def exam_publish(request: Request):
             db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks})", *valid_ids)
             for i in valid_ids:
                 pipeline.recompute_total(i)
+    newly_pub = [
+        r["id"] for r in db.q(
+            f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
+            e["id"], *idargs,
+        )
+    ]
     db.run(f"UPDATE submissions SET published=1 WHERE exam_id=? AND status='done' AND student_id IS NOT NULL{cond}{idcond}", e["id"], *idargs)
+    if newly_pub:
+        _notify_published(e, newly_pub)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
 
 

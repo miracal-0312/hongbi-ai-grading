@@ -59,3 +59,110 @@ def submission_pdf(sid: int) -> bytes:
     buf = io.BytesIO()
     pages[0].save(buf, "PDF", save_all=True, append_images=pages[1:], resolution=200)
     return buf.getvalue()
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
+    out: list[str] = []
+    for para in str(text or "").splitlines() or [""]:
+        cur = ""
+        for ch in para:
+            test = cur + ch
+            if draw.textlength(test, font=font) > max_w and cur:
+                out.append(cur)
+                cur = ch
+            else:
+                cur = test
+        out.append(cur)
+    return out
+
+
+def wrong_book_pdf(title: str, subtitle: str, wrong_items: list[dict], with_answer: bool = False) -> bytes:
+    """将错题列表排版为 A4 可打印错题本 PDF（支持空白重做版与含答案解析版）。"""
+    W, H = 1654, 2339  # A4 @ 200 DPI
+    margin = 110
+    content_w = W - margin * 2
+    f_title = _font(44)
+    f_sub = _font(26)
+    f_head = _font(28)
+    f_body = _font(25)
+    f_small = _font(22)
+
+    pages: list[Image.Image] = []
+
+    def new_page(first: bool = False):
+        im = Image.new("RGB", (W, H), (255, 255, 255))
+        d = ImageDraw.Draw(im)
+        y = margin
+        if first:
+            d.text((margin, y), title, font=f_title, fill=(28, 32, 36))
+            y += 62
+            d.text((margin, y), subtitle, font=f_sub, fill=(100, 108, 115))
+            y += 42
+            d.line([(margin, y), (W - margin, y)], fill=(214, 40, 30), width=4)
+            y += 32
+        else:
+            d.text((margin, y - 40), f"{title}（续）", font=f_small, fill=(120, 126, 132))
+            d.line([(margin, y - 6), (W - margin, y - 6)], fill=(220, 224, 228), width=2)
+            y += 18
+        pages.append(im)
+        return im, d, y
+
+    im, d, y = new_page(first=True)
+
+    for idx, w in enumerate(wrong_items, start=1):
+        meta = f"{idx}. [{w.get('subject') or '综合'}] {w.get('exam') or ''} · 第 {w.get('qno')} 题（原得分 {w.get('score')}/{w.get('max_score')}）"
+        stem_lines = _wrap_text(d, w.get("stem") or "（无题干文字，请结合原试卷查看）", f_body, content_w - 20)
+        extra_lines: list[tuple[str, tuple]] = []
+        if w.get("knowledge"):
+            extra_lines.append((f"知识点：{w['knowledge']}", (80, 92, 105)))
+        if with_answer:
+            if w.get("answer"):
+                extra_lines.append((f"正确答案：{w['answer']}", (24, 128, 56)))
+            if w.get("student_answer"):
+                extra_lines.append((f"当时作答：{w['student_answer']}", (190, 48, 38)))
+            for sline in (w.get("solution") or []):
+                for wl in _wrap_text(d, str(sline), f_small, content_w - 30):
+                    extra_lines.append((f"  {wl}", (45, 52, 60)))
+            if w.get("thinking"):
+                for wl in _wrap_text(d, f"解题思路：{w['thinking']}", f_small, content_w - 20):
+                    extra_lines.append((wl, (60, 70, 82)))
+            if w.get("pitfalls"):
+                for wl in _wrap_text(d, f"易错点：{w['pitfalls']}", f_small, content_w - 20):
+                    extra_lines.append((wl, (165, 65, 25)))
+            if w.get("feedback"):
+                for wl in _wrap_text(d, f"老师评语：{w['feedback']}", f_small, content_w - 20):
+                    extra_lines.append((wl, (165, 40, 30)))
+
+        need_h = 46 + len(stem_lines) * 34 + len(extra_lines) * 30 + (220 if not with_answer else 40)
+        if y + need_h > H - margin:
+            im, d, y = new_page(first=False)
+
+        d.text((margin, y), meta, font=f_head, fill=(28, 32, 36))
+        y += 42
+        for sl in stem_lines:
+            d.text((margin + 12, y), sl, font=f_body, fill=(40, 44, 48))
+            y += 34
+        for txt, col in extra_lines:
+            d.text((margin + 12, y), txt, font=f_small, fill=col)
+            y += 30
+        if not with_answer:
+            # 空白重做区（4 条书写辅助线）
+            y += 14
+            for _ in range(4):
+                y += 44
+                d.line([(margin + 12, y), (W - margin - 12, y)], fill=(215, 220, 225), width=2)
+            y += 22
+        else:
+            y += 18
+        d.line([(margin, y), (W - margin, y)], fill=(235, 237, 240), width=2)
+        y += 22
+
+    # 页脚页码
+    total_p = len(pages)
+    for pi, pim in enumerate(pages, start=1):
+        pd = ImageDraw.Draw(pim)
+        pd.text((W // 2, H - 64), f"第 {pi} / {total_p} 页", font=f_small, fill=(135, 142, 148), anchor="mm")
+
+    buf = io.BytesIO()
+    pages[0].save(buf, "PDF", save_all=True, append_images=pages[1:], resolution=200)
+    return buf.getvalue()

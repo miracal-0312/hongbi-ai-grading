@@ -1,8 +1,22 @@
 /* 学生端与家长端（共用：学情档案、试卷与解析、错题本、家长签字与绑定管理） */
 
+function scoreBadge(e, pol) {
+  const mode = pol?.score_display || 'exact';
+  const g = e.grade_level || '';
+  if (mode === 'grade' && g) return `<b style="color:var(--red)">${esc(g)} 等</b>`;
+  if (mode === 'both' && g) return `<b>${fmt(e.total)}</b> / ${fmt(e.max_total)} <span class="pill">${esc(g)}等</span>`;
+  return `<b>${fmt(e.total)}</b> / ${fmt(e.max_total)}`;
+}
+function rankText(rk) {
+  if (!rk || rk.hidden) return '';
+  if (rk.percentile) return rk.label ? `位次 ${esc(rk.label)}` : '';
+  return `本班第 ${rk.rank ?? '—'} / ${rk.of ?? '—'} 名`;
+}
+
 function latestSummaryHTML(p, link, isParent) {
   const s = p.latest_summary;
   if (!s) return '';
+  const pol = p.policy || {};
   const diffTxt = s.vs_avg == null ? '' : (s.vs_avg >= 0
     ? `<span class="pill ok">高于班均 +${fmt(s.vs_avg)} 分</span>`
     : `<span class="pill warn">低于班均 ${fmt(s.vs_avg)} 分</span>`);
@@ -16,6 +30,7 @@ function latestSummaryHTML(p, link, isParent) {
   const ackPill = s.parent_ack_at
     ? `<span class="pill ok">家长已阅（${esc(s.parent_ack_by)}）</span>`
     : (isParent ? '<span class="pill warn">待家长签字确认</span>' : '');
+  const metaParts = [s.class_avg != null ? `本班均分 ${fmt(s.class_avg)}` : '', rankText(s.rank)].filter(Boolean).join(' · ');
   return `<div class="summary-box">
     <div class="row" style="margin-bottom:8px">
       <b>最近一次考试摘要</b>
@@ -24,9 +39,10 @@ function latestSummaryHTML(p, link, isParent) {
       <a class="btn red sm" style="margin-left:auto" href="${link(s.submission_id)}">${isParent && !s.parent_ack_at ? '查看试卷并签字' : '查看试卷解析'}</a>
     </div>
     <div class="row" style="gap:10px;align-items:baseline">
-      <b style="font:700 28px/1 'Noto Serif SC',serif;color:var(--red)">${fmt(s.total)}</b>
-      <span class="muted">/ ${fmt(s.max_total)}</span>
-      <span class="small muted">本班均分 ${fmt(s.class_avg)} · 本班第 ${s.rank?.rank ?? '—'} / ${s.rank?.of ?? '—'} 名</span>
+      ${pol.score_display === 'grade' && s.grade_level
+        ? `<b style="font:700 28px/1 'Noto Serif SC',serif;color:var(--red)">${esc(s.grade_level)} 等</b>`
+        : `<b style="font:700 28px/1 'Noto Serif SC',serif;color:var(--red)">${fmt(s.total)}</b><span class="muted">/ ${fmt(s.max_total)}</span>${pol.score_display === 'both' && s.grade_level ? `<span class="pill">${esc(s.grade_level)}等</span>` : ''}`}
+      ${metaParts ? `<span class="small muted">${metaParts}</span>` : ''}
       ${diffTxt} ${deltaTxt} ${ackPill}
     </div>
     ${s.weak_kps?.length ? `<div class="small" style="margin-top:8px">本次主要丢分点：${s.weak_kps.map(k => `<span class="pill red">${esc(k)}</span>`).join(' ')}</div>` : ''}
@@ -53,8 +69,8 @@ function profileHTML(p, link, opt = {}) {
   return `${opt.showLatestSummary ? latestSummaryHTML(p, link, !!opt.isParent) : ''}${subBar}
     <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));margin-bottom:14px">
     <div class="card"><h3 style="font-size:16px;margin-bottom:6px">成绩趋势${subFilter ? ` · ${esc(subFilter)}` : ''}</h3>${trend}
-      ${ex.length ? `<div class="tbl-wrap"><table style="margin-top:10px">${ex.slice().reverse().map(e => `<tr><td>${esc(e.title)}${e.unread && opt.showUnread ? ' <span class="pill red">未读</span>' : ''}${e.parent_ack_at ? ' <span class="pill ok">已阅</span>' : ''}<div class="small muted">${esc(e.subject || '')}${e.subject ? ' · ' : ''}${fmtDate(e.created_at)}</div></td><td class="n"><b>${fmt(e.total)}</b> / ${fmt(e.max_total)}</td>
-        <td class="n small muted">本班均分 ${fmt(e.class_avg)}<br>第 ${e.rank?.rank ?? '—'} / ${e.rank?.of ?? '—'} 名</td><td class="n"><a class="btn ghost sm" href="${link(e.submission_id)}">试卷</a></td></tr>`).join('')}</table></div>` : ''}</div>
+      ${ex.length ? `<div class="tbl-wrap"><table style="margin-top:10px">${ex.slice().reverse().map(e => `<tr><td>${esc(e.title)}${e.unread && opt.showUnread ? ' <span class="pill red">未读</span>' : ''}${e.parent_ack_at ? ' <span class="pill ok">已阅</span>' : ''}<div class="small muted">${esc(e.subject || '')}${e.subject ? ' · ' : ''}${fmtDate(e.created_at)}</div></td><td class="n">${scoreBadge(e, p.policy)}</td>
+        <td class="n small muted">${e.class_avg != null ? `本班均分 ${fmt(e.class_avg)}<br>` : ''}${rankText(e.rank)}</td><td class="n"><a class="btn ghost sm" href="${link(e.submission_id)}">试卷</a></td></tr>`).join('')}</table></div>` : ''}</div>
     <div class="card"><h3 style="font-size:16px;margin-bottom:8px">知识点掌握（得分率，低在前）</h3>${p.knowledge?.length ? `<table>${p.knowledge.map(k => `<tr><td>${esc(k.name)}${k.wrong ? ` <span class="small muted">错 ${k.wrong} 次</span>` : ''}</td><td style="width:42%"><div class="bar ${k.rate >= .8 ? 'ok' : ''}"><i style="width:${k.rate * 100}%"></i></div></td><td class="n">${pct(k.rate)}</td></tr>`).join('')}</table>
       ${p.weak?.length ? `<p class="small" style="margin:10px 0 0">需要加强：${p.weak.map(k => `<span class="pill red">${esc(k.name)}</span>`).join(' ')}</p>` : ''}` : '<div class="muted">暂无</div>'}
       ${p.error_types?.length ? `<h3 style="font-size:15px;margin:14px 0 6px">错误类型</h3><div class="row">${p.error_types.map(([k, n]) => `<span class="pill">${esc(k)} ×${n}</span>`).join('')}</div>` : ''}</div></div>
@@ -99,6 +115,8 @@ async function renderPaper(sid, focus, back, who) {
       : `<div style="margin-bottom:8px"><b>家长已阅确认</b> <span class="small muted">签字后老师可在后台看到您已查阅这份试卷</span></div>
          <div class="row"><input type="text" id="acknote" placeholder="可选留言，如：已陪孩子订正错题" style="flex:1;min-width:160px"><button type="button" class="btn red sm" id="ackbtn">已阅并签字</button></div>`}
   </div>` : '';
+  const canAppeal = p.policy?.allow_regrade_request !== false;
+  const appealByItem = Object.fromEntries((p.appeals || []).map(a => [a.item_id, a]));
   main.innerHTML = `<div class="head"><a class="btn ghost sm" href="${back}">← 返回</a><h1>${esc(p.exam.title)}</h1>${p.student && who !== '我' ? `<span class="pill">${esc(p.student.name)}</span>` : ''}
       <button class="btn alt sm" id="pdf">下载批改后的试卷</button></div>
     <div class="split wide"><div id="sheets">${sheetsHTML(s.pages, marks, '')}</div>
@@ -109,6 +127,7 @@ async function renderPaper(sid, focus, back, who) {
     ${ackBlock}
     <div id="qcards">${p.items.map(it => {
       const q = qmap[it.qno] || {}, rub = q.rubric || [], steps = it.step_scores || [], scom = it.step_comments || [];
+      const ap = appealByItem[it.id];
       return `<details class="q" data-q="${esc(it.qno)}" data-ok="${it.correct ? 1 : 0}" ${focus === it.qno ? 'open' : ''}>
       <summary><b>第 ${esc(it.qno)} 题</b><span class="pill">${QTYPE[q.qtype] || ''}</span>${it.correct ? '<span class="pill ok">正确</span>' : it.score > 0 ? '<span class="pill warn">部分正确</span>' : '<span class="pill red">错误</span>'}
         <span style="margin-left:auto;font-weight:700;color:var(--red)">${fmt(it.score)}</span><span class="small muted">/ ${fmt(it.max_score)}</span></summary>
@@ -124,6 +143,8 @@ async function renderPaper(sid, focus, back, who) {
         ${q.thinking ? `<div><h4>解题思路</h4><div>${esc(q.thinking)}</div></div>` : ''}
         ${q.pitfalls ? `<div><h4>易错点</h4><div>${esc(q.pitfalls)}</div></div>` : ''}
         ${q.knowledge ? `<div class="row">${q.knowledge.split(/[、，,]/).filter(Boolean).map(k => `<span class="pill">${esc(k)}</span>`).join('')}</div>` : ''}
+        ${ap ? `<div class="paper small" style="padding:8px"><b>复核申诉（${ap.status === 'pending' ? '待老师处理' : ap.status === 'approved' ? '已采纳' : '维持原判'}）：</b>${esc(ap.reason)}${ap.reply ? `<div class="muted" style="margin-top:4px">老师回复：${esc(ap.reply)}</div>` : ''}</div>`
+          : (canAppeal ? `<div class="row"><button type="button" class="btn ghost sm" data-appeal="${it.id}" data-qno="${esc(it.qno)}">对判分有疑问 · 申请复核</button></div>` : '')}
       </div></details>`;
     }).join('')}</div></div></div>`;
   attachMarks($('#sheets'), marks);
@@ -154,6 +175,16 @@ async function renderPaper(sid, focus, back, who) {
   const editack = $('#editack');
   if (editack) editack.onclick = () => modal(`<h2>修改家长签字留言</h2><textarea name="note" rows="3" placeholder="如：已陪孩子订正错题">${esc(s.parent_ack_note || '')}</textarea>`, async d => submitAck(d.note));
   $('#pdf').onclick = () => download(`/api/submissions/${sid}/marked.pdf`, `${p.exam.title}.pdf`);
+  $('#qcards').onclick = guard(async ev => {
+    const btn = ev.target.closest('[data-appeal]'); if (!btn) return;
+    modal(`<h2>申请复核 · 第 ${esc(btn.dataset.qno)} 题</h2>
+      <p class="small muted" style="margin:0">提交后将直接推送给任课教师，老师核实后会给出回复或修改分数。</p>
+      <div><label class="f">疑问说明</label><textarea name="reason" rows="3" required placeholder="请说明哪一步认为判分有误"></textarea></div>`,
+      async d => {
+        await api(`/api/submissions/${sid}/appeals`, { method: 'POST', json: { item_id: +btn.dataset.appeal, reason: d.reason } });
+        toast('复核申请已提交'); renderPaper(sid, btn.dataset.qno, back, who);
+      });
+  });
   if (focus) {
     const el = $(`details[data-q="${CSS.escape(focus)}"]`);
     if (el) { el.scrollIntoView({ block: 'start' }); hlQ(focus); }
@@ -167,8 +198,8 @@ async function renderStudentHome() {
   main.innerHTML = `<div class="head"><h1>我的试卷</h1>${p.unread_count ? `<span class="pill red">${p.unread_count} 份新成绩未读</span>` : ''}<span class="small muted">只显示老师已经发布的成绩</span></div>
     ${p.exams.length ? `<div class="examcards" style="margin-bottom:14px">${p.exams.slice().reverse().map(e => `<a class="examcard" href="${link(e.submission_id)}">
       <div class="row"><span class="pill">${esc(e.subject || '')}</span>${e.unread ? '<span class="pill red">新成绩</span>' : ''}${e.parent_ack_at ? '<span class="pill ok">家长已阅</span>' : ''}<span class="small muted" style="margin-left:auto">${fmtDate(e.created_at)}</span></div><h3>${esc(e.title)}</h3>
-      <div class="row" style="align-items:baseline"><b style="font:700 32px/1 'Noto Serif SC',serif;color:var(--red)">${fmt(e.total)}</b><span class="muted">/ ${fmt(e.max_total)}</span>
-      <span class="small muted" style="margin-left:auto">本班平均 ${fmt(e.class_avg)} · 第 ${e.rank.rank ?? '—'}/${e.rank.of ?? '—'} 名</span></div></a>`).join('')}</div>` : '<div class="card empty" style="margin-bottom:14px"><b>还没有发布的试卷</b>老师批改并发布后会显示在这里。</div>'}
+      <div class="row" style="align-items:baseline">${scoreBadge(e, p.policy)}
+      <span class="small muted" style="margin-left:auto">${[e.class_avg != null ? `本班平均 ${fmt(e.class_avg)}` : '', rankText(e.rank)].filter(Boolean).join(' · ')}</span></div></a>`).join('')}</div>` : '<div class="card empty" style="margin-bottom:14px"><b>还没有发布的试卷</b>老师批改并发布后会显示在这里。</div>'}
     <div id="stuprof"></div>`;
   if (p.exams.length) {
     const box = $('#stuprof');
@@ -204,10 +235,13 @@ async function renderWrong() {
         </div>
         ${subjs.length > 1 ? `<select id="wsubj"><option value="">全部学科</option>${subjs.map(s => `<option value="${esc(s)}" ${WF.subject === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>` : ''}
         <input type="text" id="wq" placeholder="搜知识点、试卷、题干…" value="${esc(WF.q)}" style="width:200px">
+        ${list.length ? '<button type="button" class="btn alt sm" id="wpdf1" style="margin-left:auto">打印空白重做版 PDF</button><button type="button" class="btn ghost sm" id="wpdf2">打印含解析版 PDF</button>' : ''}
       </div>
       <div class="card" id="wlist">${wrongTable(list, (sid, q) => `#/paper/${sid}/${encodeURIComponent(q || '')}`, { canMaster: true })}</div>`;
     $('#wst').onclick = ev => { const s = ev.target.dataset.s; if (!s) return; WF.state = s; draw(); };
     const ws = $('#wsubj'); if (ws) ws.onchange = () => { WF.subject = ws.value; draw(); };
+    const wpdf1 = $('#wpdf1'); if (wpdf1) wpdf1.onclick = () => download(`/api/student/wrong.pdf?mode=practice&state=${encodeURIComponent(WF.state)}&subject=${encodeURIComponent(WF.subject)}`, '错题本_空白重做版.pdf');
+    const wpdf2 = $('#wpdf2'); if (wpdf2) wpdf2.onclick = () => download(`/api/student/wrong.pdf?mode=answer&state=${encodeURIComponent(WF.state)}&subject=${encodeURIComponent(WF.subject)}`, '错题本_含解析版.pdf');
     $('#wq').oninput = ev => { WF.q = ev.target.value.trim(); draw(); const el = $('#wq'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); };
     $('#wlist').onclick = guard(async ev => {
       const btn = ev.target.closest('[data-master]');

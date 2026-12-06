@@ -1,6 +1,7 @@
 /* 核心：登录态（仅使用 HttpOnly Cookie）、接口调用、按身份生成导航与路由、账号设置 */
 try { localStorage.removeItem('hb_auth'); } catch { }
 let ME = null, CFG = null, timer = null;
+window.UNREAD_NOTIFS = 0;
 /* 平台管理员“代管”的学校：设置后以该校管理员身份调用学校管理员接口（请求头 X-School） */
 let ACT = null;
 try { ACT = JSON.parse(sessionStorage.getItem('hb_act') || 'null'); } catch { }
@@ -80,24 +81,24 @@ function modal(html, onsubmit, opt = {}) {
 const NAV = {
   super: [['platform', '平台概览'], ['schools', '学校管理'], ['users', '用户管理'], ['models', '模型与厂商'], ['system', '系统设置'], ['audit', '操作日志']],
   admin: [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师管理'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']],
-  teacher: [['exams', '我的考试'], ['myclasses', '我的班级']],
-  student: [['home', '我的试卷'], ['wrong', '错题本'], ['bind', '家长绑定']],
-  parent: [['kids', '孩子的成绩'], ['bindkid', '绑定孩子']],
+  teacher: [['exams', '我的考试'], ['groups', '统考联考'], ['myclasses', '我的班级'], ['appeals', '复核申诉']],
+  student: [['home', '我的试卷'], ['wrong', '错题本'], ['appeals', '复核申诉'], ['bind', '家长绑定']],
+  parent: [['kids', '孩子的成绩'], ['appeals', '复核申诉'], ['bindkid', '绑定孩子']],
 };
 const DEFAULT = { super: 'platform', admin: 'school', teacher: 'exams', student: 'home', parent: 'kids' };
 
 function schoolNavItems() {
   if (CAN_MANAGE_SCHOOL()) {
-    return [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']];
+    return [['school', '学校概览'], ['terms', '学期与策略'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['groups', '统考联考'], ['exams', '全校考试'], ['appeals', '复核申诉'], ['usage', '模型用量'], ['saudit', '操作日志']];
   }
   if (CAN_MANAGE_CLASSES()) {
-    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试']];
+    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['groups', '统考联考'], ['exams', '学部考试'], ['appeals', '复核申诉']];
   }
   if (ME?.admin_level === 'grade_head') {
-    return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['exams', '年级考试']];
+    return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['groups', '统考联考'], ['exams', '年级考试']];
   }
   if (ME?.admin_level === 'subject_lead') {
-    return [['school', '学科概览'], ['exams', '学科考试']];
+    return [['school', '学科概览'], ['groups', '统考联考'], ['exams', '学科考试']];
   }
   return NAV.admin;
 }
@@ -133,6 +134,7 @@ function drawNav(active) {
   }
   $('#nav').innerHTML = `<div class="brand"><svg width="22" height="22" viewBox="0 0 26 26" aria-hidden="true"><path d="M4 22 L6 15 L18 3 L23 8 L11 20 Z" fill="#cf361d"/><path d="M4 22 L6 15 L11 20 Z" fill="#fff"/></svg>红笔阅卷</div>
     ${links}
+    <a href="#/notices" class="${active === 'notices' ? 'on' : ''}">消息通知${window.UNREAD_NOTIFS ? ` <span class="pill red" style="padding:0 6px;font-size:11px">${window.UNREAD_NOTIFS}</span>` : ''}</a>
     <a href="#/account" class="${active === 'account' ? 'on' : ''}">账号设置</a>
     <div class="foot">${ME.role === 'teacher' || ME.role === 'admin' ? (CFG?.ai ? `批改模型：<b>${esc((CFG.models.grade || []).join(' → '))}</b>` : '<b>离线模式</b>：未配置大模型') : ''}</div>
     <div class="who"><b>${esc(ME.name)}</b>${esc(ME.school_name || ROLE_NAME[ME.role])}${ME.class_name ? ' · ' + esc(ME.class_name) : ''}</div>`;
@@ -195,6 +197,8 @@ addEventListener('hashchange', () => ME && route());
 async function boot() {
   try {
     [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json())]);
+    const nf = await api('/api/notifications').catch(() => ({ unread: 0 }));
+    window.UNREAD_NOTIFS = nf.unread || 0;
   } catch { return; }
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;

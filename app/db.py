@@ -164,6 +164,94 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   school_id INTEGER,                                 -- 操作涉及的学校
   action TEXT, target TEXT, detail TEXT, ip TEXT, ok INTEGER DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS terms (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  start_date TEXT DEFAULT '',
+  end_date TEXT DEFAULT '',
+  is_current INTEGER DEFAULT 0,
+  archived INTEGER DEFAULT 0,
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_terms_school ON terms(school_id);
+CREATE TABLE IF NOT EXISTS school_settings (
+  school_id INTEGER PRIMARY KEY,
+  config TEXT DEFAULT '{}',
+  updated_at REAL,
+  updated_by INTEGER
+);
+CREATE TABLE IF NOT EXISTS student_class_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL,
+  term_id INTEGER,
+  class_id INTEGER,
+  class_name TEXT DEFAULT '',
+  student_no TEXT DEFAULT '',
+  reason TEXT DEFAULT '',
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_stu_hist ON student_class_history(student_id);
+CREATE TABLE IF NOT EXISTS exam_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  term_id INTEGER,
+  title TEXT NOT NULL,
+  kind TEXT DEFAULT 'monthly',                       -- monthly / midterm / final / mock
+  division TEXT DEFAULT '',
+  grade TEXT DEFAULT '',
+  created_by INTEGER,
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_exam_groups_school ON exam_groups(school_id, term_id);
+CREATE TABLE IF NOT EXISTS exam_graders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  exam_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  scope_type TEXT DEFAULT 'questions',               -- all / questions / classes
+  scope_values TEXT DEFAULT '[]',
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_grader_uniq ON exam_graders(exam_id, user_id, scope_type);
+CREATE TABLE IF NOT EXISTS regrade_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  exam_id INTEGER NOT NULL,
+  submission_id INTEGER NOT NULL,
+  item_id INTEGER NOT NULL,
+  qno TEXT DEFAULT '',
+  requester_id INTEGER NOT NULL,
+  requester_role TEXT DEFAULT '',
+  reason TEXT DEFAULT '',
+  status TEXT DEFAULT 'pending',                     -- pending / approved / rejected
+  reply TEXT DEFAULT '',
+  handler_id INTEGER,
+  created_at REAL,
+  handled_at REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_regrade_exam ON regrade_requests(exam_id, status);
+CREATE INDEX IF NOT EXISTS idx_regrade_req ON regrade_requests(requester_id);
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  school_id INTEGER,
+  kind TEXT DEFAULT 'info',
+  title TEXT NOT NULL,
+  body TEXT DEFAULT '',
+  link TEXT DEFAULT '',
+  read_at REAL DEFAULT 0,
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, read_at);
+CREATE TABLE IF NOT EXISTS knowledge_points (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  division TEXT DEFAULT '',
+  subject TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kp_uniq ON knowledge_points(school_id, division, subject, name);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
 -- 文件归属索引：/files/ 鉴权时按路径直接定位答卷或考试，不再全表扫描
 CREATE TABLE IF NOT EXISTS file_refs (path TEXT PRIMARY KEY, kind TEXT, submission_id INTEGER, exam_id INTEGER);
@@ -183,7 +271,10 @@ CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_id);
 CREATE INDEX IF NOT EXISTS idx_exams_school ON exams(school_id);
 """
 
-JSON_FIELDS = {"class_ids", "layout", "extra", "bbox", "rubric", "solution", "pages", "step_scores", "step_comments", "marks", "raw", "issues"}
+JSON_FIELDS = {
+    "class_ids", "layout", "extra", "bbox", "rubric", "solution", "pages",
+    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config",
+}
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -320,6 +411,38 @@ def conn() -> sqlite3.Connection:
                     "VALUES (?, ?, 'principal', '', '', '', ?)",
                     (row["school_id"], row["id"], now()),
                 )
+            # v1.0 教务底座平滑迁移：学籍状态、学期、联考批次、盲评、协批审计
+            stu_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(students)")}
+            if "enroll_status" not in stu_cols:
+                _conn.execute("ALTER TABLE students ADD COLUMN enroll_status TEXT DEFAULT 'active'")
+            ex_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(exams)")}
+            if "term_id" not in ex_cols:
+                _conn.execute("ALTER TABLE exams ADD COLUMN term_id INTEGER")
+            if "group_id" not in ex_cols:
+                _conn.execute("ALTER TABLE exams ADD COLUMN group_id INTEGER")
+            if "blind_review" not in ex_cols:
+                _conn.execute("ALTER TABLE exams ADD COLUMN blind_review INTEGER DEFAULT 0")
+            it_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(items)")}
+            if "reviewed_by" not in it_cols:
+                _conn.execute("ALTER TABLE items ADD COLUMN reviewed_by INTEGER")
+            if "reviewed_at" not in it_cols:
+                _conn.execute("ALTER TABLE items ADD COLUMN reviewed_at REAL DEFAULT 0")
+            # 为已有学校补齐默认当前学期，并把历史未绑定学期的考试归入默认学期
+            yr = int(time.strftime("%Y"))
+            mon = int(time.strftime("%m"))
+            default_term_name = f"{yr}-{yr + 1}学年第一学期" if mon >= 8 else f"{yr - 1}-{yr}学年第二学期"
+            for sch in _conn.execute("SELECT id FROM schools").fetchall():
+                sid = sch["id"]
+                trow = _conn.execute("SELECT id FROM terms WHERE school_id=? ORDER BY is_current DESC, id DESC LIMIT 1", (sid,)).fetchone()
+                if not trow:
+                    cur_t = _conn.execute(
+                        "INSERT INTO terms (school_id, name, is_current, archived, created_at) VALUES (?, ?, 1, 0, ?)",
+                        (sid, default_term_name, now()),
+                    )
+                    tid = cur_t.lastrowid
+                else:
+                    tid = trow["id"]
+                _conn.execute("UPDATE exams SET term_id=? WHERE school_id=? AND term_id IS NULL", (tid, sid))
         return _conn
 
 

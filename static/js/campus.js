@@ -1,0 +1,380 @@
+/* 进阶校务与教学模块：学年学期、学校合规策略、知识点词库、多科统考总分、按题流水复核与协同阅卷、判分申诉、站内通知 */
+
+const ENROLL_LABEL = { active: '在读', suspended: '休学', transferred: '转出', graduated: '毕业' };
+const GROUP_KIND_LABEL = { monthly: '月考', midterm: '期中考试', final: '期末考试', mock: '模拟考试', quiz: '阶段联考' };
+const APPEAL_STATUS = { pending: ['待处理', 'warn'], approved: ['已采纳', 'ok'], rejected: ['维持原判', ''] };
+
+/* ---------------------------------------------------------------- 1. 学期、学校合规策略与知识点库 */
+async function renderTermsAndPolicy() {
+  const isP = CAN_MANAGE_SCHOOL();
+  const [terms, pol, kps] = await Promise.all([
+    api('/api/school/terms'),
+    api('/api/school/policy'),
+    api('/api/knowledge-points'),
+  ]);
+  const th = pol.grade_thresholds || { A: 0.85, B: 0.75, C: 0.60, D: 0 };
+  main.innerHTML = `<div class="head"><h1>学期、合规策略与知识点库</h1>${isP ? '<button class="btn red" id="newterm">＋ 新建学期</button>' : '<span class="small muted">只读视图</span>'}</div>
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">学年学期管理</h3><span class="small muted">新建考试自动绑定当前激活学期，概览和导出支持按学期筛选</span></div>
+      <div class="tbl-wrap"><table><tr><th>学期名称</th><th>起止日期</th><th class="n">关联考试</th><th>状态</th>${isP ? '<th></th>' : ''}</tr>
+      ${terms.map(t => `<tr>
+        <td><b>${esc(t.name)}</b></td>
+        <td class="small muted">${esc(t.start_date || '—')} ~ ${esc(t.end_date || '—')}</td>
+        <td class="n">${t.exams || 0}</td>
+        <td>${t.is_current ? '<span class="pill ok">当前学期</span>' : t.archived ? '<span class="pill">已归档</span>' : '<span class="pill warn">历史/待用</span>'}</td>
+        ${isP ? `<td class="n" style="white-space:nowrap">${t.is_current ? '' : `<button class="btn sm" data-tcur="${t.id}">设为当前</button> `}<button class="btn ghost sm" data-tedit="${t.id}">编辑</button>${t.is_current ? '' : ` <button class="btn ghost sm" data-tarch="${t.id}">${t.archived ? '恢复' : '归档'}</button>`}</td>` : ''}
+      </tr>`).join('')}</table></div>
+    </div>
+
+    <form class="card" id="polform" style="margin-bottom:14px;display:flex;flex-direction:column;gap:12px">
+      <div class="row"><h3 style="font-size:16px;margin-right:auto">学校级合规与家校展示策略（双减适配）</h3>${isP ? '<button class="btn red sm">保存策略</button>' : ''}</div>
+      <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+        <div><label class="f">学生/家长端成绩展示方式</label>
+          <select name="score_display" ${isP ? '' : 'disabled'}>
+            <option value="exact" ${pol.score_display === 'exact' ? 'selected' : ''}>精确分数（如 92 / 100）</option>
+            <option value="grade" ${pol.score_display === 'grade' ? 'selected' : ''}>仅等级制（A / B / C / D，不显示具体分）</option>
+            <option value="both" ${pol.score_display === 'both' ? 'selected' : ''}>分数 + 等级同时显示</option>
+          </select></div>
+        <div><label class="f">学生/家长端排名展示策略</label>
+          <select name="rank_visibility" ${isP ? '' : 'disabled'}>
+            <option value="exact" ${pol.rank_visibility === 'exact' ? 'selected' : ''}>展示具体班排（如 第 5 / 42 名）</option>
+            <option value="percentile" ${pol.rank_visibility === 'percentile' ? 'selected' : ''}>仅展示百分位区间（如 前 25%）</option>
+            <option value="hide" ${pol.rank_visibility === 'hide' ? 'selected' : ''}>完全隐藏排名（小学/初中合规推荐）</option>
+          </select></div>
+      </div>
+      <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
+        <div><label class="f">A 等分数线（%）</label><input type="number" name="thA" min="1" max="100" value="${Math.round((th.A ?? 0.85) * 100)}" ${isP ? '' : 'disabled'}></div>
+        <div><label class="f">B 等分数线（%）</label><input type="number" name="thB" min="1" max="100" value="${Math.round((th.B ?? 0.75) * 100)}" ${isP ? '' : 'disabled'}></div>
+        <div><label class="f">C 等分数线（%）</label><input type="number" name="thC" min="1" max="100" value="${Math.round((th.C ?? 0.60) * 100)}" ${isP ? '' : 'disabled'}></div>
+      </div>
+      <div class="row" style="gap:18px">
+        <label class="small"><input type="checkbox" name="show_class_avg_to_family" ${pol.show_class_avg_to_family ? 'checked' : ''} ${isP ? '' : 'disabled'}> 向学生/家长展示班级平均分</label>
+        <label class="small"><input type="checkbox" name="allow_regrade_request" ${pol.allow_regrade_request ? 'checked' : ''} ${isP ? '' : 'disabled'}> 允许学生/家长线上发起判分复核申诉</label>
+      </div>
+    </form>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">本校标准知识点词库（${kps.length}）</h3><button class="btn alt sm" id="addkp">＋ 批量添加知识点</button></div>
+      <p class="small muted" style="margin:0 0 10px">统一各科知识点名称，建卷编辑题目时自动联想补全，避免同义不同字导致跨考试统计分散。</p>
+      ${kps.length ? `<div class="row" style="gap:6px">${kps.map(k => `<span class="pill">${esc(k.subject)}${k.division ? '·' + esc(k.division) : ''}：${esc(k.name)}${CAN_MANAGE_CLASSES() ? ` <a href="javascript:void 0" data-delkp="${k.id}" title="删除">×</a>` : ''}</span>`).join('')}</div>` : '<div class="muted small">还没有自定义标准知识点</div>'}
+    </div>`;
+
+  if (isP) {
+    $('#newterm').onclick = () => modal(`<h2>新建学年学期</h2>
+      <div><label class="f">学期名称</label><input type="text" name="name" required placeholder="如 2026-2027学年第二学期"></div>
+      <div class="grid2"><div><label class="f">开始日期（选填）</label><input type="text" name="start_date" placeholder="2027-02-20"></div>
+      <div><label class="f">结束日期（选填）</label><input type="text" name="end_date" placeholder="2027-07-05"></div></div>
+      <label class="small"><input type="checkbox" name="set_current" checked> 创建后立即设为当前激活学期</label>`,
+      async (d, f) => {
+        await api('/api/school/terms', { method: 'POST', json: { ...d, set_current: !!f.elements.set_current?.checked } });
+        toast('学期已创建'); renderTermsAndPolicy();
+      });
+    $('#polform').onsubmit = guard(async ev => {
+      ev.preventDefault();
+      const f = ev.target;
+      await api('/api/school/policy', {
+        method: 'PUT',
+        json: {
+          score_display: f.score_display.value,
+          rank_visibility: f.rank_visibility.value,
+          grade_thresholds: { A: +f.thA.value / 100, B: +f.thB.value / 100, C: +f.thC.value / 100, D: 0 },
+          show_class_avg_to_family: !!f.show_class_avg_to_family.checked,
+          allow_regrade_request: !!f.allow_regrade_request.checked,
+        },
+      });
+      toast('学校策略已保存');
+    });
+  }
+  $('#addkp').onclick = () => modal(`<h2>批量添加标准知识点</h2>
+    <div class="grid2">
+      <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" required placeholder="如 数学">${typeof subjectList === 'function' ? subjectList() : ''}</div>
+      <div><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+    </div>
+    <div><label class="f">知识点名称（每行一个，或用顿号/逗号分隔）</label><textarea name="text" rows="5" required placeholder="函数与导数&#10;三角函数&#10;立体几何"></textarea></div>`,
+    async d => { const r = await api('/api/knowledge-points', { method: 'POST', json: d }); toast(`已新增 ${r.added} 个知识点`); renderTermsAndPolicy(); });
+
+  main.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.tcur) { await api(`/api/school/terms/${t.dataset.tcur}`, { method: 'PATCH', json: { set_current: true } }); toast('已切换当前学期'); return renderTermsAndPolicy(); }
+    if (t.dataset.tarch) {
+      const row = terms.find(x => x.id === +t.dataset.tarch);
+      await api(`/api/school/terms/${row.id}`, { method: 'PATCH', json: { archived: !row.archived } });
+      toast(row.archived ? '已恢复' : '已归档'); return renderTermsAndPolicy();
+    }
+    if (t.dataset.tedit) {
+      const row = terms.find(x => x.id === +t.dataset.tedit);
+      return modal(`<h2>编辑学期</h2><div><label class="f">学期名称</label><input type="text" name="name" value="${esc(row.name)}" required></div>
+        <div class="grid2"><div><label class="f">开始日期</label><input type="text" name="start_date" value="${esc(row.start_date || '')}"></div>
+        <div><label class="f">结束日期</label><input type="text" name="end_date" value="${esc(row.end_date || '')}"></div></div>`,
+        async d => { await api(`/api/school/terms/${row.id}`, { method: 'PATCH', json: d }); toast('已保存'); renderTermsAndPolicy(); });
+    }
+    if (t.dataset.delkp && confirm('删除该标准知识点？')) {
+      await api(`/api/knowledge-points/${t.dataset.delkp}`, { method: 'DELETE' });
+      toast('已删除'); return renderTermsAndPolicy();
+    }
+  });
+}
+
+/* ---------------------------------------------------------------- 2. 多科统考 / 联考总分聚合 */
+async function renderExamGroups() {
+  const canMgr = CAN_MANAGE_CLASSES();
+  const [groups, terms] = await Promise.all([api('/api/exam-groups'), api('/api/school/terms').catch(() => [])]);
+  const divChoices = CAN_MANAGE_SCHOOL() ? DIVISIONS : (ME.manage_divisions || []);
+  main.innerHTML = `<div class="head"><h1>统考 / 联考管理</h1>
+    <span class="small muted">将同一次期中、期末或月考的多科试卷聚合为全科总分成绩单</span>
+    ${canMgr ? '<button class="btn red" id="newgrp">＋ 新建统考批次</button>' : ''}</div>
+    <div class="card" style="padding:6px 12px">${groups.length ? `<div class="tbl-wrap"><table>
+      <tr><th>统考名称</th><th>类型</th><th>学期</th><th>学部 / 年级</th><th class="n">关联科目</th><th></th></tr>
+      ${groups.map(g => `<tr>
+        <td><b><a href="#/group/${g.id}">${esc(g.title)}</a></b></td>
+        <td><span class="pill">${esc(g.kind_name || g.kind)}</span></td>
+        <td class="small muted">${esc(g.term_name || '—')}</td>
+        <td class="small">${g.division ? `<span class="pill">${esc(g.division)}</span> ` : ''}${esc(g.grade || '全年级')}</td>
+        <td class="n">${g.exam_count || 0} 科</td>
+        <td class="n" style="white-space:nowrap"><a class="btn sm" href="#/group/${g.id}">总分汇总</a>${canMgr ? ` <button class="btn ghost sm" data-gdel="${g.id}">删除</button>` : ''}</td>
+      </tr>`).join('')}</table></div>` : '<div class="empty"><b>还没有统考批次</b>由校长或学部负责人创建统考批次后，各科老师建卷时关联该批次即可自动汇总全科总分。</div>'}</div>`;
+
+  if (canMgr) {
+    $('#newgrp').onclick = () => modal(`<h2>新建统考 / 联考批次</h2>
+      <div><label class="f">统考名称</label><input type="text" name="title" required placeholder="如 2026-2027上学期高三期中联考"></div>
+      <div class="grid2">
+        <div><label class="f">考试类型</label><select name="kind">${Object.entries(GROUP_KIND_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
+        <div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${t.is_current ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
+        <div><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校/不限</option>' : ''}${divChoices.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+        <div><label class="f">年级（选填）</label><input type="text" name="grade" placeholder="如 高三"></div>
+      </div>`,
+      async d => { await api('/api/exam-groups', { method: 'POST', json: d }); toast('统考批次已创建'); renderExamGroups(); });
+  }
+  main.onclick = guard(async ev => {
+    const id = ev.target.dataset.gdel;
+    if (!id || !confirm('删除该统考批次？关联的单科考试不会被删除，仅解除分组关联。')) return;
+    await api(`/api/exam-groups/${id}`, { method: 'DELETE' });
+    toast('已删除'); renderExamGroups();
+  });
+}
+
+async function renderExamGroupDetail(id) {
+  const d = await api(`/api/exam-groups/${id}/summary`);
+  const g = d.group;
+  main.innerHTML = `<div class="head"><a href="#/groups" class="btn ghost sm">← 统考列表</a><h1>${esc(g.title)}</h1>
+    <span class="pill">${esc(GROUP_KIND_LABEL[g.kind] || g.kind)}</span>
+    <span class="small muted">${d.exams.length} 科 · ${d.students.length} 名参考学生</span>
+    ${d.students.length ? '<button class="btn alt sm" id="gcsv" style="margin-left:auto">导出全科总分 CSV</button>' : ''}</div>
+    ${d.class_summary.length ? `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">各班总分对比</h3>
+      <div class="tbl-wrap"><table><tr><th>班级</th><th class="n">人数</th><th class="n">平均总分</th><th class="n">最高分</th><th class="n">最低分</th><th class="n">平均得分率</th><th class="n">及格率</th><th class="n">优秀率</th></tr>
+      ${d.class_summary.map(c => `<tr><td><b>${esc(c.class_name)}</b></td><td class="n">${c.count}</td><td class="n"><b>${fmt(c.avg_total)}</b></td><td class="n">${fmt(c.max_total)}</td><td class="n">${fmt(c.min_total)}</td><td class="n">${pct(c.avg_rate)}</td><td class="n">${pct(c.pass_rate)}</td><td class="n">${pct(c.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
+    <div class="card"><h3 style="font-size:16px;margin-bottom:8px">学生全科总分成绩单</h3>
+      ${d.students.length ? `<div class="tbl-wrap"><table><tr><th>总排</th><th>班排</th><th>学生</th><th>班级</th><th class="n">总分</th><th>等级</th><th>偏科诊断</th>
+        ${d.exams.map(e => `<th class="n">${esc(e.subject || e.title)}</th>`).join('')}</tr>
+        ${d.students.map(s => `<tr><td>${s.rank ?? '—'}</td><td>${s.class_rank ?? '—'}</td>
+          <td><b><a href="#/student/${s.student_id}">${esc(s.name)}</a></b> <span class="small muted">${esc(s.student_no)}</span></td>
+          <td class="small">${esc(s.class_name)}</td>
+          <td class="n"><b>${fmt(s.total)}</b> <span class="small muted">/ ${fmt(s.max_total)}</span></td>
+          <td><span class="pill ${s.grade_level === 'A' ? 'ok' : s.grade_level === 'D' ? 'red' : ''}">${esc(s.grade_level || '—')}</span></td>
+          <td class="small">${s.weak_subjects?.length ? s.weak_subjects.map(w => `<span class="pill warn">${esc(w)}偏弱</span>`).join(' ') : '<span class="muted">均衡</span>'}</td>
+          ${d.exams.map(e => {
+            const sc = s.scores[String(e.id)];
+            return `<td class="n">${sc ? `<a href="#/sub/${sc.submission_id}">${fmt(sc.total)}</a>` : '<span class="muted">—</span>'}</td>`;
+          }).join('')}</tr>`).join('')}</table></div>`
+      : '<div class="empty">还没有关联的已批改科目答卷。老师在新建/编辑考试时选择归属此统考批次即可自动汇总。</div>'}</div>`;
+  const btn = $('#gcsv');
+  if (btn) btn.onclick = () => download(`/api/exam-groups/${id}/scores.csv`, `${g.title}_全科总分.csv`);
+}
+
+/* ---------------------------------------------------------------- 3. 按题流水复核 & 协同阅卷（Gradescope 模式） */
+let QG_STATE = { qno: '', onlyReview: false, reveal: false };
+window.tabByQuestion = async function tabByQuestion(e) {
+  const T = $('#tab');
+  const params = new URLSearchParams();
+  if (QG_STATE.qno) params.set('qno', QG_STATE.qno);
+  if (QG_STATE.onlyReview) params.set('only_review', '1');
+  if (QG_STATE.reveal) params.set('reveal', '1');
+  const d = await api(`/api/exams/${e.id}/by-question?${params}`);
+  const curQ = d.question;
+  if (curQ) QG_STATE.qno = String(curQ.qno);
+  const canGrade = !!d.can_grade;
+  const rub = curQ?.rubric || [];
+
+  T.innerHTML = `<div class="card" style="margin-bottom:12px">
+      <div class="row" style="gap:8px;margin-bottom:10px">
+        <b>按题流水复核</b>
+        ${d.exam.blind_review ? `<span class="pill ink">${d.blind ? '匿名盲评中' : '已临时显名'}</span>` : ''}
+        <label class="small" style="cursor:pointer"><input type="checkbox" id="qg_only" ${QG_STATE.onlyReview ? 'checked' : ''}> 仅看待复核</label>
+        ${d.exam.blind_review && d.is_owner ? `<label class="small" style="cursor:pointer"><input type="checkbox" id="qg_rev" ${QG_STATE.reveal ? 'checked' : ''}> 显示学生姓名</label>` : ''}
+        ${d.is_owner ? '<button class="btn alt sm" id="qg_graders" style="margin-left:auto">分配协同阅卷 / 盲评设置</button>' : ''}
+      </div>
+      <div class="row" id="qg_qs" style="gap:6px">${d.questions.map(q => `<button type="button" class="btn ${String(q.qno) === String(curQ?.qno) ? '' : 'ghost'} sm" data-q="${esc(q.qno)}">第 ${esc(q.qno)} 题${q.pending ? ` <span class="pill warn">${q.pending}</span>` : ''}</button>`).join('') || '<span class="muted small">还没有可复核的题目</span>'}</div>
+      ${curQ ? `<div class="small" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+        <b>第 ${esc(curQ.qno)} 题</b>（${QTYPE[curQ.qtype] || ''} · 满分 ${fmt(curQ.score)} 分）　<b>标准答案：</b>${esc(curQ.answer || '—')}
+        ${curQ.stem ? `<div class="muted" style="margin-top:4px">${esc(curQ.stem)}</div>` : ''}
+      </div>` : ''}
+    </div>
+    <div id="qg_list">${d.items.length ? d.items.map((it, idx) => `<div class="card" data-item="${it.id}" style="margin-bottom:10px;border-left:4px solid ${it.needs_review && !it.reviewed ? 'var(--warn)' : it.correct ? 'var(--ok)' : 'var(--line)'}">
+      <div class="row" style="margin-bottom:8px">
+        <b>#${idx + 1} · ${esc(it.student_label)}</b>
+        ${it.class_name ? `<span class="pill">${esc(it.class_name)}</span>` : ''}
+        ${it.needs_review && !it.reviewed ? '<span class="pill warn">待复核</span>' : it.reviewed ? '<span class="pill ok">已复核</span>' : ''}
+        <span class="small muted" style="margin-left:auto">AI 识别答案：<b>${esc(it.student_answer || '（空）')}</b></span>
+      </div>
+      <div class="grid2" style="grid-template-columns:minmax(0,1.2fr) minmax(260px,1fr);gap:12px;align-items:start">
+        <div>${it.crop ? `<img src="/${esc(it.crop)}" alt="作答切图" style="max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff">` : `<div class="paper small" style="padding:10px">${esc(it.recognized || it.student_answer || '（客观题或无切图）')}</div>`}</div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          ${rub.length && curQ.qtype === 'solve' ? rub.map((r, j) => `<div class="row" style="flex-wrap:nowrap;gap:6px"><span class="small" style="flex:1">${esc(r.point || `步骤 ${j + 1}`)}</span>
+            <input type="number" class="qg-step" data-j="${j}" step="0.5" min="0" max="${r.score}" value="${(it.step_scores || [])[j] ?? 0}" ${canGrade ? '' : 'disabled'} style="width:72px;min-height:30px;padding:2px 6px"><span class="small muted">/ ${fmt(r.score)}</span></div>`).join('')
+          : `<div class="row"><label class="small">本题得分</label><input type="number" class="qg-score" step="0.5" min="0" max="${it.max_score}" value="${it.score}" ${canGrade ? '' : 'disabled'} style="width:90px;min-height:32px;padding:2px 8px"><span class="small muted">/ ${fmt(it.max_score)}</span></div>`}
+          <div><input type="text" class="qg-fb" value="${esc(it.feedback || '')}" placeholder="评语（选填，回车保存）" ${canGrade ? '' : 'disabled'}></div>
+          ${canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button></div>` : ''}
+        </div>
+      </div>
+    </div>`).join('') : '<div class="card empty">当前筛选条件下没有答卷记录</div>'}</div>`;
+
+  $('#qg_only').onchange = ev => { QG_STATE.onlyReview = ev.target.checked; tabByQuestion(e); };
+  const rev = $('#qg_rev'); if (rev) rev.onchange = ev => { QG_STATE.reveal = ev.target.checked; tabByQuestion(e); };
+  $('#qg_qs').onclick = ev => {
+    const b = ev.target.closest('[data-q]'); if (!b) return;
+    QG_STATE.qno = b.dataset.q; tabByQuestion(e);
+  };
+  const gbtn = $('#qg_graders');
+  if (gbtn) gbtn.onclick = guard(() => openGradersModal(e, d.questions));
+
+  const saveCard = async (card, overrideScore) => {
+    const iid = +card.dataset.item;
+    const payload = { feedback: $('.qg-fb', card)?.value || '' };
+    const stepIns = $$('.qg-step', card);
+    if (overrideScore != null) {
+      if (stepIns.length) {
+        payload.step_scores = stepIns.map(inp => overrideScore === 'full' ? +inp.max : 0);
+      } else {
+        payload.score = overrideScore === 'full' ? +$('.qg-score', card).max : 0;
+      }
+    } else if (stepIns.length) {
+      payload.step_scores = stepIns.map(inp => +inp.value || 0);
+    } else {
+      payload.score = +$('.qg-score', card).value || 0;
+    }
+    await api(`/api/exams/${e.id}/items/${iid}`, { method: 'PATCH', json: payload });
+    toast('已保存并复核');
+    tabByQuestion(e);
+  };
+  $('#qg_list').onclick = guard(async ev => {
+    const t = ev.target;
+    const card = t.closest('[data-item]'); if (!card) return;
+    if (t.dataset.qsave) return saveCard(card, null);
+    if (t.dataset.qfull) return saveCard(card, 'full');
+    if (t.dataset.qzero) return saveCard(card, 'zero');
+  });
+  $('#qg_list').onkeydown = guard(async ev => {
+    if (ev.key !== 'Enter') return;
+    const card = ev.target.closest('[data-item]');
+    if (card && ev.target.matches('input')) { ev.preventDefault(); await saveCard(card, null); }
+  });
+};
+
+async function openGradersModal(e, qs) {
+  const g = await api(`/api/exams/${e.id}/graders`);
+  const list = (g.graders || []).map(x => ({ user_id: x.user_id, scope_type: x.scope_type, scope_values: (x.scope_values || []).join(',') }));
+  const m = modal(`<h2>协同阅卷与匿名盲评设置</h2>
+    <label class="small"><input type="checkbox" name="blind_review" ${g.blind_review ? 'checked' : ''}> 开启匿名盲评（按题复核时隐藏学生姓名与学号）</label>
+    <p class="small muted" style="margin:0">可分配本校同科教师按题号或全卷协助复核；题号用英文逗号分隔（如 <code>8,9</code>）。</p>
+    <div id="grows" style="display:flex;flex-direction:column;gap:8px"></div>
+    <div><button type="button" class="btn ghost sm" id="addg">＋ 添加协批教师</button></div>`,
+    async (d, form) => {
+      const graders = list.filter(x => x.user_id).map(x => ({
+        user_id: +x.user_id, scope_type: x.scope_type,
+        scope_values: x.scope_type === 'questions' ? x.scope_values.split(/[,，\s]+/).filter(Boolean) : [],
+      }));
+      await api(`/api/exams/${e.id}/graders`, { method: 'PUT', json: { graders, blind_review: !!form.elements.blind_review?.checked } });
+      toast('协同阅卷配置已保存');
+      tabByQuestion(e);
+    }, { wide: true });
+  const draw = () => {
+    $('#grows', m).innerHTML = list.length ? list.map((x, i) => `<div class="row" data-gi="${i}" style="gap:6px;flex-wrap:nowrap">
+      <select data-gk="user_id" style="width:170px">${g.candidates.map(c => `<option value="${c.id}" ${+x.user_id === c.id ? 'selected' : ''}>${esc(c.name)}（${esc(c.login)}）</option>`).join('')}</select>
+      <select data-gk="scope_type" style="width:120px"><option value="questions" ${x.scope_type === 'questions' ? 'selected' : ''}>按题号分工</option><option value="all" ${x.scope_type === 'all' ? 'selected' : ''}>全卷协批</option></select>
+      ${x.scope_type === 'questions' ? `<input type="text" data-gk="scope_values" value="${esc(x.scope_values)}" placeholder="题号如 ${esc(qs.slice(-2).map(q => q.qno).join(','))}" style="flex:1">` : '<span class="small muted" style="flex:1">全部题目</span>'}
+      <button type="button" class="btn ghost sm" data-grm="${i}">删除</button></div>`).join('') : '<div class="small muted">尚未分配协批教师</div>';
+  };
+  draw();
+  $('#addg', m).onclick = () => {
+    if (!g.candidates.length) return toast('本校暂无其他在职教师可分配', true);
+    list.push({ user_id: g.candidates[0].id, scope_type: 'questions', scope_values: '' }); draw();
+  };
+  $('#grows', m).onchange = ev => { const r = ev.target.closest('[data-gi]'); if (!r) return; list[+r.dataset.gi][ev.target.dataset.gk] = ev.target.value; if (ev.target.dataset.gk === 'scope_type') draw(); };
+  $('#grows', m).oninput = ev => { const r = ev.target.closest('[data-gi]'); if (!r || ev.target.tagName !== 'INPUT') return; list[+r.dataset.gi][ev.target.dataset.gk] = ev.target.value; };
+  $('#grows', m).onclick = ev => { if (ev.target.dataset.grm != null) { list.splice(+ev.target.dataset.grm, 1); draw(); } };
+}
+
+/* ---------------------------------------------------------------- 4. 判分复核申诉中心 */
+let AP_FILTER = '';
+async function renderAppeals() {
+  const rows = await api('/api/appeals' + (AP_FILTER ? '?status=' + AP_FILTER : ''));
+  const isFamily = ME.role === 'student' || ME.role === 'parent';
+  main.innerHTML = `<div class="head"><h1>判分复核申诉</h1>
+    <div class="row" id="apf" style="gap:4px">
+      ${[['', '全部'], ['pending', '待处理'], ['approved', '已采纳'], ['rejected', '已驳回']].map(([k, l]) => `<button type="button" class="btn ${AP_FILTER === k ? '' : 'ghost'} sm" data-st="${k}">${l}</button>`).join('')}
+    </div></div>
+    <div class="card" style="padding:6px 12px">${rows.length ? `<div class="tbl-wrap"><table>
+      <tr><th>考试 / 题号</th>${isFamily ? '' : '<th>学生 / 申请人</th>'}<th>当前得分</th><th>申诉理由</th><th>状态与回复</th><th></th></tr>
+      ${rows.map(r => {
+        const [stLabel, stCls] = APPEAL_STATUS[r.status] || [r.status, ''];
+        return `<tr>
+          <td><b>${esc(r.exam_title)}</b><div class="small muted">第 ${esc(r.qno)} 题 · ${fmtDate(r.created_at)}</div></td>
+          ${isFamily ? '' : `<td class="small"><b>${esc(r.student_name || '—')}</b>${r.class_name ? ' · ' + esc(r.class_name) : ''}<div class="muted">申请人：${esc(r.requester_name || '')}</div></td>`}
+          <td class="n"><b>${fmt(r.score)}</b> / ${fmt(r.max_score)}</td>
+          <td class="small">${esc(r.reason)}</td>
+          <td class="small"><span class="pill ${stCls}">${esc(stLabel)}</span>${r.reply ? `<div class="muted" style="margin-top:4px">${esc(r.reply)}</div>` : ''}</td>
+          <td class="n" style="white-space:nowrap">${!isFamily && r.status === 'pending' && r.can_handle ? `<button class="btn sm" data-handle="${r.id}">处理</button> ` : ''}${isFamily ? '' : `<a class="btn ghost sm" href="#/sub/${r.submission_id}">看答卷</a>`}</td>
+        </tr>`;
+      }).join('')}</table></div>` : '<div class="empty">暂无判分复核申诉记录</div>'}</div>`;
+  $('#apf').onclick = ev => { const s = ev.target.dataset.st; if (s == null) return; AP_FILTER = s; renderAppeals(); };
+  main.onclick = guard(async ev => {
+    const id = +ev.target.dataset.handle; if (!id) return;
+    const r = rows.find(x => x.id === id); if (!r) return;
+    modal(`<h2>处理复核申诉 · ${esc(r.exam_title)} 第 ${esc(r.qno)} 题</h2>
+      <div class="paper small" style="padding:10px"><b>申诉理由：</b>${esc(r.reason)}</div>
+      <div class="grid2">
+        <div><label class="f">处理决定</label><select name="status"><option value="approved">采纳并修改分数</option><option value="rejected">维持原判</option></select></div>
+        <div><label class="f">修改后得分（满分 ${fmt(r.max_score)}，仅采纳时生效）</label><input type="number" name="score" step="0.5" min="0" max="${r.max_score}" value="${r.score}"></div>
+      </div>
+      <div><label class="f">给学生/家长的回复说明</label><textarea name="reply" rows="3" placeholder="说明改分依据或维持原判原因"></textarea></div>`,
+      async d => {
+        const payload = { status: d.status, reply: d.reply };
+        if (d.status === 'approved' && d.score !== '') payload.score = +d.score;
+        await api(`/api/appeals/${id}/handle`, { method: 'POST', json: payload });
+        toast('复核申诉已处理并通知申请人'); renderAppeals();
+      });
+  });
+}
+
+/* ---------------------------------------------------------------- 5. 站内通知中心 */
+async function renderNotifications() {
+  const d = await api('/api/notifications');
+  window.UNREAD_NOTIFS = d.unread || 0;
+  main.innerHTML = `<div class="head"><h1>消息通知</h1><span class="small muted">未读 ${d.unread} 条</span>
+    ${d.unread ? '<button class="btn alt sm" id="readall">全部标为已读</button>' : ''}</div>
+    <div class="card" style="padding:6px 12px">${d.rows.length ? `<table>
+      ${d.rows.map(n => `<tr style="${n.read_at ? 'opacity:.7' : 'background:#fffaf0'}">
+        <td>${n.read_at ? '' : '<span class="pill red">未读</span> '}<b>${esc(n.title)}</b>${n.body ? `<div class="small muted" style="margin-top:2px">${esc(n.body)}</div>` : ''}</td>
+        <td class="small muted" style="white-space:nowrap">${fmtDate(n.created_at)}</td>
+        <td class="n" style="white-space:nowrap">${n.link ? `<button class="btn ghost sm" data-nopen="${n.id}" data-link="${esc(n.link)}">查看</button>` : (!n.read_at ? `<button class="btn ghost sm" data-nread="${n.id}">已读</button>` : '')}</td>
+      </tr>`).join('')}</table>` : '<div class="empty">还没有收到任何消息通知</div>'}</div>`;
+  const ra = $('#readall');
+  if (ra) ra.onclick = guard(async () => { await api('/api/notifications/read', { method: 'POST', json: { all: true } }); window.UNREAD_NOTIFS = 0; toast('已全部标为已读'); drawNav('notices'); renderNotifications(); });
+  main.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.nopen) {
+      await api('/api/notifications/read', { method: 'POST', json: { id: +t.dataset.nopen } });
+      window.UNREAD_NOTIFS = Math.max(0, (window.UNREAD_NOTIFS || 1) - 1);
+      location.hash = t.dataset.link;
+    } else if (t.dataset.nread) {
+      await api('/api/notifications/read', { method: 'POST', json: { id: +t.dataset.nread } });
+      renderNotifications();
+    }
+  });
+}
+
+register('terms', ['admin'], () => renderTermsAndPolicy());
+register('groups', ['admin', 'teacher'], () => renderExamGroups());
+register('group', ['admin', 'teacher', 'student', 'parent'], p => renderExamGroupDetail(+p[0]), 'groups');
+register('appeals', ['admin', 'teacher', 'student', 'parent'], () => renderAppeals());
+register('notices', ['super', 'admin', 'teacher', 'student', 'parent'], () => renderNotifications());

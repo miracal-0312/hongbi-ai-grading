@@ -34,13 +34,19 @@ const SUBJECTS = ['语文', '数学', '英语', '物理', '化学', '生物', '�
 function subjectList() { return `<datalist id="subjlist">${SUBJECTS.map(x => `<option value="${x}">`).join('')}</datalist>`; }
 
 async function newExamModal() {
-  const classes = await api('/api/teacher/classes');
+  const [classes, terms, groups] = await Promise.all([
+    api('/api/teacher/classes'),
+    api('/api/school/terms').catch(() => []),
+    api('/api/exam-groups').catch(() => []),
+  ]);
   if (!classes.length) { toast('你还没有任教班级，请先到“我的班级”用班级邀请码加入', true); location.hash = '#/myclasses'; return; }
   const m = document.createElement('div'); m.className = 'modal';
   m.innerHTML = `<form class="card" style="display:flex;flex-direction:column;gap:12px">
     <h2>新建考试</h2>
     <div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" required placeholder="例如：高三数学 12 月月考"></div>
-    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(classes.find(c => c.subject)?.subject || '数学')}" required>${subjectList()}</div></div>
+    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(classes.find(c => c.subject)?.subject || '数学')}" required>${subjectList()}</div>
+    ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${t.is_current ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
+    ${groups.length ? `<div><label class="f">归属统考批次（选填）</label><select name="group_id"><option value="">单科考试（不归属统考）</option>${groups.map(g => `<option value="${g.id}">${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map((c, i) => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls" value="${c.id}" ${i ? '' : 'checked'}> ${esc(c.name)}</label>`).join('')}</div></div>
     <div><label class="f">试卷类型</label><div class="kindopt">
       <label><input type="radio" name="kind" value="A" checked><b>标准答题卡</b><div class="small muted">系统生成答题卡（定位块、学号涂卡、二维码），学生在答题卡上作答。识别最准，适合正式考试。</div></label>
@@ -59,7 +65,12 @@ async function newExamModal() {
   m.onclick = e => { if (e.target === m) m.remove(); };
   f.onsubmit = guard(async e => {
     e.preventDefault();
-    const body = { title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value, class_ids: $$('input[name=cls]:checked', m).map(x => +x.value) };
+    const body = {
+      title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value,
+      class_ids: $$('input[name=cls]:checked', m).map(x => +x.value),
+      term_id: f.term_id?.value ? +f.term_id.value : undefined,
+      group_id: f.group_id?.value ? +f.group_id.value : undefined,
+    };
     if (body.kind === 'A') body.layout = { choice: +f.choice.value, multi: +f.multi.value, fill: +f.fill.value, solve: f.solve.value.split(/[,，\s]+/).filter(Boolean).map(Number) };
     const r = await api('/api/exams', { method: 'POST', json: body });
     m.remove(); location.hash = `#/exam/${r.id}/${body.kind === 'A' ? 'key' : 'tpl'}`;
@@ -71,7 +82,9 @@ let EXAM = null, QS = [];
 async function renderExam(id, tab) {
   EXAM = await api(`/api/exams/${id}`);
   const e = EXAM;
-  const tabs = e.can_edit ? [['key', '答案与解析'], ['tpl', e.kind === 'A' ? '答题卡' : '原卷与切题'], ['subs', '答卷批改'], ['stats', '成绩分析']] : [['subs', '答卷'], ['stats', '成绩分析']];
+  const tabs = e.can_edit
+    ? [['key', '答案与解析'], ['tpl', e.kind === 'A' ? '答题卡' : '原卷与切题'], ['subs', '答卷批改'], ['qgrade', '按题复核'], ['stats', '成绩分析']]
+    : (e.can_grade ? [['qgrade', '按题复核'], ['subs', '答卷'], ['stats', '成绩分析']] : [['subs', '答卷'], ['qgrade', '按题查看'], ['stats', '成绩分析']]);
   if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
   main.innerHTML = `<div class="head"><a href="#/exams" class="btn ghost sm">← 考试</a><h1>${esc(e.title)}</h1>
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
@@ -99,20 +112,36 @@ async function renderExam(id, tab) {
       const r = $('#reloadexam'); if (r) r.onclick = () => { LEAVE_GUARD = null; route(); };
     } else route();
   }, x => x.status !== 'building');
-  ({ key: tabKey, tpl: tabTpl, subs: tabSubs, stats: tabStats }[tab] || tabKey)(e);
+  ({ key: tabKey, tpl: tabTpl, subs: tabSubs, qgrade: window.tabByQuestion, stats: tabStats }[tab] || tabKey)(e);
 }
 
 async function editExamModal() {
-  const e = EXAM, classes = await api('/api/teacher/classes');
+  const e = EXAM;
+  const [classes, terms, groups] = await Promise.all([
+    api('/api/teacher/classes'),
+    api('/api/school/terms').catch(() => []),
+    api('/api/exam-groups').catch(() => []),
+  ]);
   const cur = new Set(e.class_ids || []);
   modal(`<h2>编辑考试</h2><div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" value="${esc(e.title)}" required></div>
-    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(e.subject || '')}" required>${subjectList()}</div></div>
+    <div><label class="f">学科</label><input type="text" name="subject" list="subjlist" value="${esc(e.subject || '')}" required>${subjectList()}</div>
+    ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${e.term_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
+    ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
+    <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评</label>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
     <div class="small muted" style="margin-top:4px">去掉某个班级后，该班学生的答卷仍然保留，但不再计入名单对照。</div></div>`,
-    async d => {
+    async (d, form) => {
       const class_ids = classes.filter(c => d['cls' + c.id]).map(c => c.id);
       if (!class_ids.length) throw new Error('请至少选择一个班级');
-      await api(`/api/exams/${e.id}`, { method: 'PATCH', json: { title: d.title, subject: d.subject, class_ids } }); toast('已保存'); route();
+      await api(`/api/exams/${e.id}`, {
+        method: 'PATCH',
+        json: {
+          title: d.title, subject: d.subject, class_ids,
+          term_id: d.term_id ? +d.term_id : null,
+          group_id: d.group_id ? +d.group_id : null,
+          blind_review: !!form.elements.blind_review?.checked,
+        },
+      }); toast('已保存'); route();
     });
 }
 
@@ -129,18 +158,22 @@ function bindOriginal() {
   });
 }
 
-let QS_SAVED = '[]', QOPEN = new Set();
+let QS_SAVED = '[]', QOPEN = new Set(), KP_SUGGEST = [];
 const qsDirty = () => JSON.stringify(QS) !== QS_SAVED;
 function tabKey(e) {
   QS = JSON.parse(JSON.stringify(e.questions)); QS_SAVED = JSON.stringify(QS); QOPEN = new Set();
   LEAVE_GUARD = qsDirty;
   const T = $('#tab');
+  api('/api/knowledge-points?subject=' + encodeURIComponent(e.subject || '')).then(list => {
+    KP_SUGGEST = list.map(x => x.name);
+    const dl = $('#kplist'); if (dl) dl.innerHTML = KP_SUGGEST.map(x => `<option value="${esc(x)}">`).join('');
+  }).catch(() => {});
   T.innerHTML = `<div class="card" style="margin-bottom:14px"><div class="row">
       <div style="flex:1;min-width:240px"><b>题目、标准答案与解析</b><div class="small muted">${CFG?.solve ? '上传原卷后，AI 会自动识别每道题、解出答案、生成得分点和解析。AI 的答案请老师审核后再批改。' : '当前没有配置解题模型，不能自动解题，请手动填写答案。请平台管理员在“模型与厂商”里配置后可自动生成。'}</div></div>
       ${originalUploader(e.kind === 'B' ? (e.pages.length ? '重新上传原卷' : '上传原卷') : '上传原卷让 AI 解题')}
       <button class="btn" id="save">保存</button></div></div>
     ${e.kind === 'B' && !e.pages.length ? `<div class="card empty"><b>先上传原卷</b>“在试卷上作答”需要一份空白原卷（照片或 PDF）作为模板，系统会自动切题。</div>` : ''}
-    <div id="qsync"></div><div id="qlist"></div>${e.kind === 'B' ? '<button class="btn ghost" id="addq">＋ 添加题目</button>' : ''}`;
+    <div id="qsync"></div><datalist id="kplist">${KP_SUGGEST.map(x => `<option value="${esc(x)}">`).join('')}</datalist><div id="qlist"></div>${e.kind === 'B' ? '<button class="btn ghost" id="addq">＋ 添加题目</button>' : ''}`;
   bindOriginal();
   drawQs();
   $('#save').onclick = guard(saveQs);
@@ -165,7 +198,7 @@ function drawQs() {
       <div><label class="f">标准答案${q.qtype === 'choice' || q.qtype === 'multi' ? '（选项字母，如 B / ACD）' : '（最终结果）'}</label><input type="text" data-k="answer" value="${esc(q.answer)}" placeholder="${q.qtype === 'solve' ? '如 x = 7；多问用分号分隔' : ''}" style="${q.answer ? '' : 'border-color:var(--red)'}"></div>
       <div class="row" style="gap:6px">${q.ai_generated ? '<span class="pill warn" title="由 AI 生成，请核对">AI</span>' : ''}${EXAM.kind === 'B' ? `<button class="btn ghost sm" data-del="${i}">删除</button>` : ''}</div></div>
     <div class="two"><div><label class="f">题干</label><textarea data-k="stem" rows="2" placeholder="可留空">${esc(q.stem)}</textarea></div>
-      <div><label class="f">知识点（用“、”分隔）</label><input type="text" data-k="knowledge" value="${esc(q.knowledge)}" placeholder="如 导数的应用"></div></div>
+      <div><label class="f">知识点（用“、”分隔）</label><input type="text" data-k="knowledge" list="kplist" value="${esc(q.knowledge)}" placeholder="如 导数的应用"></div></div>
     <details ${QOPEN.has(i) || (q.qtype === 'solve' && !QOPEN.size) ? 'open' : ''}><summary>标准解答、得分点与解析</summary>
       ${q.qtype === 'solve' ? `<label class="f" style="margin-top:8px">得分点（分值之和应等于本题分值）</label><div data-rub="${i}">${(q.rubric || []).map((r, j) => `<div class="rub"><input type="text" data-rk="point" data-j="${j}" value="${esc(r.point)}" placeholder="得分点"><input type="number" step="0.5" data-rk="score" data-j="${j}" value="${esc(r.score)}"><button type="button" class="btn ghost sm" data-rdel="${j}">×</button></div>`).join('')}</div>
       <button type="button" class="btn ghost sm" data-radd="${i}">＋ 得分点</button>` : ''}
@@ -425,7 +458,15 @@ async function tabStats(e) {
         <td style="width:16%"><div class="bar ${q.rate >= .8 ? 'ok' : ''}"><i style="width:${q.rate * 100}%"></i></div></td><td class="n">${pct(q.correct_rate)}</td>
         <td class="small">${q.errors.map(([k, n]) => `${esc(k)} ×${n}`).join('，')}</td></tr>`).join('')}</table></div>
     <div class="card"><h3 style="font-size:16px;margin-bottom:8px">成绩排名</h3><table><tr><th>#</th><th>学生</th>${s.classes.length > 1 ? '<th>班级</th>' : ''}<th class="n">得分</th><th></th></tr>
-      ${s.ranking.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)} <span class="small muted">${esc(r.student_no)}</span></td>${s.classes.length > 1 ? `<td class="small">${esc(r.class_name)}</td>` : ''}<td class="n"><b>${fmt(r.total)}</b></td><td class="n"><a class="btn ghost sm" href="#/sub/${r.id}">答卷</a></td></tr>`).join('')}</table></div>`;
+      ${s.ranking.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)} <span class="small muted">${esc(r.student_no)}</span></td>${s.classes.length > 1 ? `<td class="small">${esc(r.class_name)}</td>` : ''}<td class="n"><b>${fmt(r.total)}</b></td><td class="n"><a class="btn ghost sm" href="#/sub/${r.id}">答卷</a></td></tr>`).join('')}</table></div>
+    ${(s.score_bands || []).length ? `<div class="card" style="margin-top:14px"><h3 style="font-size:16px;margin-bottom:8px">分数段累计统计表</h3>
+      <div class="tbl-wrap"><table class="small"><tr><th>分数段</th><th class="n">段内人数</th><th class="n">累计人数（含以上）</th><th class="n">累计占比</th></tr>
+      ${s.score_bands.map(b => `<tr><td>${esc(b.label)}</td><td class="n">${b.count}</td><td class="n"><b>${b.cum_count}</b></td><td class="n">${pct(b.cum_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
+    ${s.warnings && (s.warnings.declining?.length || s.warnings.borderline_pass?.length || s.warnings.borderline_excellent?.length) ? `<div class="card" style="margin-top:14px"><h3 style="font-size:16px;margin-bottom:8px">学情预警（退步与临界生）</h3>
+      ${s.warnings.declining?.length ? `<div style="margin-bottom:10px"><b class="small" style="color:var(--red)">较上次同科明显下滑（≥10%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.declining.map(w => `<a class="pill red" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)}（降 ${fmt(w.drop_pct)}%）</a>`).join('')}</div></div>` : ''}
+      ${s.warnings.borderline_pass?.length ? `<div style="margin-bottom:10px"><b class="small">及格线临界生（55%–65%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.borderline_pass.map(w => `<a class="pill warn" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)} ${fmt(w.total)}分</a>`).join('')}</div></div>` : ''}
+      ${s.warnings.borderline_excellent?.length ? `<div><b class="small">优秀线临界生（80%–88%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.borderline_excellent.map(w => `<a class="pill ok" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)} ${fmt(w.total)}分</a>`).join('')}</div></div>` : ''}
+    </div>` : ''}`;
   bindBar();
 }
 

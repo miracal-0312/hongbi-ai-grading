@@ -1,0 +1,839 @@
+"""学校管理进阶接口：学年学期、学校级合规策略、多科统考批次、协同阅卷/按题流水复核、判分申诉、站内通知、知识点词库与错题本 PDF。"""
+from __future__ import annotations
+
+import csv
+import io
+
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
+
+from .. import auth, campus, db, pipeline, render, stats, sysconf
+from .common import body, csv_cell, me, ok, pint
+
+
+def _require_principal(u: dict) -> None:
+    if not auth.staff_capabilities(u)["is_principal"]:
+        raise PermissionError("仅校长或平台管理员可执行此操作")
+
+
+def _require_manage(u: dict) -> dict:
+    cap = auth.staff_capabilities(u)
+    if not cap["can_manage_classes"]:
+        raise PermissionError("仅校长或学部负责人可执行此操作")
+    return cap
+
+
+# ---------------------------------------------------------------- 1. 学年学期
+@auth.require("admin", "teacher")
+async def terms_list(request: Request):
+    return ok(campus.list_terms(me(request)["school_id"]))
+
+
+@auth.require("admin")
+async def terms_create(request: Request):
+    u = me(request)
+    _require_principal(u)
+    sid = u["school_id"]
+    b = await body(request)
+    name = str(b.get("name") or "").strip()[:50]
+    if not name:
+        raise ValueError("请填写学期名称（如 2026-2027学年第一学期）")
+    if db.one("SELECT id FROM terms WHERE school_id=? AND lower(trim(name))=lower(?)", sid, name):
+        raise ValueError(f"学期“{name}”已存在")
+    start_date = str(b.get("start_date") or "").strip()[:20]
+    end_date = str(b.get("end_date") or "").strip()[:20]
+    set_cur = bool(b.get("set_current"))
+    with db.tx():
+        if set_cur:
+            db.run("UPDATE terms SET is_current=0 WHERE school_id=?", sid)
+        tid = db.insert(
+            "terms", school_id=sid, name=name, start_date=start_date, end_date=end_date,
+            is_current=1 if set_cur else 0, archived=0, created_at=db.now(),
+        )
+    sysconf.audit(request, "term_create", name, "设为当前学期" if set_cur else "")
+    return ok({"id": tid})
+
+
+@auth.require("admin")
+async def terms_patch(request: Request):
+    u = me(request)
+    _require_principal(u)
+    sid = u["school_id"]
+    tid = pint(request)
+    t = db.one("SELECT * FROM terms WHERE id=? AND school_id=?", tid, sid)
+    if not t:
+        raise LookupError("学期不存在")
+    b = await body(request)
+    fields, notes = {}, []
+    if "name" in b:
+        nm = str(b.get("name") or "").strip()[:50]
+        if not nm:
+            raise ValueError("学期名称不能为空")
+        if db.one("SELECT id FROM terms WHERE school_id=? AND lower(trim(name))=lower(?) AND id!=?", sid, nm, tid):
+            raise ValueError(f"学期“{nm}”已存在")
+        fields["name"] = nm
+        notes.append(f"改名 {nm}")
+    if "start_date" in b:
+        fields["start_date"] = str(b.get("start_date") or "").strip()[:20]
+    if "end_date" in b:
+        fields["end_date"] = str(b.get("end_date") or "").strip()[:20]
+    if "archived" in b:
+        arch = 1 if b["archived"] else 0
+        if arch and t.get("is_current") and not b.get("set_current"):
+            raise ValueError("当前激活学期不能直接归档，请先切换其他学期为当前学期")
+        fields["archived"] = arch
+        notes.append("归档" if arch else "恢复")
+    with db.tx():
+        if b.get("set_current"):
+            db.run("UPDATE terms SET is_current=0 WHERE school_id=?", sid)
+            fields["is_current"] = 1
+            fields["archived"] = 0
+            notes.append("设为当前学期")
+        if fields:
+            db.update("terms", "id=?", (tid,), **fields)
+    if notes:
+        sysconf.audit(request, "term_update", fields.get("name", t["name"]), "；".join(notes))
+    return ok()
+
+
+# ---------------------------------------------------------------- 2. 学校级合规策略
+@auth.require("admin", "teacher")
+async def school_policy_get(request: Request):
+    return ok(campus.school_policy(me(request)["school_id"]))
+
+
+@auth.require("admin")
+async def school_policy_put(request: Request):
+    u = me(request)
+    _require_principal(u)
+    b = await body(request)
+    after = campus.update_school_policy(u["school_id"], b, u["id"])
+    sysconf.audit(
+        request, "school_settings_update", "学校合规策略",
+        f"成绩={after['score_display']}；排名={after['rank_visibility']}；班均={after['show_class_avg_to_family']}；申诉={after['allow_regrade_request']}",
+    )
+    return ok(after)
+
+
+# ---------------------------------------------------------------- 3. 学生班级历史
+@auth.require("admin", "teacher")
+async def student_history(request: Request):
+    u = me(request)
+    st = auth.check_student(u, pint(request))
+    rows = db.q(
+        """SELECT h.*, COALESCE(t.name, '') AS term_name
+           FROM student_class_history h
+           LEFT JOIN terms t ON t.id=h.term_id
+           WHERE h.student_id=? ORDER BY h.id DESC""",
+        st["id"],
+    )
+    return ok({"student": {"id": st["id"], "name": st["name"], "student_no": st["student_no"],
+                           "enroll_status": st.get("enroll_status") or "active"}, "history": rows})
+
+
+# ---------------------------------------------------------------- 4. 多科统考 / 联考批次
+def _user_school_for_groups(u: dict, student_id: int | None = None) -> int | None:
+    if u.get("school_id"):
+        return u["school_id"]
+    if u["role"] == "parent":
+        if student_id:
+            st = auth.check_student(u, student_id)
+            return st["school_id"]
+        cids = auth.child_ids(u["id"])
+        if cids:
+            st = db.one("SELECT school_id FROM students WHERE id=?", cids[0])
+            return st["school_id"] if st else None
+    return None
+
+
+@auth.require("admin", "teacher", "student", "parent")
+async def exam_groups_list(request: Request):
+    u = me(request)
+    p = request.query_params
+    st_id = int(p["student_id"]) if p.get("student_id") else (auth.student_id_of(u["id"]) if u["role"] == "student" else None)
+    sid = _user_school_for_groups(u, st_id)
+    if not sid:
+        return ok([])
+    conds, args = ["g.school_id=?"], [sid]
+    if p.get("term_id"):
+        conds.append("g.term_id=?")
+        args.append(int(p["term_id"]))
+    rows = db.q(
+        f"""SELECT g.*, COALESCE(t.name, '') AS term_name,
+                   (SELECT COUNT(*) FROM exams e WHERE e.group_id=g.id) AS exam_count
+            FROM exam_groups g
+            LEFT JOIN terms t ON t.id=g.term_id
+            WHERE {' AND '.join(conds)}
+            ORDER BY g.id DESC""",
+        *args,
+    )
+    for r in rows:
+        r["kind_name"] = campus.EXAM_GROUP_KINDS.get(r["kind"], r["kind"])
+    return ok(rows)
+
+
+@auth.require("admin")
+async def exam_groups_create(request: Request):
+    u = me(request)
+    cap = _require_manage(u)
+    sid = u["school_id"]
+    b = await body(request)
+    title = str(b.get("title") or "").strip()[:60]
+    if not title:
+        raise ValueError("请填写统考名称（如 2026上学期高三期中联考）")
+    kind = str(b.get("kind") or "monthly").strip()
+    if kind not in campus.EXAM_GROUP_KINDS:
+        kind = "monthly"
+    div = str(b.get("division") or "").strip()
+    if div and div not in auth.DIVISIONS:
+        raise ValueError("学部无效")
+    if not cap["is_principal"]:
+        if not div:
+            div = next(iter(cap["manage_divisions"])) if len(cap["manage_divisions"]) == 1 else ""
+        if not div or div not in cap["manage_divisions"]:
+            raise PermissionError("学部负责人只能在自己负责的学部创建统考批次")
+    grade = str(b.get("grade") or "").strip()[:20]
+    tid = int(b["term_id"]) if b.get("term_id") else campus.current_term_id(sid)
+    if tid and not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", tid, sid):
+        raise ValueError("所选学期不存在")
+    gid = db.insert(
+        "exam_groups", school_id=sid, term_id=tid, title=title, kind=kind,
+        division=div, grade=grade, created_by=u["id"], created_at=db.now(),
+    )
+    sysconf.audit(request, "exam_group_create", title, campus.EXAM_GROUP_KINDS[kind])
+    return ok({"id": gid})
+
+
+@auth.require("admin")
+async def exam_groups_patch(request: Request):
+    u = me(request)
+    cap = _require_manage(u)
+    sid = u["school_id"]
+    gid = pint(request)
+    g = db.one("SELECT * FROM exam_groups WHERE id=? AND school_id=?", gid, sid)
+    if not g:
+        raise LookupError("统考批次不存在")
+    if not cap["is_principal"] and (g.get("division") not in cap["manage_divisions"]):
+        raise PermissionError("没有权限修改其他学部的统考批次")
+    b = await body(request)
+    fields = {}
+    if str(b.get("title") or "").strip():
+        fields["title"] = str(b["title"]).strip()[:60]
+    if b.get("kind") in campus.EXAM_GROUP_KINDS:
+        fields["kind"] = b["kind"]
+    if "grade" in b:
+        fields["grade"] = str(b.get("grade") or "").strip()[:20]
+    if b.get("term_id"):
+        tid = int(b["term_id"])
+        if not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", tid, sid):
+            raise ValueError("所选学期不存在")
+        fields["term_id"] = tid
+    if fields:
+        db.update("exam_groups", "id=?", (gid,), **fields)
+        sysconf.audit(request, "exam_group_update", fields.get("title", g["title"]))
+    return ok()
+
+
+@auth.require("admin")
+async def exam_groups_delete(request: Request):
+    u = me(request)
+    cap = _require_manage(u)
+    sid = u["school_id"]
+    gid = pint(request)
+    g = db.one("SELECT * FROM exam_groups WHERE id=? AND school_id=?", gid, sid)
+    if not g:
+        raise LookupError("统考批次不存在")
+    if not cap["is_principal"] and (g.get("division") not in cap["manage_divisions"]):
+        raise PermissionError("没有权限删除其他学部的统考批次")
+    with db.tx():
+        db.run("UPDATE exams SET group_id=NULL WHERE group_id=?", gid)
+        db.run("DELETE FROM exam_groups WHERE id=?", gid)
+    sysconf.audit(request, "exam_group_delete", g["title"])
+    return ok()
+
+
+def _group_scope_for_user(u: dict, g: dict, request: Request):
+    if u["role"] in ("student", "parent"):
+        if u["role"] == "student":
+            st_id = auth.student_id_of(u["id"])
+            if not st_id:
+                raise PermissionError("没有学生档案")
+            st = auth.check_student(u, st_id)
+        else:
+            raw_sid = request.query_params.get("student_id")
+            cids = auth.child_ids(u["id"])
+            st_id = int(raw_sid) if raw_sid else (cids[0] if cids else 0)
+            if not st_id:
+                raise PermissionError("未绑定孩子")
+            st = auth.check_student(u, st_id)
+        if st["school_id"] != g["school_id"]:
+            raise PermissionError("没有权限查看该统考")
+        return None, st["id"], True
+    if g["school_id"] != u.get("school_id"):
+        raise PermissionError("没有权限查看该统考")
+    p_cids = auth.school_panel_class_ids(u)
+    if p_cids is None:
+        return None, None, False
+    t_cids = [] if u.get("acting_super") else auth.teacher_class_ids(u["id"])
+    allowed = sorted(set(p_cids) | set(t_cids))
+    return allowed, None, False
+
+
+@auth.require("admin", "teacher", "student", "parent")
+async def exam_group_summary_get(request: Request):
+    u = me(request)
+    gid = pint(request)
+    g = db.one("SELECT * FROM exam_groups WHERE id=?", gid)
+    if not g:
+        raise LookupError("统考批次不存在")
+    allowed, st_id, pub_only = _group_scope_for_user(u, g, request)
+    res = campus.exam_group_summary(gid, allowed_class_ids=allowed, student_id=st_id, published_only=pub_only)
+    if u["role"] in ("student", "parent"):
+        pol = campus.school_policy(g["school_id"])
+        res["policy"] = pol
+        for s in res["students"]:
+            if pol["rank_visibility"] == "hide":
+                s["rank"] = None
+                s["class_rank"] = None
+    return ok(res)
+
+
+@auth.require("admin", "teacher")
+async def exam_group_scores_csv(request: Request):
+    u = me(request)
+    gid = pint(request)
+    g = db.one("SELECT * FROM exam_groups WHERE id=?", gid)
+    if not g:
+        raise LookupError("统考批次不存在")
+    allowed, _, _ = _group_scope_for_user(u, g, request)
+    res = campus.exam_group_summary(gid, allowed_class_ids=allowed)
+    exams = res["exams"]
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.writer(buf)
+    w.writerow(["总排名", "班排名", "班级", "学号", "姓名", "总分", "满分", "得分率", "等级", "偏科提示"]
+               + [csv_cell(f"{e['subject'] or e['title']}") for e in exams])
+    for s in res["students"]:
+        w.writerow(
+            [s["rank"], s["class_rank"], csv_cell(s["class_name"]), csv_cell(s["student_no"]), csv_cell(s["name"]),
+             s["total"], s["max_total"], f"{round(s['rate'] * 100, 1)}%", s["grade_level"],
+             csv_cell("、".join(s["weak_subjects"]))]
+            + [s["scores"].get(str(e["id"]), {}).get("total", "") for e in exams]
+        )
+    return Response(
+        buf.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="exam_group_{gid}.csv"'},
+    )
+
+
+# ---------------------------------------------------------------- 5. 协同阅卷 & 按题流水复核
+@auth.require("teacher", "admin")
+async def exam_graders_get(request: Request):
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    rows = db.q(
+        """SELECT g.id, g.user_id, g.scope_type, g.scope_values, u.name, u.login
+           FROM exam_graders g JOIN users u ON u.id=g.user_id
+           WHERE g.exam_id=? ORDER BY g.id""",
+        e["id"],
+    )
+    candidates = db.q(
+        """SELECT id, name, login FROM users
+           WHERE school_id=? AND status='active' AND (role='teacher' OR can_teach=1) AND id!=?
+           ORDER BY name""",
+        e["school_id"], e["owner_id"],
+    )
+    return ok({"graders": rows, "candidates": candidates, "blind_review": bool(e.get("blind_review"))})
+
+
+@auth.require("teacher")
+async def exam_graders_put(request: Request):
+    u = me(request)
+    e = auth.check_exam(u, pint(request), write=True)
+    b = await body(request)
+    raw = b.get("graders")
+    if not isinstance(raw, list):
+        raise ValueError("graders 必须是列表")
+    cleaned = []
+    assigned_uids = []
+    for g in raw[:50]:
+        if not isinstance(g, dict):
+            continue
+        uid = int(g.get("user_id") or 0)
+        if not uid or uid == e["owner_id"]:
+            continue
+        tu = db.one("SELECT id, name FROM users WHERE id=? AND school_id=? AND status='active' AND (role='teacher' OR can_teach=1)", uid, e["school_id"])
+        if not tu:
+            raise ValueError("只能分配本校在职教师参与协同阅卷")
+        st = str(g.get("scope_type") or "questions").strip()
+        if st not in ("all", "questions", "classes"):
+            raise ValueError("分配维度仅支持 all / questions / classes")
+        vals = g.get("scope_values") or []
+        if not isinstance(vals, list):
+            raise ValueError("scope_values 必须是列表")
+        if st == "questions":
+            vals = [str(v).strip()[:20] for v in vals if str(v).strip()]
+        elif st == "classes":
+            vals = [int(v) for v in vals]
+        else:
+            vals = []
+        cleaned.append((uid, st, vals))
+        assigned_uids.append(uid)
+
+    with db.tx():
+        db.run("DELETE FROM exam_graders WHERE exam_id=?", e["id"])
+        now = db.now()
+        for uid, st, vals in cleaned:
+            db.insert("exam_graders", exam_id=e["id"], user_id=uid, scope_type=st, scope_values=vals, created_at=now)
+        if "blind_review" in b:
+            db.update("exams", "id=?", (e["id"],), blind_review=1 if b["blind_review"] else 0)
+    if assigned_uids:
+        campus.notify(
+            assigned_uids, "co_grade", f"受邀协同阅卷：{e['title']}",
+            f"{u['name']} 邀请你参与《{e['title']}》的协同复核，请前往按题复核页查看任务。",
+            f"#/exam/{e['id']}/qgrade", e["school_id"],
+        )
+    sysconf.audit(request, "exam_graders_update", e["title"], f"分配 {len(cleaned)} 条协同阅卷任务")
+    return ok({"count": len(cleaned)})
+
+
+def _check_can_grade_item(u: dict, e: dict, item: dict, sub: dict) -> None:
+    if not u.get("acting_super") and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]:
+        return
+    if not campus.is_exam_grader(u, e):
+        raise PermissionError("只有出卷人或受邀协批教师可以修改本题分数")
+    qnos, cids = campus.grader_filter(u, e)
+    if qnos is not None and str(item["qno"]) not in qnos:
+        raise PermissionError(f"你未被分配批改第 {item['qno']} 题")
+    if cids is not None:
+        st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub.get("student_id") else None
+        if not st or st["class_id"] not in cids:
+            raise PermissionError("你未被分配批改该班级的答卷")
+
+
+@auth.require("teacher", "admin")
+async def exam_by_question(request: Request):
+    """按题流水复核视图（Gradescope / 七天网络模式）：展示某题全班切图，支持匿名盲评。"""
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    is_owner = (not u.get("acting_super")) and e["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
+    is_grader = campus.is_exam_grader(u, e)
+    qnos_allowed, cids_grader = campus.grader_filter(u, e) if (is_owner or is_grader) else (None, None)
+    vis_cids = auth.exam_visible_class_ids(u, e)
+
+    qs = db.q("SELECT * FROM questions WHERE exam_id=? ORDER BY sort, CAST(qno AS INTEGER)", e["id"])
+    if not is_owner and is_grader and qnos_allowed is not None:
+        qs = [q for q in qs if str(q["qno"]) in qnos_allowed]
+
+    # 汇总每题待复核与总数
+    subs = db.q(
+        """SELECT s.id, s.student_id, s.source_name, s.published, st.name, st.student_no, st.class_id, c.name AS class_name
+           FROM submissions s
+           LEFT JOIN students st ON st.id=s.student_id
+           LEFT JOIN classes c ON c.id=st.class_id
+           WHERE s.exam_id=? AND s.status='done' ORDER BY s.id""",
+        e["id"],
+    )
+    if vis_cids is not None:
+        vset = set(vis_cids)
+        subs = [s for s in subs if s["class_id"] in vset]
+    if not is_owner and is_grader and cids_grader is not None:
+        subs = [s for s in subs if s["class_id"] in cids_grader]
+
+    sub_map = {s["id"]: s for s in subs}
+    sub_ids = list(sub_map)
+    q_counts: dict[str, dict] = {str(q["qno"]): {"qno": str(q["qno"]), "qtype": q["qtype"], "score": q["score"], "total": 0, "pending": 0} for q in qs}
+    if sub_ids:
+        marks = ",".join("?" * len(sub_ids))
+        for r in db.q(f"SELECT qno, needs_review, reviewed FROM items WHERE submission_id IN ({marks})", *sub_ids):
+            qn = str(r["qno"])
+            if qn in q_counts:
+                q_counts[qn]["total"] += 1
+                if r["needs_review"] and not r["reviewed"]:
+                    q_counts[qn]["pending"] += 1
+
+    target_qno = request.query_params.get("qno") or (str(qs[0]["qno"]) if qs else "")
+    cur_q = next((q for q in qs if str(q["qno"]) == str(target_qno)), None)
+    only_review = request.query_params.get("only_review") == "1"
+    blind = bool(e.get("blind_review")) and not (is_owner and request.query_params.get("reveal") == "1")
+
+    items_out = []
+    if cur_q and sub_ids:
+        marks = ",".join("?" * len(sub_ids))
+        rows = db.q(
+            f"SELECT * FROM items WHERE submission_id IN ({marks}) AND qno=? ORDER BY needs_review DESC, reviewed ASC, id ASC",
+            *sub_ids, str(cur_q["qno"]),
+        )
+        for idx, it in enumerate(rows, start=1):
+            if only_review and not (it["needs_review"] and not it["reviewed"]):
+                continue
+            s = sub_map[it["submission_id"]]
+            items_out.append({
+                "id": it["id"], "submission_id": it["submission_id"], "qno": it["qno"],
+                "crop": it.get("crop") or "",
+                "recognized": it.get("recognized") or "",
+                "student_answer": it.get("student_answer") or "",
+                "score": it.get("score") or 0, "max_score": it.get("max_score") or 0,
+                "correct": bool(it.get("correct")),
+                "step_scores": it.get("step_scores") or [],
+                "feedback": it.get("feedback") or "",
+                "confidence": it.get("confidence") or "medium",
+                "needs_review": bool(it.get("needs_review")),
+                "reviewed": bool(it.get("reviewed")),
+                "published": bool(s.get("published")),
+                "student_label": f"匿名答卷 #{idx}" if blind else (f"{s['name']}（{s['student_no']}）" if s.get("name") else f"未识别（{s['source_name']}）"),
+                "class_name": "" if blind else (s.get("class_name") or ""),
+            })
+
+    return ok({
+        "exam": {"id": e["id"], "title": e["title"], "subject": e["subject"], "blind_review": bool(e.get("blind_review"))},
+        "blind": blind,
+        "can_grade": is_owner or is_grader,
+        "is_owner": is_owner,
+        "questions": list(q_counts.values()),
+        "question": cur_q,
+        "items": items_out,
+    })
+
+
+def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> None:
+    q = db.one("SELECT rubric FROM questions WHERE exam_id=? AND qno=?", e["id"], row["qno"])
+    rub = (q.get("rubric") or []) if q else []
+    mx = float(row["max_score"] or 0)
+    fields = {"reviewed": 1, "reviewed_by": grader_uid, "reviewed_at": db.now()}
+    steps = None
+    if isinstance(b.get("step_scores"), list):
+        if len(b["step_scores"]) != len(rub):
+            raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
+        steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(b["step_scores"], rub)]
+        fields["step_scores"] = steps
+        b = {**b, "score": sum(steps)}
+    if "score" in b and b["score"] is not None:
+        sc = max(0.0, min(mx, float(b["score"])))
+        if steps is None and row.get("step_scores") and abs(sc - float(row.get("score") or 0)) > 1e-9:
+            fields["step_scores"] = []
+        fields.update(
+            score=sc, correct=int(mx > 0 and sc >= mx),
+            marks=pipeline.retick_marks(row.get("marks"), sc, mx, steps, rub),
+        )
+    if "feedback" in b and b["feedback"] is not None:
+        fields["feedback"] = str(b["feedback"])[:2000]
+    db.update("items", "id=?", (row["id"],), **fields)
+    pipeline.recompute_total(row["submission_id"])
+
+
+@auth.require("teacher")
+async def exam_item_grade(request: Request):
+    """按题复核快捷改分/确认（出卷人及受邀协批教师可用）。"""
+    u = me(request)
+    eid = pint(request)
+    item_id = pint(request, "item_id")
+    e = auth.check_exam(u, eid)
+    row = db.one("SELECT * FROM items WHERE id=?", item_id)
+    if not row:
+        raise LookupError("题目记录不存在")
+    sub = db.one("SELECT * FROM submissions WHERE id=? AND exam_id=?", row["submission_id"], eid)
+    if not sub:
+        raise LookupError("答卷不属于本场考试")
+    _check_can_grade_item(u, e, row, sub)
+    b = await body(request)
+    _apply_item_grade(e, row, b, u["id"])
+    return ok(db.one("SELECT id, score, max_score, correct, step_scores, feedback, needs_review, reviewed FROM items WHERE id=?", item_id))
+
+
+# ---------------------------------------------------------------- 6. 判分复核申诉
+@auth.require("student", "parent")
+async def appeal_create(request: Request):
+    u = me(request)
+    sid = pint(request)
+    sub = auth.check_submission_view(u, sid)
+    e = db.one("SELECT * FROM exams WHERE id=?", sub["exam_id"])
+    if not e:
+        raise LookupError("考试不存在")
+    pol = campus.school_policy(e["school_id"])
+    if not pol.get("allow_regrade_request", True):
+        raise PermissionError("学校当前已关闭线上判分复核申请")
+    b = await body(request)
+    item_id = int(b.get("item_id") or 0)
+    reason = str(b.get("reason") or "").strip()[:400]
+    if not reason:
+        raise ValueError("请填写复核疑问说明")
+    it = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", item_id, sid)
+    if not it:
+        raise LookupError("题目不存在")
+    if db.one("SELECT id FROM regrade_requests WHERE item_id=? AND status='pending'", item_id):
+        raise ValueError("这道题已有待处理的复核申请，请等待老师反馈")
+    rid = db.insert(
+        "regrade_requests", school_id=e["school_id"], exam_id=e["id"], submission_id=sid,
+        item_id=item_id, qno=it["qno"], requester_id=u["id"], requester_role=u["role"],
+        reason=reason, status="pending", reply="", handler_id=None, created_at=db.now(), handled_at=0,
+    )
+    # 通知出卷教师及协批教师
+    graders = [r["user_id"] for r in db.q("SELECT user_id FROM exam_graders WHERE exam_id=?", e["id"])]
+    campus.notify(
+        [e["owner_id"], *graders], "appeal", f"收到判分复核申请：{e['title']} 第 {it['qno']} 题",
+        f"{u['name']} 提出复核：{reason[:120]}", f"#/appeals", e["school_id"],
+    )
+    return ok({"id": rid})
+
+
+@auth.require("teacher", "admin", "student", "parent")
+async def appeals_list(request: Request):
+    u = me(request)
+    status = request.query_params.get("status", "")
+    conds, args = [], []
+    if status in ("pending", "approved", "rejected"):
+        conds.append("r.status=?")
+        args.append(status)
+
+    if u["role"] in ("student", "parent"):
+        conds.append("r.requester_id=?")
+        args.append(u["id"])
+        rows = db.q(
+            f"""SELECT r.*, e.title AS exam_title, e.subject, i.score, i.max_score, st.name AS student_name
+                FROM regrade_requests r
+                JOIN exams e ON e.id=r.exam_id
+                LEFT JOIN items i ON i.id=r.item_id
+                LEFT JOIN submissions s ON s.id=r.submission_id
+                LEFT JOIN students st ON st.id=s.student_id
+                WHERE {' AND '.join(conds)}
+                ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 100""",
+            *args,
+        )
+        return ok(rows)
+
+    conds.append("r.school_id=?")
+    args.append(u["school_id"])
+    rows = db.q(
+        f"""SELECT r.*, e.title AS exam_title, e.subject, e.owner_id, e.school_id, e.class_ids,
+                   i.score, i.max_score, i.step_scores, i.feedback,
+                   s.student_id, st.name AS student_name, st.student_no, st.class_id, c.name AS class_name,
+                   req_u.name AS requester_name, h_u.name AS handler_name
+            FROM regrade_requests r
+            JOIN exams e ON e.id=r.exam_id
+            LEFT JOIN items i ON i.id=r.item_id
+            LEFT JOIN submissions s ON s.id=r.submission_id
+            LEFT JOIN students st ON st.id=s.student_id
+            LEFT JOIN classes c ON c.id=st.class_id
+            LEFT JOIN users req_u ON req_u.id=r.requester_id
+            LEFT JOIN users h_u ON h_u.id=r.handler_id
+            WHERE {' AND '.join(conds)}
+            ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 150""",
+        *args,
+    )
+    out = []
+    for r in rows:
+        e_stub = {"id": r["exam_id"], "school_id": r["school_id"], "owner_id": r["owner_id"], "subject": r["subject"], "class_ids": r["class_ids"]}
+        vis = auth.exam_visible_class_ids(u, e_stub)
+        if vis is not None and (not vis or r.get("class_id") not in vis):
+            continue
+        is_owner = (not u.get("acting_super")) and r["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
+        r["can_handle"] = is_owner or campus.is_exam_grader(u, e_stub)
+        out.append(r)
+    return ok(out)
+
+
+@auth.require("teacher")
+async def appeal_handle(request: Request):
+    u = me(request)
+    rid = pint(request)
+    req_row = db.one("SELECT * FROM regrade_requests WHERE id=?", rid)
+    if not req_row:
+        raise LookupError("复核申请不存在")
+    e = auth.check_exam(u, req_row["exam_id"])
+    it = db.one("SELECT * FROM items WHERE id=?", req_row["item_id"])
+    sub = db.one("SELECT * FROM submissions WHERE id=?", req_row["submission_id"])
+    if not it or not sub:
+        raise LookupError("关联答卷已不存在")
+    _check_can_grade_item(u, e, it, sub)
+    b = await body(request)
+    decision = str(b.get("status") or "").strip()
+    if decision not in ("approved", "rejected"):
+        raise ValueError("处理结果必须是 approved 或 rejected")
+    reply = str(b.get("reply") or "").strip()[:500]
+    if decision == "approved" and ("score" in b or "step_scores" in b or "feedback" in b):
+        _apply_item_grade(e, it, b, u["id"])
+    db.update(
+        "regrade_requests", "id=?", (rid,),
+        status=decision, reply=reply, handler_id=u["id"], handled_at=db.now(),
+    )
+    # 通知申请人
+    link = f"#/paper/{sub['id']}/{req_row['qno']}" if req_row["requester_role"] == "student" else f"#/kpaper/{sub['student_id']}/{sub['id']}/{req_row['qno']}"
+    campus.notify(
+        req_row["requester_id"], "appeal_done",
+        f"判分复核已处理：{e['title']} 第 {req_row['qno']} 题",
+        f"处理结果：{'已采纳并更新分数' if decision == 'approved' else '维持原判'}{' · ' + reply if reply else ''}",
+        link, e["school_id"],
+    )
+    sysconf.audit(request, "regrade_request_handle", f"{e['title']} 第{req_row['qno']}题", decision)
+    return ok()
+
+
+# ---------------------------------------------------------------- 7. 站内通知中心
+@auth.require()
+async def notifications_list(request: Request):
+    u = me(request)
+    rows = db.q("SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50", u["id"])
+    unread = db.one("SELECT COUNT(*) AS n FROM notifications WHERE user_id=? AND COALESCE(read_at,0)=0", u["id"])["n"]
+    return ok({"unread": unread, "rows": rows})
+
+
+@auth.require()
+async def notifications_read(request: Request):
+    u = me(request)
+    b = {}
+    try:
+        b = await body(request)
+    except ValueError:
+        pass
+    now = db.now()
+    if b.get("id"):
+        db.run("UPDATE notifications SET read_at=? WHERE id=? AND user_id=?", now, int(b["id"]), u["id"])
+    else:
+        db.run("UPDATE notifications SET read_at=? WHERE user_id=? AND COALESCE(read_at,0)=0", now, u["id"])
+    return ok()
+
+
+# ---------------------------------------------------------------- 8. 标准知识点词库
+@auth.require("admin", "teacher")
+async def kp_list(request: Request):
+    u = me(request)
+    sid = u["school_id"]
+    p = request.query_params
+    conds, args = ["school_id=?"], [sid]
+    if p.get("subject"):
+        conds.append("subject=?")
+        args.append(p["subject"])
+    if p.get("division"):
+        conds.append("division=?")
+        args.append(p["division"])
+    rows = db.q(f"SELECT * FROM knowledge_points WHERE {' AND '.join(conds)} ORDER BY subject, division, name", *args)
+    return ok(rows)
+
+
+@auth.require("admin", "teacher")
+async def kp_create(request: Request):
+    u = me(request)
+    sid = u["school_id"]
+    b = await body(request)
+    subject = str(b.get("subject") or "").strip()[:20]
+    if not subject:
+        raise ValueError("请填写学科")
+    division = str(b.get("division") or "").strip()
+    if division and division not in auth.DIVISIONS:
+        raise ValueError("学部无效")
+    raw_names = b.get("names") if isinstance(b.get("names"), list) else str(b.get("text") or b.get("name") or "").replace("，", "\n").replace("、", "\n").splitlines()
+    added = 0
+    now = db.now()
+    for raw in raw_names[:200]:
+        nm = str(raw or "").strip()[:40]
+        if not nm:
+            continue
+        if not db.one("SELECT id FROM knowledge_points WHERE school_id=? AND division=? AND subject=? AND name=?", sid, division, subject, nm):
+            db.insert("knowledge_points", school_id=sid, division=division, subject=subject, name=nm, created_at=now)
+            added += 1
+    if added:
+        sysconf.audit(request, "kp_update", subject, f"新增 {added} 个知识点")
+    return ok({"added": added})
+
+
+@auth.require("admin")
+async def kp_delete(request: Request):
+    u = me(request)
+    _require_manage(u)
+    kid = pint(request)
+    k = db.one("SELECT * FROM knowledge_points WHERE id=? AND school_id=?", kid, u["school_id"])
+    if not k:
+        raise LookupError("知识点不存在")
+    db.run("DELETE FROM knowledge_points WHERE id=?", kid)
+    sysconf.audit(request, "kp_update", k["subject"], f"删除 {k['name']}")
+    return ok()
+
+
+# ---------------------------------------------------------------- 9. 可打印错题本 PDF
+@auth.require("student", "parent", "teacher", "admin")
+async def wrong_book_pdf(request: Request):
+    u = me(request)
+    p = request.query_params
+    if u["role"] == "student":
+        st_id = auth.student_id_of(u["id"])
+        if not st_id:
+            raise LookupError("没有学生档案")
+        st = auth.check_student(u, st_id)
+    else:
+        st_id = int(p.get("student_id") or 0)
+        if not st_id:
+            raise ValueError("缺少 student_id")
+        st = auth.check_student(u, st_id)
+    scope = auth.student_profile_scope(u, st)
+    term_id = int(p["term_id"]) if p.get("term_id") else None
+    prof = stats.student_profile(
+        st["id"], published_only=scope["published_only"],
+        subjects=scope["subjects"], owner_id=scope["owner_id"], term_id=term_id,
+    )
+    wrong = prof.get("wrong") or []
+    subj = p.get("subject", "").strip()
+    if subj:
+        wrong = [w for w in wrong if w.get("subject") == subj]
+    state = p.get("state", "todo")
+    if state == "todo":
+        wrong = [w for w in wrong if not w.get("mastered")]
+    if not wrong:
+        raise ValueError("当前筛选条件下没有可导出的错题")
+
+    # 补充完整题干、标准答案与解析
+    enriched = []
+    for w in wrong[:80]:
+        q = db.one("SELECT stem, answer, solution, thinking, pitfalls FROM questions WHERE exam_id=? AND qno=?", w["exam_id"], w["qno"]) or {}
+        it = db.one("SELECT student_answer, feedback FROM items WHERE id=?", w["item_id"]) or {}
+        enriched.append({
+            **w,
+            "stem": q.get("stem") or w.get("stem") or "",
+            "answer": q.get("answer") or "",
+            "solution": q.get("solution") or [],
+            "thinking": q.get("thinking") or "",
+            "pitfalls": q.get("pitfalls") or "",
+            "student_answer": it.get("student_answer") or "",
+            "feedback": it.get("feedback") or "",
+        })
+
+    with_answer = p.get("mode", "practice") == "answer"
+    title = f"{st['name']} 错题本{'（含解析）' if with_answer else '（空白重做版）'}"
+    sub = f"学号：{st['student_no']}  ·  学科：{subj or '全部'}  ·  共 {len(enriched)} 题"
+    pdf = await run_in_threadpool(render.wrong_book_pdf, title, sub, enriched, with_answer)
+    return Response(
+        pdf, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="wrong_book_{st["id"]}.pdf"'},
+    )
+
+
+routes = [
+    Route("/api/school/terms", terms_list),
+    Route("/api/school/terms", terms_create, methods=["POST"]),
+    Route("/api/school/terms/{id:int}", terms_patch, methods=["PATCH"]),
+    Route("/api/school/policy", school_policy_get),
+    Route("/api/school/policy", school_policy_put, methods=["PUT"]),
+    Route("/api/school/students/{id:int}/history", student_history),
+    Route("/api/exam-groups", exam_groups_list),
+    Route("/api/exam-groups", exam_groups_create, methods=["POST"]),
+    Route("/api/exam-groups/{id:int}", exam_groups_patch, methods=["PATCH"]),
+    Route("/api/exam-groups/{id:int}", exam_groups_delete, methods=["DELETE"]),
+    Route("/api/exam-groups/{id:int}/summary", exam_group_summary_get),
+    Route("/api/exam-groups/{id:int}/scores.csv", exam_group_scores_csv),
+    Route("/api/exams/{id:int}/graders", exam_graders_get),
+    Route("/api/exams/{id:int}/graders", exam_graders_put, methods=["PUT"]),
+    Route("/api/exams/{id:int}/by-question", exam_by_question),
+    Route("/api/exams/{id:int}/items/{item_id:int}", exam_item_grade, methods=["PATCH"]),
+    Route("/api/submissions/{id:int}/appeals", appeal_create, methods=["POST"]),
+    Route("/api/appeals", appeals_list),
+    Route("/api/appeals/{id:int}/handle", appeal_handle, methods=["POST"]),
+    Route("/api/notifications", notifications_list),
+    Route("/api/notifications/read", notifications_read, methods=["POST"]),
+    Route("/api/knowledge-points", kp_list),
+    Route("/api/knowledge-points", kp_create, methods=["POST"]),
+    Route("/api/knowledge-points/{id:int}", kp_delete, methods=["DELETE"]),
+    Route("/api/student/wrong.pdf", wrong_book_pdf),
+]

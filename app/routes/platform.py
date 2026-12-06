@@ -100,6 +100,8 @@ async def schools_create(request: Request):
     with db.tx():
         sid = db.insert("schools", name=name, teacher_code=auth.new_code(6, "schools", "teacher_code"), created_at=db.now())
         auth.create_user("admin", b.get("admin_login"), b.get("admin_password"), b.get("admin_name") or f"{name}管理员", sid)
+        from .. import campus
+        campus.ensure_current_term(sid)
     sysconf.audit(request, "school_create", name, f'管理员：{b.get("admin_login")}', school_id=sid)
     return ok({"id": sid})
 

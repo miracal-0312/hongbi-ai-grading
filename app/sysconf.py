@@ -144,6 +144,10 @@ ACTIONS = {
     "teacher_create": "新增教师", "teacher_import": "批量导入教职工", "exam_transfer": "移交考试", "class_promote_undo": "撤销升学结转", "parent_bind": "家长绑定", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
     "staff_roles_update": "调整校内职务",
     "exam_delete": "删除考试", "school_enter": "进入学校管理",
+    "term_create": "新建学期", "term_update": "修改学期",
+    "school_settings_update": "修改学校策略",
+    "exam_group_create": "新建统考批次", "exam_group_update": "修改统考批次", "exam_group_delete": "删除统考批次",
+    "exam_graders_update": "分配协同阅卷", "regrade_request_handle": "处理判分申诉", "kp_update": "维护知识点库",
 }
 
 

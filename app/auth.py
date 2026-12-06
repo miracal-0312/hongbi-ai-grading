@@ -15,7 +15,7 @@ from functools import wraps
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import db, sysconf
+from . import campus, db, sysconf
 
 log = logging.getLogger("hongbi.auth")
 
@@ -435,7 +435,7 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
     # 2. 备课组长：管辖学部/年级内对应学科可见
     if e_subj and cap["subject_lead_scopes"]:
         allowed.update(e_cids & set(subject_lead_class_ids(u, e_subj)))
-    # 3. 教学身份：班主任全科可见 / 科任本学科可见
+    # 3. 教学身份：班主任全科可见 / 科任本学科可见 / 受邀协同阅卷教师可见所分配班级
     if not u.get("acting_super"):
         for r in teacher_classes(u["id"]):
             cid = r["class_id"]
@@ -443,6 +443,11 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
                 continue
             if r.get("is_head") or (e_subj and e_subj in parse_subjects(r.get("subject"))):
                 allowed.add(cid)
+        if campus.is_exam_grader(u, e):
+            _, g_cids = campus.grader_filter(u, e)
+            if g_cids is None:
+                return None
+            allowed.update(e_cids & g_cids)
     return sorted(allowed)
 
 
