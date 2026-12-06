@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, stats
+from .. import auth, db, stats, sysconf
 from .common import body, me, ok, pint
 
 MAX_PARENTS_PER_STUDENT = 6
@@ -86,10 +86,15 @@ async def children(request: Request):
 @auth.require("parent")
 async def bind_child(request: Request):
     u = me(request)
+    ip = sysconf.client_ip(request)
+    if sysconf.rate_limited("bind_fail", f"u:{u['id']}", 10) or sysconf.rate_limited("bind_fail", f"ip:{ip}", 20):
+        return auth.err(429, "绑定尝试次数过多，请 5 分钟后再试")
     b = await body(request)
     st = db.one("""SELECT s.*, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                    WHERE s.bind_code=?""", str(b.get("code", "")).strip().upper())
     if not st:
+        sysconf.record_rate("bind_fail", f"u:{u['id']}")
+        sysconf.record_rate("bind_fail", f"ip:{ip}")
         raise ValueError("绑定码不正确。绑定码在孩子的学生端“家长绑定”页，也可以向老师索取")
     if not auth.school_active(st["school_id"]):
         raise ValueError("孩子所在学校已停用，暂不能绑定")

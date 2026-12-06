@@ -147,18 +147,76 @@ ACTIONS = {
 }
 
 
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_RATE_LOCK = threading.Lock()
+
+
+def rate_limited(bucket: str, key: str, limit: int, window: float = 300.0) -> bool:
+    import time as _time
+    now = _time.monotonic()
+    k = f"{bucket}:{key}"
+    with _RATE_LOCK:
+        ts = [t for t in _RATE_BUCKETS.get(k, ()) if now - t < window]
+        if ts:
+            _RATE_BUCKETS[k] = ts
+        else:
+            _RATE_BUCKETS.pop(k, None)
+        return len(ts) >= limit
+
+
+def record_rate(bucket: str, key: str, window: float = 300.0) -> None:
+    import time as _time
+    now = _time.monotonic()
+    k = f"{bucket}:{key}"
+    with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > 10_000:
+            stale = [bk for bk, vals in _RATE_BUCKETS.items() if not vals or now - vals[-1] >= window]
+            for bk in stale:
+                _RATE_BUCKETS.pop(bk, None)
+        _RATE_BUCKETS[k] = [t for t in _RATE_BUCKETS.get(k, ()) if now - t < window] + [now]
+
+
+def clear_rate(bucket: str, key: str) -> None:
+    with _RATE_LOCK:
+        _RATE_BUCKETS.pop(f"{bucket}:{key}", None)
+
+
+def is_trusted_proxy(req) -> bool:
+    """仅当直连来源是回环地址或显式配置在 TRUSTED_PROXY_IPS 中的反代时才信任转发头。"""
+    peer = req.client.host if getattr(req, "client", None) else ""
+    if not peer:
+        return False
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    raw = os.getenv("TRUSTED_PROXY_IPS", "").strip()
+    if not raw:
+        return False
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            if "/" in p:
+                if addr in ipaddress.ip_network(p, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(p):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def client_ip(req) -> str:
-    """仅当直连来源是本机或内网反代时才信任 X-Forwarded-For，防止公网直连伪造审计 IP。"""
+    """仅当直连来源是受信任反代时才读取 X-Forwarded-For，防止公网直连伪造审计与限流 IP。"""
     peer = req.client.host if getattr(req, "client", None) else ""
     xff = req.headers.get("x-forwarded-for", "").split(",")[0].strip() if hasattr(req, "headers") else ""
-    if xff and peer:
-        import ipaddress
-        try:
-            addr = ipaddress.ip_address(peer)
-            if addr.is_loopback or addr.is_private:
-                return xff[:64]
-        except ValueError:
-            pass
+    if xff and is_trusted_proxy(req):
+        return xff[:64]
     return peer[:64]
 
 

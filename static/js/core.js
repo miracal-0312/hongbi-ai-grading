@@ -1,6 +1,5 @@
-/* 核心：登录态、接口调用、按身份生成导航与路由、账号设置 */
-let TOKEN = '';
-try { TOKEN = localStorage.getItem('hb_auth') || ''; } catch { }
+/* 核心：登录态（仅使用 HttpOnly Cookie）、接口调用、按身份生成导航与路由、账号设置 */
+try { localStorage.removeItem('hb_auth'); } catch { }
 let ME = null, CFG = null, timer = null;
 /* 平台管理员“代管”的学校：设置后以该校管理员身份调用学校管理员接口（请求头 X-School） */
 let ACT = null;
@@ -19,11 +18,10 @@ const CAN_MANAGE_CLASSES = () => !!(ME && (ME.can_manage_classes || (ME.role ===
 function toLogin() { try { localStorage.removeItem('hb_auth'); } catch { } location.href = '/login'; }
 
 async function api(path, opt = {}) {
-  const headers = Object.assign({}, opt.headers || {});
-  if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
+  const headers = Object.assign({ 'X-Requested-With': 'fetch' }, opt.headers || {});
   if (ME && ME.role === 'super' && ACT && !headers['X-School']) headers['X-School'] = String(ACT.id);
   if (opt.json !== undefined) { headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(opt.json); }
-  const res = await fetch(path, { method: opt.method || 'GET', headers, body: opt.body });
+  const res = await fetch(path, { method: opt.method || 'GET', credentials: 'same-origin', headers, body: opt.body });
   if (res.status === 401) { toLogin(); throw new Error('登录已过期，请重新登录'); }
   if (opt.raw) { if (!res.ok) throw new Error('下载失败'); return res; }
   let data = {}; try { data = await res.json(); } catch { }
@@ -38,7 +36,6 @@ async function download(path, filename) {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch (e) { toast(e.message, true); }
 }
-const withToken = p => `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}${ME && ME.role === 'super' && ACT ? '&school=' + ACT.id : ''}`;
 const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleDateString() : '';
 function copyBtn(text) { return `<button class="btn ghost sm" type="button" data-copy="${esc(text)}">复制</button>`; }
@@ -73,7 +70,7 @@ function schoolNavItems() {
     return [['school', '学校概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '全校考试'], ['usage', '模型用量'], ['saudit', '操作日志']];
   }
   if (CAN_MANAGE_CLASSES()) {
-    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试'], ['saudit', '操作日志']];
+    return [['school', '学部概览'], ['classes', '班级管理'], ['students', '学生与家长'], ['teachers', '教师与负责人'], ['exams', '学部考试']];
   }
   if (ME?.admin_level === 'grade_head') {
     return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['exams', '年级考试']];
@@ -174,9 +171,8 @@ async function route() {
 addEventListener('hashchange', () => ME && route());
 
 async function boot() {
-  if (!TOKEN) return toLogin();
   try {
-    [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config').then(r => r.json())]);
+    [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json())]);
   } catch { return; }
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;
@@ -200,7 +196,7 @@ register('account', ['super', 'admin', 'teacher', 'student', 'parent'], async ()
   $('#logout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
   $('#prof').onsubmit = guard(async e => { e.preventDefault(); ME = await api('/api/auth/profile', { method: 'PATCH', json: Object.fromEntries(new FormData(e.target)) }); toast('已保存'); drawNav('account'); });
   $('#pw').onsubmit = guard(async e => {
-    e.preventDefault(); const r = await api('/api/auth/password', { method: 'POST', json: Object.fromEntries(new FormData(e.target)) });
-    TOKEN = r.token; try { localStorage.setItem('hb_auth', TOKEN); } catch { } e.target.reset(); toast('密码已修改');
+    e.preventDefault(); await api('/api/auth/password', { method: 'POST', json: Object.fromEntries(new FormData(e.target)) });
+    e.target.reset(); toast('密码已修改');
   });
 });

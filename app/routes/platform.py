@@ -20,26 +20,29 @@ from starlette.routing import Route
 from .. import auth, db, sysconf, worker
 from ..ai import catalog as cat
 from ..ai import gateway as gw
+from ..ai.providers.base import validate_outbound_url
 from ..config import settings
 from .common import body, me, ok, pint
 
 STARTED = time.time()
 _MODELS_LOCK = threading.Lock()
-_BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal", "100.100.100.200"}
+_ENV_KEY_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_ALLOWED_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_ENDPOINT_ID")
+_BLOCKED_ENV_NAMES = {"SECRET_KEY", "SUPER_ADMIN_PASSWORD", "SUPER_ADMIN_LOGIN", "DATA_DIR"}
 
 
 def _validate_base_url(raw: str) -> str:
-    url = str(raw or "").strip()
-    if not url:
-        return ""
-    u = urllib.parse.urlparse(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("接口地址必须是以 http:// 或 https:// 开头的合法 URL")
-    if u.username or u.password:
-        raise ValueError("接口地址不能包含内嵌账号密码")
-    if u.hostname.lower() in _BLOCKED_HOSTS:
-        raise ValueError("不允许访问云元数据地址")
-    return url
+    return validate_outbound_url(raw, resolve_dns=True)
+
+
+def _validate_env_ref(key: str) -> str:
+    m = _ENV_KEY_RE.fullmatch(key)
+    if not m:
+        raise ValueError("环境变量引用格式必须为 ${VAR_NAME}")
+    var = m.group(1)
+    if var in _BLOCKED_ENV_NAMES or not var.endswith(_ALLOWED_ENV_SUFFIXES):
+        raise ValueError("仅允许引用以 _API_KEY / _TOKEN / _ENDPOINT_ID 结尾的模型密钥环境变量")
+    return key
 
 
 # ---------------------------------------------------------------- 概览
@@ -328,7 +331,7 @@ def _clean_model(b: dict, old: dict | None) -> dict:
     if b.get("clear_key"):
         m["api_key"] = ""
     elif key:
-        m["api_key"] = key if key.startswith("${") else sysconf.encrypt(key)
+        m["api_key"] = _validate_env_ref(key) if key.startswith("${") else sysconf.encrypt(key)
     else:
         old_key = (old or {}).get("api_key", "")
         if old_key and old:
@@ -413,7 +416,13 @@ async def models_test(request: Request):
         name = str(draft.get("name") or "draft")
         old = (gw.stored_config() or {"models": {}})["models"].get(name)
         m = _clean_model(draft, old)
-        m["api_key"] = sysconf.decrypt(m.get("api_key", ""))
+        raw_key = m.get("api_key", "")
+        if isinstance(raw_key, str) and raw_key.startswith("${") and m.get("base_url"):
+            old_base = str((old or {}).get("base_url") or "").strip()
+            old_key = str((old or {}).get("api_key") or "").strip()
+            if not (old and old_base == m["base_url"] and old_key == raw_key):
+                raise ValueError("测试草稿时不允许将环境变量密钥发送到新的自定义地址，请先保存或留空使用默认地址")
+        m["api_key"] = sysconf.decrypt(raw_key)
         m.pop("note", None)
         m["enabled"] = True
         g = gw.Gateway.from_dict({"models": {name: m}, "routes": {}}, "草稿")

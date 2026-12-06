@@ -12,33 +12,24 @@ from .. import auth, db, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
 
-_LOGIN_FAILS: dict[str, list[float]] = defaultdict(list)
-_LOGIN_LOCK = threading.Lock()
 _LOGIN_WINDOW = 300.0
 _LOGIN_LIMIT = 10
+_LOGIN_ACCT_LIMIT = 15
 _LOGIN_IP_LIMIT = 100
+_REG_FAIL_LIMIT = 15
+_REG_TOTAL_LIMIT = 40
 
 
 def _login_rate_limited(key: str, limit: int = _LOGIN_LIMIT) -> bool:
-    now = time.monotonic()
-    with _LOGIN_LOCK:
-        ts = [t for t in _LOGIN_FAILS[key] if now - t < _LOGIN_WINDOW]
-        if ts:
-            _LOGIN_FAILS[key] = ts
-        else:
-            _LOGIN_FAILS.pop(key, None)
-        return len(ts) >= limit
+    return sysconf.rate_limited("login", key, limit, _LOGIN_WINDOW)
 
 
 def _record_login_fail(key: str) -> None:
-    now = time.monotonic()
-    with _LOGIN_LOCK:
-        _LOGIN_FAILS[key] = [t for t in _LOGIN_FAILS[key] if now - t < _LOGIN_WINDOW] + [now]
+    sysconf.record_rate("login", key, _LOGIN_WINDOW)
 
 
 def _clear_login_fail(key: str) -> None:
-    with _LOGIN_LOCK:
-        _LOGIN_FAILS.pop(key, None)
+    sysconf.clear_rate("login", key)
 
 
 async def config(request: Request):
@@ -47,25 +38,37 @@ async def config(request: Request):
     return ok({"site_name": sc["site_name"], "notice": sc["notice"],
                "register": {r: sc[f"allow_register_{r}"] for r in ("teacher", "student", "parent")},
                "ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
-               "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%'"))})
+               "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%' AND status='active'"))})
 
 
 async def login(request: Request):
-    b = await body(request)
+    try:
+        b = await body(request)
+    except ValueError as e:
+        return auth.err(400, str(e))
     name = str(b.get("login", "")).strip()
     ip = sysconf.client_ip(request)
     rkey = f"{ip}:{name.lower()}"
-    if _login_rate_limited(rkey, _LOGIN_LIMIT) or _login_rate_limited(f"ip:{ip}", _LOGIN_IP_LIMIT):
+    akey = f"acct:{name.lower()}"
+    if (
+        _login_rate_limited(rkey, _LOGIN_LIMIT)
+        or (name and _login_rate_limited(akey, _LOGIN_ACCT_LIMIT))
+        or _login_rate_limited(f"ip:{ip}", _LOGIN_IP_LIMIT)
+    ):
         return auth.err(429, "登录失败次数过多，请 5 分钟后再试")
     try:
         tok, user = auth.login(name, b.get("password", ""))
     except PermissionError as e:
         _record_login_fail(rkey)
+        if name:
+            _record_login_fail(akey)
         _record_login_fail(f"ip:{ip}")
         u = db.one("SELECT * FROM users WHERE login=?", name)
         sysconf.audit(request if not u else _with_user(request, u), "login_failed", name, str(e), ok=False)
         return auth.err(401, str(e))
     _clear_login_fail(rkey)
+    if name:
+        _clear_login_fail(akey)
     u_row = db.one("SELECT * FROM users WHERE id=?", user["id"])
     prev_ip = u_row.get("last_login_ip") or ""
     ip_changed = bool(prev_ip and ip and prev_ip != ip)
@@ -73,7 +76,7 @@ async def login(request: Request):
     detail = f"新 IP 登录（上次 {prev_ip}）" if ip_changed else ""
     sysconf.audit(_with_user(request, u_row), "login", user["login"], detail)
     resp = ok({"token": tok, "user": user, "ip_changed": ip_changed, "prev_ip": prev_ip if ip_changed else ""})
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -84,6 +87,12 @@ def _with_user(request: Request, u: dict) -> Request:
 
 async def register(request: Request):
     """自助注册。teacher：学校教师邀请码；student：班级邀请码 + 学号 + 姓名；parent：无需邀请码，注册后绑定孩子。"""
+    ip = sysconf.client_ip(request)
+    if (
+        sysconf.rate_limited("reg_fail", ip, _REG_FAIL_LIMIT, _LOGIN_WINDOW)
+        or sysconf.rate_limited("reg_total", ip, _REG_TOTAL_LIMIT, _LOGIN_WINDOW)
+    ):
+        return auth.err(429, "注册操作过于频繁，请 5 分钟后再试")
     try:
         b = await body(request)
         role = b.get("role")
@@ -140,12 +149,14 @@ async def register(request: Request):
         else:
             raise ValueError("请选择注册身份")
     except ValueError as e:
+        sysconf.record_rate("reg_fail", ip, _LOGIN_WINDOW)
         return auth.err(400, str(e))
+    sysconf.record_rate("reg_total", ip, _LOGIN_WINDOW)
     u = db.one("SELECT * FROM users WHERE id=?", uid)
     sysconf.audit(_with_user(request, u), "register", u["login"], auth.ROLES[u["role"]])
     tok = auth.issue_token(u)
     resp = ok({"token": tok, "user": auth.public_user(u)})
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -163,7 +174,7 @@ async def whoami(request: Request):
     resp = ok(pub)
     tok = auth.token_of(request)
     if tok and request.cookies.get("hb_token") != tok:
-        auth.set_auth_cookie(resp, tok)
+        auth.set_auth_cookie(resp, tok, request)
     return resp
 
 
@@ -187,7 +198,7 @@ async def change_password(request: Request):
     sysconf.audit(request, "password_change", u["login"])
     tok = auth.issue_token(u)
     resp = ok({"token": tok})   # 其他设备上的登录失效
-    auth.set_auth_cookie(resp, tok)
+    auth.set_auth_cookie(resp, tok, request)
     return resp
 
 

@@ -218,7 +218,7 @@ function tabTpl(e) {
       <p class="small muted">每页四角有定位块，右上角二维码记录考试和页码；“每名学生一份”会把学号写进二维码、姓名印在卡上，识别学生最可靠。也可以用空白卡，学生填涂学号。</p>
       <h3 style="font-size:15px;margin:16px 0 8px">修改版式</h3>
       <div class="grid2"><div><label class="f">单选题数</label><input type="number" id="l_c" value="${L.choice ?? 8}"></div><div><label class="f">多选题数</label><input type="number" id="l_m" value="${L.multi ?? 3}"></div>
-      <div><label class="f">填空题数</label><input type="number" id="l_f" value="${L.fill ?? 3}"></div><div><label class="f">解答题框高度（毫米）</label><input type="text" id="l_s" value="${(L.solve || [60, 70, 70, 80, 80]).join(',')}"></div></div>
+      <div><label class="f">填空题数</label><input type="number" id="l_f" value="${esc(L.fill ?? 3)}"></div><div><label class="f">解答题框高度（毫米）</label><input type="text" id="l_s" value="${esc((L.solve || [60, 70, 70, 80, 80]).join(','))}"></div></div>
       <p class="small" style="color:var(--warn)">重新生成后题号会重新编排，已录入的答案按题号保留；已打印的旧答题卡不能再使用。</p>
       <button class="btn" id="regen">重新生成答题卡</button></div></div>`;
     $('#dl1').onclick = () => download(`/api/exams/${e.id}/sheet.pdf`, `答题卡_${e.title}.pdf`);
@@ -253,13 +253,13 @@ function tabTpl(e) {
 }
 function drawTpl(editable) {
   const names = { student_id: '学号涂卡', name: '姓名', choice: '选择', fill: '填空', solve: '解答' };
-  $('#pages').innerHTML = EXAM.pages.map(p => `<div class="tplwrap sheet" data-page="${p.page_no}" style="margin-bottom:18px"><img src="/${esc(p.image)}" alt="第 ${p.page_no} 页" draggable="false">
-    ${REGS.map((r, i) => r.page_no === p.page_no ? `<div class="rg k-${r.kind} ${i === selReg ? 'sel' : ''}" data-i="${i}" style="left:${r.bbox[0] * 100}%;top:${r.bbox[1] * 100}%;width:${r.bbox[2] * 100}%;height:${r.bbox[3] * 100}%"><span>${r.qno ? r.qno + ' · ' : ''}${names[r.kind] || r.kind}</span></div>` : '').join('')}</div>`).join('');
+  $('#pages').innerHTML = EXAM.pages.map(p => `<div class="tplwrap sheet" data-page="${esc(p.page_no)}" style="margin-bottom:18px"><img src="/${esc(p.image)}" alt="第 ${esc(p.page_no)} 页" draggable="false">
+    ${REGS.map((r, i) => r.page_no === p.page_no ? `<div class="rg k-${esc(r.kind)} ${i === selReg ? 'sel' : ''}" data-i="${i}" style="left:${Number(r.bbox[0]) * 100}%;top:${Number(r.bbox[1]) * 100}%;width:${Number(r.bbox[2]) * 100}%;height:${Number(r.bbox[3]) * 100}%"><span>${r.qno ? esc(r.qno) + ' · ' : ''}${esc(names[r.kind] || r.kind)}</span></div>` : '').join('')}</div>`).join('');
   if (editable) {
     $('#reglist').innerHTML = `<table><tr><th>题号</th><th>类型</th><th>页</th><th></th></tr>${REGS.map((r, i) => `<tr style="${i === selReg ? 'background:#eef1f8' : ''}" data-sel="${i}">
       <td><input type="text" data-rq="${i}" value="${esc(r.qno)}" style="width:56px;min-height:30px;padding:2px 6px"></td>
       <td><select data-rk="${i}" style="min-height:30px;padding:2px 6px">${['choice', 'fill', 'solve', 'name'].map(k => `<option value="${k}" ${r.kind === k ? 'selected' : ''}>${names[k]}</option>`).join('')}</select></td>
-      <td>${r.page_no}</td><td><button class="btn ghost sm" data-rx="${i}">删除</button></td></tr>`).join('')}</table>`;
+      <td>${esc(r.page_no)}</td><td><button class="btn ghost sm" data-rx="${i}">删除</button></td></tr>`).join('')}</table>`;
     $('#reglist').onclick = ev => {
       const t = ev.target;
       if (t.dataset.rx != null) { REGS.splice(+t.dataset.rx, 1); selReg = -1; drawTpl(true); return; }
@@ -418,7 +418,7 @@ async function tabStats(e) {
         <div class="distr">${s.distribution.map(d => `<div style="height:${d.count / maxBin * 100}%;opacity:${d.count ? 1 : .15}"><span>${d.count || ''}</span></div>`).join('')}</div>
         <div class="distrl">${s.distribution.map((d, i) => `<span>${i * 10}</span>`).join('')}</div></div>
       <div class="card"><h3 style="font-size:16px;margin-bottom:8px">知识点掌握（得分率，低在前）</h3>
-        <table>${s.knowledge.map(k => `<tr><td>${esc(k.name)} <span class="small muted">第 ${k.questions.join('、')} 题</span></td><td style="width:40%"><div class="bar ${k.rate >= .8 ? 'ok' : ''}"><i style="width:${k.rate * 100}%"></i></div></td><td class="n">${pct(k.rate)}</td></tr>`).join('')}</table></div></div>
+        <table>${s.knowledge.map(k => `<tr><td>${esc(k.name)} <span class="small muted">第 ${k.questions.map(esc).join('、')} 题</span></td><td style="width:40%"><div class="bar ${k.rate >= .8 ? 'ok' : ''}"><i style="width:${k.rate * 100}%"></i></div></td><td class="n">${pct(k.rate)}</td></tr>`).join('')}</table></div></div>
     <div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">每题得分情况</h3>
       <table><tr><th>题号</th><th>题型</th><th>知识点</th><th class="n">分值</th><th class="n">平均分</th><th>得分率</th><th class="n">正确率</th><th>主要错误</th></tr>
       ${s.questions.map(q => `<tr><td>${esc(q.qno)}</td><td>${QTYPE[q.qtype] || ''}</td><td class="small">${esc(q.knowledge)}</td><td class="n">${fmt(q.score)}</td><td class="n">${fmt(q.avg)}</td>
@@ -459,7 +459,7 @@ async function renderReview(sid, opt = {}) {
       <div class="card" style="margin-bottom:12px"><div class="row" style="align-items:flex-start;flex-wrap:nowrap;gap:14px">
         <div class="stamp"><div><b>${fmt(s.total)}</b><span>/ ${fmt(s.max_total)}</span></div></div>
         <div style="flex:1"><label class="f">学生</label><select id="stu" ${ro ? 'disabled' : ''}><option value="">— 请选择 —</option>${students.map(x => `<option value="${x.id}" ${x.id === s.student_id ? 'selected' : ''}>${esc(x.name)}（${esc(x.student_no)}）</option>`).join('')}</select>
-          <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + ({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
+          <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + esc({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
         ${(s.issues || []).length ? `<div style="margin-top:10px;background:var(--warnsoft);border-radius:8px;padding:8px 10px" class="small">${s.issues.map(esc).join('<br>')}</div>` : ''}
         ${s.parent_ack_at ? `<div style="margin-top:8px;background:var(--oksoft);border-radius:8px;padding:6px 10px" class="small"><b>家长已阅签字</b>：${esc(s.parent_ack_by)}（${fmtDate(s.parent_ack_at)}）${s.parent_ack_note ? ' · ' + esc(s.parent_ack_note) : ''}</div>` : ''}
         ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（视为全部已复核）。</div>` : ''}

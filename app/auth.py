@@ -142,15 +142,29 @@ def token_of(request: Request) -> str:
     ck = request.cookies.get("hb_token", "").strip()
     if ck:
         return ck
-    # X-1：仅允许文件访问路径通过 query 参数携带 token，普通 API 禁止 ?token=
-    if request.url.path.startswith("/files/"):
-        return request.query_params.get("token", "").strip()
     return ""
 
 
-def set_auth_cookie(resp, token: str) -> None:
+def _cookie_secure(request: Request | None = None) -> bool:
+    flag = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if request is not None:
+        if request.url.scheme == "https":
+            return True
+        if sysconf.is_trusted_proxy(request) and request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https":
+            return True
+    return False
+
+
+def set_auth_cookie(resp, token: str, request: Request | None = None) -> None:
     days = int(sysconf.system().get("session_days") or SESSION_DAYS)
-    resp.set_cookie("hb_token", token, max_age=days * 86400, httponly=True, samesite="lax", path="/")
+    resp.set_cookie(
+        "hb_token", token, max_age=days * 86400,
+        httponly=True, secure=_cookie_secure(request), samesite="lax", path="/",
+    )
 
 
 def clear_auth_cookie(resp) -> None:

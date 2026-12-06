@@ -9,9 +9,13 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -131,8 +135,79 @@ def create(cfg: ModelConfig) -> Provider:
     return cls(cfg)
 
 
-# ---------------------------------------------------------------- HTTP
+# ---------------------------------------------------------------- HTTP & SSRF 防护
+_BLOCKED_METADATA_HOSTS = {"169.254.169.254", "169.254.170.2", "metadata.google.internal", "metadata.goog", "100.100.100.200"}
+_BLOCKED_LOCAL_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+def allow_private_llm_url() -> bool:
+    return os.getenv("ALLOW_PRIVATE_LLM_URL", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _check_ip_allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_private: bool) -> None:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if str(addr) in _BLOCKED_METADATA_HOSTS or addr.is_link_local:
+        raise ValueError("不允许访问云元数据或链路本地地址")
+    if not allow_private and not addr.is_global:
+        raise ValueError("不允许访问内网、回环或保留 IP 地址（如需访问内网模型，请显式配置 ALLOW_PRIVATE_LLM_URL=true）")
+
+
+def validate_outbound_url(raw: str, *, allow_private: bool | None = None, resolve_dns: bool = True) -> str:
+    url = str(raw or "").strip()
+    if not url:
+        return ""
+    if allow_private is None:
+        allow_private = allow_private_llm_url()
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("接口地址必须是以 http:// 或 https:// 开头的合法 URL")
+    if u.username or u.password:
+        raise ValueError("接口地址不能包含内嵌账号密码")
+    host = u.hostname.lower().rstrip(".")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError("不允许访问云元数据地址")
+    if not allow_private and (host == "localhost" or host.endswith(_BLOCKED_LOCAL_SUFFIXES)):
+        raise ValueError("不允许访问本机或内网域名（如需访问内网模型，请显式配置 ALLOW_PRIVATE_LLM_URL=true）")
+    # 检查字面 IP（含 IPv4 / IPv6 / 整数或八进制变形）
+    parsed_ip = None
+    try:
+        parsed_ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            parsed_ip = ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError:
+            pass
+    if parsed_ip is not None:
+        _check_ip_allowed(parsed_ip, allow_private)
+    elif resolve_dns:
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            ip_str = info[4][0]
+            try:
+                _check_ip_allowed(ipaddress.ip_address(ip_str), allow_private)
+            except ValueError as e:
+                raise ValueError(str(e)) from e
+    return url
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProviderError(f"接口返回了重定向（{code}），为防止 SSRF 已拒绝自动跳转", "bad_request", code)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
+    try:
+        validate_outbound_url(url, resolve_dns=True)
+    except ValueError as e:
+        raise ProviderError(str(e), "bad_request") from e
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     hdrs = dict(headers)
     if not any(k.lower() == "user-agent" for k in hdrs):
@@ -140,10 +215,12 @@ def http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
     req = urllib.request.Request(url, data=data, method="POST", headers=hdrs)
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except ProviderError:
+        raise
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:400]
+        detail = e.read().decode("utf-8", "replace")[:200]
         if e.code in (401, 403):
             raise ProviderError(f"接口拒绝访问（{e.code}），请检查 api_key：{detail}", "auth", e.code) from e
         if e.code == 429:

@@ -276,7 +276,7 @@ async function renderTeachers() {
     async d => { await api('/api/school/teachers', { method: 'POST', json: { ...d, classes: pickedClasses(d) } }); toast('已创建，请把登录名和初始密码告诉教师'); renderTeachers(); }, { wide: true });
   $('#imp').onclick = () => modal(`<h2>批量导入教职工</h2>
       <p class="small muted" style="margin:0">每行一位教师，格式：<code>登录名,姓名,初始密码,手机号</code>（初始密码和手机号可留空，支持从 Excel 复制粘贴）。导入后可在列表中分配班级或任命职务。</p>
-      <div><label class="f">默认初始密码（当行内省略密码时使用，至少 6 位）</label><input type="text" name="default_password" value="123456" required minlength="6"></div>
+      <div><label class="f">默认初始密码（当行内省略密码时使用，至少 6 位）</label><input type="text" name="default_password" placeholder="请设置初始密码（不少于 6 位）" required minlength="6"></div>
       <div><label class="f">教职工名单</label><textarea name="text" rows="8" required placeholder="t_zhang,张伟,123456,13800001111&#10;t_li,李敏"></textarea></div>`,
     async d => {
       const r = await api('/api/school/teachers/import', { method: 'POST', json: d });

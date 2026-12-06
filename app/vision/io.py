@@ -9,6 +9,18 @@ import numpy as np
 from ..config import settings
 
 
+MAX_PDF_PAGES = 200
+MAX_IMAGE_SIDE = 12000
+MAX_IMAGE_PIXELS = 40_000_000
+
+
+def _check_img_bounds(img: np.ndarray, filename: str) -> np.ndarray:
+    h, w = img.shape[:2]
+    if h <= 0 or w <= 0 or h > MAX_IMAGE_SIDE or w > MAX_IMAGE_SIDE or h * w > MAX_IMAGE_PIXELS:
+        raise ValueError(f"图片分辨率过大（{w}×{h}），超过安全上限：{filename}")
+    return img
+
+
 def load_pages(data: bytes, filename: str) -> list[np.ndarray]:
     name = filename.lower()
     if name.endswith(".pdf") or data[:5] == b"%PDF-":
@@ -17,18 +29,21 @@ def load_pages(data: bytes, filename: str) -> list[np.ndarray]:
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError(f"无法读取图片：{filename}（支持 JPG / PNG / PDF）")
-    return [img]
+    return [_check_img_bounds(img, filename)]
 
 
 def _pdf_pages(data: bytes) -> list[np.ndarray]:
     import pypdfium2 as pdfium
 
     pdf = pdfium.PdfDocument(data)
+    if len(pdf) > MAX_PDF_PAGES:
+        raise ValueError(f"单个 PDF 最多支持 {MAX_PDF_PAGES} 页（当前 {len(pdf)} 页），请拆分后上传")
     out = []
     scale = settings.render_dpi / 72
     for i in range(len(pdf)):
         pil = pdf[i].render(scale=scale).to_pil().convert("RGB")
-        out.append(cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR))
+        img = cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
+        out.append(_check_img_bounds(img, f"PDF 第 {i + 1} 页"))
     return out
 
 

@@ -58,9 +58,20 @@ class Layout:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Layout":
+        choice = int(d.get("choice", 8))
+        multi = int(d.get("multi", 3))
+        fill = int(d.get("fill", 3))
+        raw_solve = d.get("solve", (60, 70, 70, 80, 80))
+        if not isinstance(raw_solve, (list, tuple)):
+            raise ValueError("解答题高度配置格式错误")
+        solve = tuple(int(x) for x in raw_solve)
+        if not (0 <= choice <= 60) or not (0 <= multi <= 40) or not (0 <= fill <= 40):
+            raise ValueError("答题卡题量超出允许范围（单选≤60、多选≤40、填空≤40）")
+        if len(solve) > 30 or any(not (10 <= h <= 240) for h in solve):
+            raise ValueError("解答题数量不能超过 30 题，单题作答框高度需在 10~240mm 之间")
         return cls(
-            choice=int(d.get("choice", 8)), multi=int(d.get("multi", 3)), fill=int(d.get("fill", 3)),
-            solve=tuple(int(x) for x in d.get("solve", (60, 70, 70, 80, 80))), title=str(d.get("title", "答题卡")),
+            choice=choice, multi=multi, fill=fill,
+            solve=solve, title=str(d.get("title", "答题卡")).strip()[:80] or "答题卡",
         )
 
 

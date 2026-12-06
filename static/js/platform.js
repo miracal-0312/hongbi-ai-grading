@@ -177,7 +177,7 @@ async function renderModels() {
 }
 
 function testResult(r) {
-  return r.ok ? `<span style="color:var(--ok)">✓ 连接正常，${(r.latency_ms / 1000).toFixed(1)}s</span>${r.answer ? `，回答 ${esc(r.answer)}${r.answer === r.expected ? '（正确）' : `（应为 ${r.expected}）`}` : ''}` : `<span style="color:var(--red)">✗ ${esc(r.error)}</span>`;
+  return r.ok ? `<span style="color:var(--ok)">✓ 连接正常，${(r.latency_ms / 1000).toFixed(1)}s</span>${r.answer ? `，回答 ${esc(r.answer)}${r.answer === r.expected ? '（正确）' : `（应为 ${esc(r.expected)}）`}` : ''}` : `<span style="color:var(--red)">✗ ${esc(r.error)}</span>`;
 }
 
 function modelForm(m, provs, taken) {
@@ -275,7 +275,7 @@ async function renderAudit() {
       <label class="small"><input type="checkbox" name="failed" value="1" ${AQ.failed ? 'checked' : ''}> 只看失败</label>
       <button class="btn">筛选</button></form>
     <div class="card" style="padding:6px 12px">${d.rows.length ? `<table class="small"><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th><th>学校</th><th>IP</th></tr>
-      ${d.rows.map(r => `<tr${r.ok ? '' : ' style="background:#fdf1ee"'}><td class="muted" style="white-space:nowrap">${fmtTime(r.ts)}</td><td>${esc(r.user_name || '—')}${r.role ? `<div class="muted">${ROLE_NAME[r.role] || r.role}</div>` : ''}</td>
+      ${d.rows.map(r => `<tr${r.ok ? '' : ' style="background:#fdf1ee"'}><td class="muted" style="white-space:nowrap">${fmtTime(r.ts)}</td><td>${esc(r.user_name || '—')}${r.role ? `<div class="muted">${esc(ROLE_NAME[r.role] || r.role)}</div>` : ''}</td>
         <td><span class="pill ${r.ok ? '' : 'red'}">${esc(r.action_name)}</span></td><td>${esc(r.target)}</td><td>${esc(r.detail)}</td><td>${esc(r.school_name || '')}</td><td class="muted">${esc(r.ip || '')}</td></tr>`).join('')}</table>` : '<div class="empty">没有记录</div>'}</div>
     <div class="row" style="justify-content:space-between;margin-top:10px"><span class="small muted">共 ${d.total} 条</span>
       <span class="row"><button class="btn ghost sm" id="prev" ${AQ.page <= 1 ? 'disabled' : ''}>上一页</button><span class="small">${AQ.page} / ${pages}</span><button class="btn ghost sm" id="next" ${AQ.page >= pages ? 'disabled' : ''}>下一页</button></span></div>`;
