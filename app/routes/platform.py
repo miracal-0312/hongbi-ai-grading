@@ -9,7 +9,9 @@ import platform as _pf
 import re
 import shutil
 import sys
+import threading
 import time
+import urllib.parse
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -22,6 +24,22 @@ from ..config import settings
 from .common import body, me, ok, pint
 
 STARTED = time.time()
+_MODELS_LOCK = threading.Lock()
+_BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal", "100.100.100.200"}
+
+
+def _validate_base_url(raw: str) -> str:
+    url = str(raw or "").strip()
+    if not url:
+        return ""
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("接口地址必须是以 http:// 或 https:// 开头的合法 URL")
+    if u.username or u.password:
+        raise ValueError("接口地址不能包含内嵌账号密码")
+    if u.hostname.lower() in _BLOCKED_HOSTS:
+        raise ValueError("不允许访问云元数据地址")
+    return url
 
 
 # ---------------------------------------------------------------- 概览
@@ -276,7 +294,8 @@ def _clean_model(b: dict, old: dict | None) -> dict:
     from ..ai.providers import PROVIDERS
     if prov not in PROVIDERS:
         raise ValueError("请选择模型厂商")
-    m = {"provider": prov, "model": str(b.get("model", "")).strip(), "base_url": str(b.get("base_url", "")).strip(),
+    base_url = _validate_base_url(b.get("base_url", ""))
+    m = {"provider": prov, "model": str(b.get("model", "")).strip(), "base_url": base_url,
          "vision": bool(b.get("vision", True)), "json_mode": bool(b.get("json_mode", False)),
          "enabled": bool(b.get("enabled", True)), "note": str(b.get("note", "")).strip()[:100],
          "api_version": str(b.get("api_version", "")).strip(), "response_path": str(b.get("response_path", "")).strip()}
@@ -291,13 +310,33 @@ def _clean_model(b: dict, old: dict | None) -> dict:
         if not lo <= v <= hi:
             raise ValueError(f"{k} 应在 {lo}~{hi} 之间")
         m[k] = v
+    if "headers" in b:
+        if b["headers"] not in (None, ""):
+            if not isinstance(b["headers"], dict):
+                raise ValueError("headers 必须是 JSON 对象")
+            m["headers"] = {str(k): str(v) for k, v in b["headers"].items()}
+    elif old and isinstance(old.get("headers"), dict):
+        m["headers"] = dict(old["headers"])
+    if "extra_body" in b:
+        if b["extra_body"] not in (None, ""):
+            if not isinstance(b["extra_body"], dict):
+                raise ValueError("extra_body 必须是 JSON 对象")
+            m["extra_body"] = dict(b["extra_body"])
+    elif old and isinstance(old.get("extra_body"), dict):
+        m["extra_body"] = dict(old["extra_body"])
     key = str(b.get("api_key", "")).strip()
     if b.get("clear_key"):
         m["api_key"] = ""
     elif key:
         m["api_key"] = key if key.startswith("${") else sysconf.encrypt(key)
     else:
-        m["api_key"] = (old or {}).get("api_key", "")   # 留空表示不修改
+        old_key = (old or {}).get("api_key", "")
+        if old_key and old:
+            old_base = str(old.get("base_url") or "").strip()
+            old_prov = str(old.get("provider") or "").strip().lower()
+            if base_url != old_base or prov != old_prov:
+                raise ValueError("修改接口地址或厂商时，请重新填写 API Key")
+        m["api_key"] = old_key   # 留空表示不修改
     return m
 
 
@@ -307,56 +346,60 @@ async def models_config_save(request: Request):
     b = await body(request)
     if not re.fullmatch(r"[A-Za-z0-9_\-.]{1,40}", name):
         raise ValueError("模型名称只能用字母、数字、下划线、短横线和点，最多 40 个字符")
-    cfg = _stored_or_empty()
-    old = cfg["models"].get(name)
-    cfg["models"][name] = _clean_model(b, old)
-    if not old:   # 新模型：还没有任何任务使用模型时，自动加入解题和批改
-        for t in gw.TASKS:
-            if not cfg["routes"].get(t):
-                cfg["routes"][t] = [name]
-    m = cfg["models"][name]
-    _save(cfg, request, "model_save", name, f'{"新增" if not old else "修改"}：{m["provider"]} / {m["model"]}')
+    with _MODELS_LOCK:
+        cfg = _stored_or_empty()
+        old = cfg["models"].get(name)
+        cfg["models"][name] = _clean_model(b, old)
+        if not old:   # 新模型：还没有任何任务使用模型时，自动加入解题和批改
+            for t in gw.TASKS:
+                if not cfg["routes"].get(t):
+                    cfg["routes"][t] = [name]
+        m = cfg["models"][name]
+        _save(cfg, request, "model_save", name, f'{"新增" if not old else "修改"}：{m["provider"]} / {m["model"]}')
     return ok()
 
 
 @auth.require("super")
 async def models_config_delete(request: Request):
     name = request.path_params["name"]
-    cfg = _stored_or_empty()
-    if name not in cfg["models"]:
-        raise LookupError("模型不存在")
-    del cfg["models"][name]
-    _save(cfg, request, "model_delete", name)
+    with _MODELS_LOCK:
+        cfg = _stored_or_empty()
+        if name not in cfg["models"]:
+            raise LookupError("模型不存在")
+        del cfg["models"][name]
+        _save(cfg, request, "model_delete", name)
     return ok()
 
 
 @auth.require("super")
 async def models_routes_save(request: Request):
     b = await body(request)
-    cfg = _stored_or_empty()
-    for t in gw.TASKS:
-        if isinstance(b.get(t), list):
-            unknown = [n for n in b[t] if n not in cfg["models"]]
-            if unknown:
-                raise ValueError(f"模型不存在：{', '.join(unknown)}")
-            cfg["routes"][t] = list(dict.fromkeys(b[t]))
-    _save(cfg, request, "routes_save", "任务路由", "；".join(f"{t}: {' → '.join(cfg['routes'][t]) or '离线'}" for t in gw.TASKS))
+    with _MODELS_LOCK:
+        cfg = _stored_or_empty()
+        for t in gw.TASKS:
+            if isinstance(b.get(t), list):
+                unknown = [n for n in b[t] if n not in cfg["models"]]
+                if unknown:
+                    raise ValueError(f"模型不存在：{', '.join(unknown)}")
+                cfg["routes"][t] = list(dict.fromkeys(b[t]))
+        _save(cfg, request, "routes_save", "任务路由", "；".join(f"{t}: {' → '.join(cfg['routes'][t]) or '离线'}" for t in gw.TASKS))
     return ok()
 
 
 @auth.require("super")
 async def models_import(request: Request):
     """把 models.json / 环境变量里的现有配置导入网页配置（之后以网页配置为准）。"""
-    raw = gw.current_raw_config()
-    cfg = {"models": {}, "routes": raw.get("routes") or {}}
-    for name, m in (raw.get("models") or {}).items():
-        if not isinstance(m, dict):
-            continue
-        m = {k: v for k, v in m.items() if k in gw.CONFIG_FIELDS}
-        key = str(m.get("api_key", "") or "")
-        m["api_key"] = key if (not key or key.startswith("${")) else sysconf.encrypt(key)
-        cfg["models"][name] = m
-    _save(cfg, request, "models_import", "模型配置", f"导入 {len(cfg['models'])} 个模型")
+    with _MODELS_LOCK:
+        raw = gw.current_raw_config()
+        cfg = {"models": {}, "routes": raw.get("routes") or {}}
+        for name, m in (raw.get("models") or {}).items():
+            if not isinstance(m, dict):
+                continue
+            m = {k: v for k, v in m.items() if k in gw.CONFIG_FIELDS}
+            key = str(m.get("api_key", "") or "")
+            m["api_key"] = key if (not key or key.startswith("${")) else sysconf.encrypt(key)
+            cfg["models"][name] = m
+        _save(cfg, request, "models_import", "模型配置", f"导入 {len(cfg['models'])} 个模型")
     return ok({"models": len(cfg["models"])})
 
 
@@ -388,7 +431,12 @@ async def models_reload(request: Request):
 @auth.require("super", "admin")
 async def models_usage(request: Request):
     u = me(request)
-    since = db.now() - 86400 * int(request.query_params.get("days", 30))
+    if u["role"] == "super":
+        acting = auth.acting_admin(u, request)
+        if acting:
+            u = acting
+    days = max(1, min(3650, int(request.query_params.get("days") or 30)))
+    since = db.now() - 86400 * days
     cond, args = ("AND school_id=?", [u["school_id"]]) if u["role"] == "admin" else ("", [])
     rows = db.q(f"""SELECT model_name, task, COUNT(*) AS calls, SUM(ok) AS ok_calls, AVG(latency_ms) AS avg_ms,
                    SUM(input_tokens) AS tin, SUM(output_tokens) AS tout, SUM(cost) AS cost

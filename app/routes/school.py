@@ -182,13 +182,23 @@ async def classes_delete(request: Request):
     return ok({"moved": n})
 
 
+def _mask_phone(phone: str | None) -> str:
+    p = str(phone or "").strip()
+    if len(p) >= 7:
+        return p[:3] + "****" + p[-4:]
+    return p
+
+
 @auth.require("admin")
 async def class_students_list(request: Request):
     c = _own_class(request, pint(request))
     rows = class_students(c["id"])
     for r in rows:
-        r["parent_list"] = db.q("""SELECT u.id, u.name, u.phone, p.relation FROM parent_links p JOIN users u ON u.id=p.parent_id
-                                   WHERE p.student_id=?""", r["id"])
+        plist = db.q("""SELECT u.id, u.name, u.phone, p.relation FROM parent_links p JOIN users u ON u.id=p.parent_id
+                        WHERE p.student_id=?""", r["id"])
+        for p in plist:
+            p["phone"] = _mask_phone(p.get("phone"))
+        r["parent_list"] = plist
     return ok(rows)
 
 
@@ -230,8 +240,11 @@ async def students_list(request: Request):
                    FROM students s LEFT JOIN classes c ON c.id=s.class_id LEFT JOIN users u ON u.id=s.user_id
                    WHERE {where} ORDER BY c.name IS NULL DESC, c.grade, c.name, s.student_no LIMIT ? OFFSET ?""", *args, size, (page - 1) * size)
     for r in rows:
-        r["parents"] = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at FROM parent_links p
-                               JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", r["id"])
+        plist = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at FROM parent_links p
+                        JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", r["id"])
+        for p in plist:
+            p["phone"] = _mask_phone(p.get("phone"))
+        r["parents"] = plist
     return ok({"rows": rows, "total": total, "page": page, "size": size,
                "unassigned": db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"]})
 
@@ -292,9 +305,10 @@ async def student_patch(request: Request):
 async def students_move(request: Request):
     b = await body(request)
     c = _own_class(request, b.get("class_id"))
-    ids = [int(i) for i in (b.get("ids") or [])][:500]
-    if not ids:
+    raw_ids = b.get("ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
         raise ValueError("请选择学生")
+    ids = [int(i) for i in raw_ids][:500]
     n = 0
     with db.tx():
         for i in ids:
@@ -404,7 +418,9 @@ async def teachers_transfer(request: Request):
     if dst["status"] != "active":
         raise ValueError("只能移交给在职（未停用）的教师")
     ids = b.get("exam_ids")
-    if ids:
+    if "exam_ids" in b and ids is not None:
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("请至少选择一场考试")
         ids = [int(i) for i in ids]
         marks = ",".join("?" * len(ids))
         n = db.one(f"SELECT COUNT(*) AS n FROM exams WHERE owner_id=? AND id IN ({marks})", src["id"], *ids)["n"]
@@ -439,10 +455,17 @@ async def reset_password(request: Request):
 
 
 # ---------------------------------------------------------------- 本校操作日志
+_PLATFORM_ONLY_AUDIT = (
+    "model_save", "model_delete", "routes_save", "models_import", "system_update", "super_create",
+    "school_create", "school_admin_add", "demo_create", "school_enter",
+)
+
+
 @auth.require("admin")
 async def audit_list(request: Request):
     p = request.query_params
-    conds, args = ["a.school_id=?"], [_sid(request)]
+    marks = ",".join("?" * len(_PLATFORM_ONLY_AUDIT))
+    conds, args = ["a.school_id=?", f"a.action NOT IN ({marks})"], [_sid(request), *_PLATFORM_ONLY_AUDIT]
     if p.get("action"):
         conds.append("a.action=?")
         args.append(p["action"])
@@ -457,10 +480,8 @@ async def audit_list(request: Request):
         r["action_name"] = sysconf.ACTIONS.get(r["action"], r["action"])
         if r.get("role") == "super":          # 平台运营方的 IP 不对学校展示
             r["ip"] = ""
-    platform_only = {"model_save", "model_delete", "routes_save", "models_import", "system_update", "super_create",
-                     "school_create", "school_admin_add", "demo_create", "school_enter"}
     return ok({"rows": rows, "total": total, "page": page, "size": size,
-               "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in platform_only}})
+               "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in _PLATFORM_ONLY_AUDIT}})
 
 
 routes = [

@@ -4,6 +4,31 @@
 
 ---
 
+## v0.5.2 安全与逻辑漏洞修补（2026-12-06）
+
+针对 v0.5 / v0.5.1 引入的安全边界、权限隔离与并发问题进行集中修补。
+
+### 安全修复
+
+- **本校操作日志隔离**（`app/routes/school.py`）：`/api/school/audit` 在 SQL `WHERE` 条件中强制排除 `school_enter`、`school_create`、`school_admin_add` 等平台侧操作，防止学校管理员越权查看平台代管与运营记录。
+- **平台代管学校的模型用量隔离**（`app/routes/platform.py`）：平台管理员带 `X-School` 头代管某校访问 `/api/models/usage` 时，按该校管理员视角过滤用量与报错，不再返回全平台其他学校数据；同时限制 `days` 范围为 `1~3650`。
+- **防 SSRF 与防加密 API Key 外带**（`app/routes/platform.py`）：校验模型 `base_url` 仅允许 `http://` / `https://`、禁止内嵌凭据和云元数据地址（如 `169.254.169.254`）；修改 `base_url` 或 `provider` 且留空 `api_key` 时拒绝复用已保存的加密密钥（覆盖保存与草稿测试接口）。
+- **登录防爆破与审计 IP 校验**（`app/routes/account.py`、`app/sysconf.py`）：登录接口新增滑动窗口限流（单账号 10 次 / 5 分钟、单 IP 100 次 / 5 分钟，超限返回 `429` 并防止刷爆 `audit_logs`）；仅当直连来源为本机或内网反代时信任 `X-Forwarded-For`。
+- **后端统一脱敏家长手机号**（`app/routes/school.py`）：`/api/school/classes/{id}/students` 与 `/api/school/students` 均在后端统一脱敏家长手机号（`138****1234`）。
+
+### 修复
+
+- **保留模型 `headers` / `extra_body` 与默认 `User-Agent`**（`app/ai/gateway.py`、`app/ai/providers/base.py`、`app/routes/platform.py`）：网页导入或编辑模型不再静默丢弃 `headers` 与 `extra_body`；底层 HTTP 请求默认携带 `User-Agent: hongbi-yuejuan/0.4`，避免被套 Cloudflare 的兼容中转接口拦截（403 / 1010）。
+- **移交考试与批量转班参数校验**（`app/routes/school.py`）：`POST /api/school/teachers/{id}/transfer` 传入空列表 `exam_ids: []` 或非列表时返回 400，避免误移交全部考试；`POST /api/school/students/move` 校验 `ids` 为非空列表。
+- **导入名单改名同步账号姓名**（`app/routes/common.py`）：`import_students` 更新已注册学生姓名时，同步更新关联的 `users.name`。
+- **并发锁保护**（`app/sysconf.py`、`app/routes/platform.py`）：为 `secret.key` 首次初始化与网页模型配置的读写加上互斥锁，消除并发覆写风险。
+
+### 测试
+
+新增 3 组安全与边界回归测试（`tests/test_roles.py`），全部 49 项测试通过。
+
+---
+
 ## v0.5.1 学校管理员端优化（2026-12-06）
 
 提交：`69c6894`

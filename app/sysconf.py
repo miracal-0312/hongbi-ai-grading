@@ -83,27 +83,31 @@ def update_system(changes: dict, user_id: int) -> dict:
 
 # ---------------------------------------------------------------- 密钥加密
 _fernet = None
+_cipher_lock = threading.Lock()
 
 
 def _cipher():
     global _fernet
-    if _fernet is None:
-        from cryptography.fernet import Fernet
-        raw = os.getenv("SECRET_KEY", "").strip()
-        if not raw:
-            path = db.data_path("secret.key")
-            if not path.exists():
-                path.write_text(Fernet.generate_key().decode())
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
-            raw = path.read_text().strip()
-        try:
-            _fernet = Fernet(raw.encode())
-        except ValueError:   # 任意字符串作为口令：派生成 Fernet 密钥
-            _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()))
-    return _fernet
+    if _fernet is not None:
+        return _fernet
+    with _cipher_lock:
+        if _fernet is None:
+            from cryptography.fernet import Fernet
+            raw = os.getenv("SECRET_KEY", "").strip()
+            if not raw:
+                path = db.data_path("secret.key")
+                if not path.exists():
+                    path.write_text(Fernet.generate_key().decode())
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+                raw = path.read_text().strip()
+            try:
+                _fernet = Fernet(raw.encode())
+            except ValueError:   # 任意字符串作为口令：派生成 Fernet 密钥
+                _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()))
+        return _fernet
 
 
 def encrypt(text: str) -> str:
@@ -142,6 +146,21 @@ ACTIONS = {
 }
 
 
+def client_ip(req) -> str:
+    """仅当直连来源是本机或内网反代时才信任 X-Forwarded-For，防止公网直连伪造审计 IP。"""
+    peer = req.client.host if getattr(req, "client", None) else ""
+    xff = req.headers.get("x-forwarded-for", "").split(",")[0].strip() if hasattr(req, "headers") else ""
+    if xff and peer:
+        import ipaddress
+        try:
+            addr = ipaddress.ip_address(peer)
+            if addr.is_loopback or addr.is_private:
+                return xff[:64]
+        except ValueError:
+            pass
+    return peer[:64]
+
+
 def audit(request_or_user, action: str, target: str = "", detail: str = "", school_id: int | None = None, ok: bool = True) -> None:
     """记录一条操作日志。第一个参数可以是 Request（取当前用户和 IP）或用户 dict。失败不影响业务。"""
     try:
@@ -149,7 +168,7 @@ def audit(request_or_user, action: str, target: str = "", detail: str = "", scho
         if hasattr(request_or_user, "state"):
             req = request_or_user
             u = getattr(req.state, "real_user", None) or getattr(req.state, "user", None) or {}
-            ip = req.headers.get("x-forwarded-for", "").split(",")[0].strip() or (req.client.host if req.client else "")
+            ip = client_ip(req)
             if school_id is None:
                 cur = getattr(req.state, "user", None) or {}
                 school_id = cur.get("school_id")

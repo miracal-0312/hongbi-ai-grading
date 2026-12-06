@@ -285,7 +285,7 @@ def _record(task: str, name: str, cfg: ModelConfig, ok: bool, t0: float, tin: in
 
 # ---------------------------------------------------------------- 网页配置（保存在数据库 settings 表）
 CONFIG_FIELDS = ("provider", "model", "api_key", "base_url", "vision", "json_mode", "timeout", "max_tokens", "temperature",
-                 "api_version", "price_in", "price_out", "response_path", "enabled", "note")
+                 "api_version", "headers", "extra_body", "price_in", "price_out", "response_path", "enabled", "note")
 
 
 def models_file() -> Path:

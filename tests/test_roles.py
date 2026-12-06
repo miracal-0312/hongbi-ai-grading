@@ -41,8 +41,8 @@ def srv():
     p.wait(5)
 
 
-def call(base, method, path, data=None, tok=None):
-    h = {"Content-Type": "application/json"}
+def call(base, method, path, data=None, tok=None, extra=None):
+    h = {"Content-Type": "application/json", **(extra or {})}
     if tok:
         h["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None, method=method, headers=h)
@@ -343,3 +343,65 @@ def test_overview_weighted_and_school_audit(srv, world):
     assert call(srv, "GET", "/api/school/overview?days=30&subject=%E6%95%B0%E5%AD%A6", None, A)[0] == 200
     logs = call(srv, "GET", "/api/school/audit", None, A)[1]
     assert logs["total"] >= 1 and all(r["school_id"] == d["school"]["id"] for r in logs["rows"])
+
+
+def test_security_patches_audit_isolation_and_usage_scope(srv, world):
+    S, A = world["S"], world["A"]
+    sid = call(srv, "GET", "/api/school/overview", None, A)[1]["school"]["id"]
+    # 平台管理员进入学校会产生 school_enter 日志，但学校管理员不能看到平台侧操作日志
+    assert call(srv, "POST", f"/api/platform/schools/{sid}/enter", {}, S)[0] == 200
+    logs = call(srv, "GET", "/api/school/audit", None, A)[1]
+    assert all(r["action"] != "school_enter" for r in logs["rows"])
+    filtered = call(srv, "GET", "/api/school/audit?action=school_enter", None, A)[1]
+    assert filtered["total"] == 0 and filtered["rows"] == []
+    # 平台管理员带 X-School 代管学校查看模型用量时，应按该校视角返回（不含全平台 by_school）
+    u_act = call(srv, "GET", "/api/models/usage?days=30", None, S, {"X-School": str(sid)})[1]
+    assert u_act["by_school"] == []
+
+
+def test_security_patches_model_config_headers_ssrf_and_key_exfil(srv, world):
+    S = world["S"]
+    # 拒绝非法协议与云元数据地址
+    assert call(srv, "PUT", "/api/models/config/models/bad1",
+                {"provider": "openai", "model": "gpt-4o", "base_url": "file:///etc/passwd", "api_key": "sk-test"}, S)[0] == 400
+    assert call(srv, "PUT", "/api/models/config/models/bad2",
+                {"provider": "openai", "model": "gpt-4o", "base_url": "http://169.254.169.254/latest", "api_key": "sk-test"}, S)[0] == 400
+    # 保存带 headers 的模型后，不传 headers 再次编辑应保留原有 headers
+    assert call(srv, "PUT", "/api/models/config/models/sec-m",
+                {"provider": "openai", "model": "gpt-4o", "base_url": "https://api.example.com/v1",
+                 "api_key": "sk-secret-1234567890", "headers": {"User-Agent": "custom-ua"}}, S)[0] == 200
+    assert call(srv, "PUT", "/api/models/config/models/sec-m",
+                {"provider": "openai", "model": "gpt-4o", "base_url": "https://api.example.com/v1", "note": "updated"}, S)[0] == 200
+    cfg = call(srv, "GET", "/api/models/config", None, S)[1]
+    m = [x for x in cfg["models"] if x["name"] == "sec-m"][0]
+    assert m["headers"] == {"User-Agent": "custom-ua"}
+    # 修改 base_url 且留空 api_key 时拒绝复用旧密钥（防止草稿测试或编辑将加密密钥外带）
+    assert call(srv, "POST", "/api/models/test",
+                {"draft": {"name": "sec-m", "provider": "openai", "model": "gpt-4o", "base_url": "https://evil.example.com/v1"}}, S)[0] == 400
+    assert call(srv, "PUT", "/api/models/config/models/sec-m",
+                {"provider": "openai", "model": "gpt-4o", "base_url": "https://evil.example.com/v1"}, S)[0] == 400
+    call(srv, "DELETE", "/api/models/config/models/sec-m", None, S)
+
+
+def test_security_patches_transfer_import_sync_and_login_ratelimit(srv, world):
+    A = world["A"]
+    teachers = call(srv, "GET", "/api/school/teachers", None, A)[1]
+    owner = [t for t in teachers if t["login"] == "demo_teacher"][0]
+    other = [t for t in teachers if t["role"] == "teacher" and t["id"] != owner["id"]][0]
+    # exam_ids 为空列表或字符串必须报错，不能把全部考试误移交
+    assert call(srv, "POST", f"/api/school/teachers/{owner['id']}/transfer", {"to": other["id"], "exam_ids": []}, A)[0] == 400
+    assert call(srv, "POST", f"/api/school/teachers/{owner['id']}/transfer", {"to": other["id"], "exam_ids": "12"}, A)[0] == 400
+    # students/move 传非列表报错
+    cid = call(srv, "GET", "/api/school/classes", None, A)[1][0]["id"]
+    assert call(srv, "POST", "/api/school/students/move", {"class_id": cid, "ids": "12"}, A)[0] == 400
+    # 导入更新已注册学生姓名时，同步更新 users.name
+    st = call(srv, "GET", "/api/school/students?q=202601", None, A)[1]["rows"][0]
+    old_name = st["name"]
+    assert call(srv, "POST", f"/api/school/classes/{st['class_id']}/students/import", {"text": f"202601,{old_name}改"}, A)[0] == 200
+    st_tok = call(srv, "POST", "/api/auth/login", {"login": st["login"], "password": "demo123"})[1]["token"]
+    assert call(srv, "GET", "/api/auth/me", None, st_tok)[1]["name"] == f"{old_name}改"
+    call(srv, "POST", f"/api/school/classes/{st['class_id']}/students/import", {"text": f"202601,{old_name}"}, A)  # 还原
+    # 登录失败次数超限触发 429
+    for _ in range(10):
+        assert call(srv, "POST", "/api/auth/login", {"login": "ratelimit_user", "password": "wrong"})[0] == 401
+    assert call(srv, "POST", "/api/auth/login", {"login": "ratelimit_user", "password": "wrong"})[0] == 429

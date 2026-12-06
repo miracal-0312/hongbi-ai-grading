@@ -71,7 +71,7 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
         if no in seen:
             continue
         seen.add(no)
-        old = db.one("""SELECT s.id, s.name, s.class_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
+        old = db.one("""SELECT s.id, s.name, s.class_id, s.user_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                         WHERE s.school_id=? AND s.student_no=?""", school_id, no)
         if not old:
             db.insert("students", school_id=school_id, class_id=class_id, student_no=no, name=name,
@@ -79,9 +79,13 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
             added += 1
         elif old["class_id"] in (None, class_id):
             db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
+            if old["user_id"] and old["name"] != name:
+                db.update("users", "id=?", (old["user_id"],), name=name)
             updated += 1
         elif move:
             db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
+            if old["user_id"] and old["name"] != name:
+                db.update("users", "id=?", (old["user_id"],), name=name)
             moved += 1
         else:
             conflicts.append({"student_no": no, "name": name, "current_name": old["name"], "current_class": old["class_name"]})

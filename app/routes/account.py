@@ -1,12 +1,44 @@
 """登录、注册（邀请码）、个人账号。"""
 from __future__ import annotations
 
+from collections import defaultdict
+import threading
+import time
+
 from starlette.requests import Request
 from starlette.routing import Route
 
 from .. import auth, db, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
+
+_LOGIN_FAILS: dict[str, list[float]] = defaultdict(list)
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_WINDOW = 300.0
+_LOGIN_LIMIT = 10
+_LOGIN_IP_LIMIT = 100
+
+
+def _login_rate_limited(key: str, limit: int = _LOGIN_LIMIT) -> bool:
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        ts = [t for t in _LOGIN_FAILS[key] if now - t < _LOGIN_WINDOW]
+        if ts:
+            _LOGIN_FAILS[key] = ts
+        else:
+            _LOGIN_FAILS.pop(key, None)
+        return len(ts) >= limit
+
+
+def _record_login_fail(key: str) -> None:
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS[key] = [t for t in _LOGIN_FAILS[key] if now - t < _LOGIN_WINDOW] + [now]
+
+
+def _clear_login_fail(key: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(key, None)
 
 
 async def config(request: Request):
@@ -21,12 +53,19 @@ async def config(request: Request):
 async def login(request: Request):
     b = await body(request)
     name = str(b.get("login", "")).strip()
+    ip = sysconf.client_ip(request)
+    rkey = f"{ip}:{name.lower()}"
+    if _login_rate_limited(rkey, _LOGIN_LIMIT) or _login_rate_limited(f"ip:{ip}", _LOGIN_IP_LIMIT):
+        return auth.err(429, "登录失败次数过多，请 5 分钟后再试")
     try:
         tok, user = auth.login(name, b.get("password", ""))
     except PermissionError as e:
+        _record_login_fail(rkey)
+        _record_login_fail(f"ip:{ip}")
         u = db.one("SELECT * FROM users WHERE login=?", name)
         sysconf.audit(request if not u else _with_user(request, u), "login_failed", name, str(e), ok=False)
         return auth.err(401, str(e))
+    _clear_login_fail(rkey)
     sysconf.audit(_with_user(request, db.one("SELECT * FROM users WHERE id=?", user["id"])), "login", user["login"])
     return ok({"token": tok, "user": user})
 

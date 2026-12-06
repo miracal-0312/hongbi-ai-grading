@@ -134,7 +134,10 @@ def create(cfg: ModelConfig) -> Provider:
 # ---------------------------------------------------------------- HTTP
 def http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    hdrs = dict(headers)
+    if not any(k.lower() == "user-agent" for k in hdrs):
+        hdrs["User-Agent"] = "hongbi-yuejuan/0.4"
+    req = urllib.request.Request(url, data=data, method="POST", headers=hdrs)
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
