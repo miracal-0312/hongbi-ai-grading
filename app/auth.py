@@ -102,6 +102,8 @@ def login(login_name: str, password: str, remember: bool = False) -> tuple[str, 
         raise PermissionError("登录名或密码不正确")
     if u["status"] != "active":
         raise PermissionError("账号已停用，请联系学校管理员")
+    if student_withdrawn(u):
+        raise PermissionError("学籍状态为退学，学生账号已停用。如有疑问请联系班主任")
     if u["school_id"]:
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
@@ -153,11 +155,20 @@ def user_from_token(tok: str, touch: bool = True) -> dict | None:
     u = db.one("SELECT * FROM users WHERE id=?", s["user_id"])
     if not u or u["status"] != "active" or u["token_version"] != s["token_version"]:
         return None
+    if student_withdrawn(u):   # 班主任把学生改为退学后，已登录的会话立即失效
+        return None
     if u["school_id"]:   # 学校被平台停用后，已登录的会话也立即失效
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
             return None
     return u
+
+
+def student_withdrawn(u: dict) -> bool:
+    if u.get("role") != "student":
+        return False
+    st = db.one("SELECT enroll_status FROM students WHERE user_id=?", u["id"])
+    return bool(st and st.get("enroll_status") == "withdrawn")
 
 
 def token_of(request: Request) -> str:

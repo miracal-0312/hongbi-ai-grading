@@ -30,8 +30,9 @@ def _clean_qno(raw) -> str:
 @auth.require("teacher")
 async def my_classes(request: Request):
     u = me(request)
-    rows = db.q("""SELECT c.*, ct.subject, ct.is_head, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
-                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL) AS registered
+    rows = db.q("""SELECT c.*, ct.subject, ct.is_head,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND COALESCE(s.enroll_status,'active')='active') AS students,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL AND COALESCE(s.enroll_status,'active')='active') AS registered
                    FROM class_teachers ct JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY ct.is_head DESC, c.grade, c.name""", u["id"])
     return ok(rows)
 
@@ -51,19 +52,74 @@ async def leave_class(request: Request):
 
 @auth.require("teacher", "admin")
 async def class_student_patch(request: Request):
-    """班主任或学校管理员修改本班学生姓名（学号、转班仍由学校管理员处理）。"""
+    """班主任（及校长、本学部负责人）修改本班学生：姓名、学籍状态（在读 / 退学 / 毕业）。学号、转班仍由学校管理员处理。"""
     c = auth.check_class(me(request), pint(request), manage=True)
     st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
     if not st:
         raise LookupError("学生不在这个班级")
     b = await body(request)
-    name = str(b.get("name", "")).strip()[:30]
-    if not name:
-        raise ValueError("请填写姓名")
-    db.update("students", "id=?", (st["id"],), name=name)
-    if st["user_id"]:
-        db.update("users", "id=?", (st["user_id"],), name=name)
-    return ok()
+    if "name" not in b and "enroll_status" not in b:
+        raise ValueError("没有要修改的内容")
+    notes = []
+    if "name" in b:
+        name = str(b.get("name", "")).strip()[:30]
+        if not name:
+            raise ValueError("请填写姓名")
+        if name != st["name"]:
+            db.update("students", "id=?", (st["id"],), name=name)
+            if st["user_id"]:
+                db.update("users", "id=?", (st["user_id"],), name=name)
+            notes.append(f"姓名改为 {name}")
+    if "enroll_status" in b:
+        new = str(b.get("enroll_status") or "")
+        if new not in campus.ENROLL_STATUSES:
+            raise ValueError("学籍状态只能是 在读、退学、毕业")
+        old = st.get("enroll_status") or "active"
+        if new != old:
+            if new == "active" and c.get("archived"):
+                raise ValueError("班级已归档，不能把学生恢复为在读，请先由学校管理员把学生转到在读班级")
+            remark = str(b.get("remark") or "").strip()[:60]
+            label = campus.ENROLL_STATUSES[new]
+            db.update("students", "id=?", (st["id"],), enroll_status=new)
+            campus.record_class_history(st["id"], st["school_id"], c["id"], st["student_no"],
+                                        f"学籍改为{label}" + (f"：{remark}" if remark else ""))
+            notes.append(f"学籍 {campus.ENROLL_STATUSES.get(old, old)} → {label}")
+    if notes:
+        sysconf.audit(request, "student_update", f"{st['name']}（{st['student_no']}）", f"{c['name']}：" + "；".join(notes))
+    return ok({"enroll_status": db.one("SELECT enroll_status FROM students WHERE id=?", st["id"])["enroll_status"]})
+
+
+@auth.require("teacher", "admin")
+async def class_student_create(request: Request):
+    """班主任（及校长、本学部负责人）给本班新增学生：新生入学或临时插班。可同时开通学生账号，初始密码只显示一次。"""
+    u = me(request)
+    c = auth.check_class(u, pint(request), manage=True)
+    if c.get("archived"):
+        raise ValueError("班级已归档 / 毕业，不能再新增学生")
+    b = await body(request)
+    no, name = str(b.get("student_no", "")).strip()[:30], str(b.get("name", "")).strip()[:30]
+    if not no or not name:
+        raise ValueError("请填写学号和姓名")
+    kind = "插班" if b.get("kind") == "transfer" else "新生入学"
+    remark = str(b.get("remark") or "").strip()[:60]
+    if db.one("SELECT id FROM students WHERE school_id=? AND student_no=?", c["school_id"], no):
+        raise ValueError(f"学号 {no} 在本校已经存在。如果是转班，请联系学校管理员在“学生与家长”中转班")
+    account = None
+    with db.tx():
+        uid = None
+        if b.get("create_account"):
+            login = str(b.get("login") or "").strip() or f"s{no}"
+            pw = auth.random_password()
+            uid = auth.create_user("student", login, pw, name, c["school_id"])
+            db.update("users", "id=?", (uid,), must_change_password=1)
+            account = {"login": login, "password": pw}
+        stid = db.insert("students", school_id=c["school_id"], class_id=c["id"], user_id=uid, student_no=no, name=name,
+                         bind_code=auth.new_code(8, "students", "bind_code"),
+                         activation_code="" if uid else auth.new_code(6, "students", "activation_code"),
+                         enroll_status="active")
+        campus.record_class_history(stid, c["school_id"], c["id"], no, kind + (f"：{remark}" if remark else ""))
+    sysconf.audit(request, "student_create", f"{name}（{no}）", f"{c['name']} · {kind}" + ("，已开通账号" if account else ""))
+    return ok({"id": stid, "account": account})
 
 
 @auth.require("teacher", "admin")
@@ -76,6 +132,7 @@ async def class_student_remove(request: Request):
     if st["user_id"] or db.one("SELECT id FROM submissions WHERE student_id=?", st["id"]):
         raise ValueError(f"{st['name']} 已注册账号或已有答卷，不能直接移出，请联系学校管理员转班或处理")
     db.run("DELETE FROM parent_links WHERE student_id=?", st["id"])
+    db.run("DELETE FROM student_class_history WHERE student_id=?", st["id"])
     db.run("DELETE FROM students WHERE id=?", st["id"])
     return ok()
 
@@ -400,7 +457,8 @@ def exam_students(e: dict) -> list[dict]:
     if not cids:
         return []
     return db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
-                    WHERE s.class_id IN ({','.join('?' * len(cids))}) ORDER BY c.name, s.student_no""", *cids)
+                    WHERE s.class_id IN ({','.join('?' * len(cids))}) AND COALESCE(s.enroll_status,'active')='active'
+                    ORDER BY c.name, s.student_no""", *cids)
 
 
 @auth.require("teacher")
@@ -749,6 +807,7 @@ async def exam_csv(request: Request):
 routes = [
     Route("/api/teacher/classes", my_classes), Route("/api/teacher/classes/join", join_class, methods=["POST"]),
     Route("/api/teacher/classes/{id:int}/leave", leave_class, methods=["POST"]),
+    Route("/api/classes/{id:int}/students", class_student_create, methods=["POST"]),
     Route("/api/classes/{id:int}/students/{sid:int}", class_student_patch, methods=["PATCH"]),
     Route("/api/classes/{id:int}/students/{sid:int}", class_student_remove, methods=["DELETE"]),
     Route("/api/classes/{id:int}", class_detail),

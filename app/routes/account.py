@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, db, ratelimit, sysconf, worker
+from .. import auth, campus, db, ratelimit, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
 
@@ -110,6 +110,8 @@ async def register(request: Request):
                 raise ValueError("这个学号已经注册过账号。如果不是你本人注册的，请马上告诉班主任；忘记密码也请联系班主任重置")
             if st and (st["user_id"] or (st["class_id"] is not None and st["class_id"] != cls["id"]) or st["name"] != name):
                 raise ValueError(mismatch)
+            if st and (st.get("enroll_status") or "active") != "active":
+                raise ValueError("这名学生的学籍状态不是在读，不能注册账号。如有疑问请联系班主任")
             if strict:
                 # 严格名单：只能认领老师预先导入的档案，并且要输入老师单独发给每个学生的激活码
                 if not st or not act or act != (st.get("activation_code") or "").upper():
@@ -119,8 +121,9 @@ async def register(request: Request):
                 if st:
                     db.update("students", "id=?", (st["id"],), user_id=uid, class_id=st["class_id"] or cls["id"], activation_code="")
                 else:
-                    db.insert("students", school_id=cls["school_id"], class_id=cls["id"], user_id=uid, student_no=no, name=name,
-                              bind_code=auth.new_code(8, "students", "bind_code"))
+                    new_st = db.insert("students", school_id=cls["school_id"], class_id=cls["id"], user_id=uid, student_no=no, name=name,
+                                       bind_code=auth.new_code(8, "students", "bind_code"), enroll_status="active")
+                    campus.record_class_history(new_st, cls["school_id"], cls["id"], no, "自助注册建档")
         elif role == "parent":
             st = None
             if code:

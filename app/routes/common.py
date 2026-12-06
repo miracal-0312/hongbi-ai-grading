@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .. import auth, db
+from .. import auth, campus, db
 from ..config import settings
 from ..vision import io as vio
 
@@ -95,9 +95,10 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
         old = db.one("""SELECT s.id, s.name, s.class_id, s.user_id, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                         WHERE s.school_id=? AND s.student_no=?""", school_id, no)
         if not old:
-            db.insert("students", school_id=school_id, class_id=class_id, student_no=no, name=name,
-                      bind_code=auth.new_code(8, "students", "bind_code"),
-                      activation_code=auth.new_code(6, "students", "activation_code"))
+            stid = db.insert("students", school_id=school_id, class_id=class_id, student_no=no, name=name,
+                             bind_code=auth.new_code(8, "students", "bind_code"),
+                             activation_code=auth.new_code(6, "students", "activation_code"), enroll_status="active")
+            campus.record_class_history(stid, school_id, class_id, no, "入学建档（名单导入）")
             added += 1
         elif old["class_id"] in (None, class_id):
             db.update("students", "id=?", (old["id"],), name=name, class_id=class_id)
@@ -116,6 +117,7 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
 
 def class_students(class_id: int) -> list[dict]:
     return db.q("""SELECT s.id, s.student_no, s.name, s.bind_code, s.activation_code, s.user_id IS NOT NULL AS registered, u.login,
+                   COALESCE(s.enroll_status,'active') AS enroll_status,
                    (SELECT COUNT(*) FROM parent_links p WHERE p.student_id=s.id) AS parents,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id AND x.status='done') AS exams
                    FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE s.class_id=? ORDER BY s.student_no""", class_id)

@@ -190,7 +190,7 @@ async function renderStudents(params) {
       <select name="class_id"><option value="">全部班级</option>${CAN_MANAGE_SCHOOL() ? `<option value="none" ${SQ.class_id === 'none' ? 'selected' : ''}>未分班</option>` : ''}${clsOpts(SQ.class_id)}</select>
       <select name="registered"><option value="">注册状态</option><option value="1" ${SQ.registered === '1' ? 'selected' : ''}>已注册</option><option value="0" ${SQ.registered === '0' ? 'selected' : ''}>未注册</option></select>
       <select name="status"><option value="">账号状态</option><option value="disabled" ${SQ.status === 'disabled' ? 'selected' : ''}>已停用</option></select>
-      <select name="enroll_status"><option value="">全部学籍</option><option value="active" ${SQ.enroll_status === 'active' ? 'selected' : ''}>在读</option><option value="suspended" ${SQ.enroll_status === 'suspended' ? 'selected' : ''}>休学</option><option value="transferred" ${SQ.enroll_status === 'transferred' ? 'selected' : ''}>转出</option><option value="graduated" ${SQ.enroll_status === 'graduated' ? 'selected' : ''}>毕业</option></select>
+      <select name="enroll_status"><option value="">全部学籍</option><option value="active" ${SQ.enroll_status === 'active' ? 'selected' : ''}>在读</option><option value="withdrawn" ${SQ.enroll_status === 'withdrawn' ? 'selected' : ''}>退学</option><option value="graduated" ${SQ.enroll_status === 'graduated' ? 'selected' : ''}>毕业</option></select>
       <button class="btn">筛选</button></form>
     <div class="card" style="padding:6px 12px">${d.rows.length ? `${canMgr ? `<div class="row small" style="padding:6px 0;gap:8px"><label><input type="checkbox" id="all"> 全选本页</label>
         <span class="muted" id="selcount">未选择</span><select id="moveto"><option value="">批量转入班级…</option>${clsOpts('')}</select></div>` : ''}

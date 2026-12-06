@@ -383,8 +383,8 @@ async def classes_list(request: Request):
     ccond, cargs = _scope_sql(panel_cids, "c.id")
     arch_param = request.query_params.get("archived", "0")
     acond = "" if arch_param == "all" else (" AND COALESCE(c.archived,0)=1" if arch_param == "1" else " AND COALESCE(c.archived,0)=0")
-    rows = db.q(f"""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
-                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL) AS registered
+    rows = db.q(f"""SELECT c.*, (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND COALESCE(s.enroll_status,'active')='active') AS students,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL AND COALESCE(s.enroll_status,'active')='active') AS registered
                    FROM classes c WHERE c.school_id=?{acond}{ccond} ORDER BY COALESCE(c.archived,0), c.division, c.grade, c.name""", _sid(request), *cargs)
     can_mgr = _cap(request)["can_manage_classes"]
     for r in rows:
@@ -579,15 +579,19 @@ async def classes_promote(request: Request):
                           reason=f"promote:{pid}")
                 if item["action"] == "archive":
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"], archived=1)
+                    grads = db.q("SELECT id, student_no FROM students WHERE class_id=? AND COALESCE(enroll_status,'active')='active'", item["id"])
                     db.run("UPDATE students SET enroll_status='graduated' WHERE class_id=? AND COALESCE(enroll_status,'active')='active'", item["id"])
+                    item["graduated_ids"] = [g["id"] for g in grads]
+                    item["history_ids"] = [campus.record_class_history(g["id"], sid, item["id"], g["student_no"], "毕业") for g in grads]
                     archived += 1
                 else:
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"])
-                    for st_row in db.q("SELECT id, student_no FROM students WHERE class_id=?", item["id"]):
-                        campus.record_class_history(st_row["id"], sid, item["id"], st_row["student_no"], f"升学至 {target_name}")
+                    item["history_ids"] = [campus.record_class_history(st_row["id"], sid, item["id"], st_row["student_no"], f"升学至 {target_name}")
+                                           for st_row in db.q("SELECT id, student_no FROM students WHERE class_id=?", item["id"])]
                     promoted += 1
             snap = {str(i["id"]): {"before": before[i["id"]],
-                                   "after": {"name": i["new_name"], "grade": i["new_grade"], "archived": 1 if i["action"] == "archive" else before[i["id"]]["archived"]}}
+                                   "after": {"name": i["new_name"], "grade": i["new_grade"], "archived": 1 if i["action"] == "archive" else before[i["id"]]["archived"]},
+                                   "graduated_ids": i.get("graduated_ids", []), "history_ids": i.get("history_ids", [])}
                     for i in exec_list}
             db.update("promotions", "id=?", (pid,), snapshot=snap)
         sysconf.audit(request, "class_promote", div_filter or "全校", f"{grad_year} 学年：升学 {promoted} 班，毕业归档 {archived} 班")
@@ -629,6 +633,11 @@ async def classes_promote_undo(request: Request):
             if db.one("SELECT id FROM classes WHERE school_id=? AND lower(trim(name))=lower(?) AND id!=?", sid, name, c["id"]):
                 name = f"{name[:26]}-恢复"
             db.update("classes", "id=?", (c["id"],), name=name, grade=bf["grade"], archived=bf["archived"])
+            # 学籍同步撤回：结转时被设为毕业、之后没被手动改过的学生恢复为在读；删除这次结转写入的学籍履历
+            for gid in st.get("graduated_ids") or []:
+                db.run("UPDATE students SET enroll_status='active' WHERE id=? AND enroll_status='graduated'", gid)
+            for hid in st.get("history_ids") or []:
+                db.run("DELETE FROM student_class_history WHERE id=?", hid)
             restored += 1
         db.run("DELETE FROM class_history WHERE reason=?", f"promote:{p['id']}")
         db.update("promotions", "id=?", (p["id"],), undone_at=db.now())
@@ -759,9 +768,13 @@ async def student_patch(request: Request):
             fields["class_id"] = c["id"]
             moved_cls = c
             notes.append(f"转入 {c['name']}")
+    status_changed = None
+    if b.get("enroll_status") and b["enroll_status"] not in campus.ENROLL_STATUSES:
+        raise ValueError("学籍状态只能是 在读、退学、毕业")
     if b.get("enroll_status") in campus.ENROLL_STATUSES and b["enroll_status"] != (st.get("enroll_status") or "active"):
         fields["enroll_status"] = b["enroll_status"]
-        notes.append(f"学籍状态改为 {campus.ENROLL_STATUSES[b['enroll_status']]}")
+        status_changed = campus.ENROLL_STATUSES[b["enroll_status"]]
+        notes.append(f"学籍状态改为 {status_changed}")
     if str(b.get("name", "")).strip() and b["name"].strip() != st["name"]:
         fields["name"] = b["name"].strip()[:30]
         notes.append(f"姓名改为 {fields['name']}")
@@ -781,6 +794,8 @@ async def student_patch(request: Request):
         db.update("students", "id=?", (st["id"],), **fields)
         if moved_cls:
             campus.record_class_history(st["id"], st["school_id"], moved_cls["id"], fields.get("student_no", st["student_no"]), f"转班至 {moved_cls['name']}")
+        if status_changed:
+            campus.record_class_history(st["id"], st["school_id"], fields.get("class_id", st["class_id"]), fields.get("student_no", st["student_no"]), f"学籍改为{status_changed}")
         if st["user_id"]:
             if "name" in fields:
                 db.update("users", "id=?", (st["user_id"],), name=fields["name"])

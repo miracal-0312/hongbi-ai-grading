@@ -1,6 +1,6 @@
 /* 进阶校务与教学模块：学年学期、学校合规策略、知识点词库、多科统考总分、按题流水复核与协同阅卷、判分申诉、站内通知 */
 
-const ENROLL_LABEL = { active: '在读', suspended: '休学', transferred: '转出', graduated: '毕业' };
+const ENROLL_LABEL = { active: '在读', withdrawn: '退学', graduated: '毕业' };
 const GROUP_KIND_LABEL = { monthly: '月考', midterm: '期中考试', final: '期末考试', mock: '模拟考试', quiz: '阶段联考' };
 const APPEAL_STATUS = { pending: ['待处理', 'warn'], approved: ['已采纳', 'ok'], rejected: ['维持原判', ''] };
 

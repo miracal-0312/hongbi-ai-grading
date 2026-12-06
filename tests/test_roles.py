@@ -1236,3 +1236,74 @@ def test_v091_file_refs_and_regrade_cleanup(srv, world):
     assert _raw_get(srv, "/" + new_page, T)[0] == 200
     assert _raw_get(srv, "/" + old_page, T)[0] in (403, 404)              # 旧图已清理
     call(srv, "POST", f"/api/exams/{eb['id']}/publish", {"ids": [sub["id"]]}, T)
+
+
+def test_v102_enroll_status_and_head_teacher_add_student(srv, world):
+    """学籍状态 在读/退学/毕业：班主任可随时修改；班主任可新增学生（新生入学、插班）并开通账号。"""
+    T, T2, A = world["T"], world["T2"], world["A"]
+    cid = 1   # 演示学校 高三（1）班，班主任为 demo_teacher
+    # 1. 班主任新增插班生并开通账号：初始密码只返回一次，首次登录须改密
+    s, r = call(srv, "POST", f"/api/classes/{cid}/students",
+                {"student_no": "218801", "name": "插班生", "kind": "transfer", "remark": "外校转入", "create_account": True}, T)
+    assert s == 200 and r["account"]["login"] == "s218801", r
+    stid, pw = r["id"], r["account"]["password"]
+    s, d = call(srv, "POST", "/api/auth/login", {"login": "s218801", "password": pw})
+    assert s == 200
+    stok = d["token"]
+    assert call(srv, "GET", "/api/student/home", None, stok)[1].get("code") == "must_change_password"
+    s, d = call(srv, "POST", "/api/auth/password", {"old": pw, "new": "newpass1"}, stok)
+    assert s == 200
+    stok = d["token"]
+    assert call(srv, "GET", "/api/student/home", None, stok)[0] == 200
+    # 重复学号被拒；科任老师（非班主任）不能新增、不能改学籍
+    assert call(srv, "POST", f"/api/classes/{cid}/students", {"student_no": "218801", "name": "x"}, T)[0] == 400
+    assert call(srv, "POST", f"/api/classes/{cid}/students", {"student_no": "218802", "name": "x"}, T2)[0] == 403
+    assert call(srv, "PATCH", f"/api/classes/{cid}/students/{stid}", {"enroll_status": "withdrawn"}, T2)[0] == 403
+    # 班级名单里能看到学籍状态；考试应交名单包含在读学生
+    eid = world["exams"][0]["id"]
+    roster = lambda: {r["id"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, T)[1]}
+    assert stid in roster()
+    # 2. 改为退学：账号立即下线、不能登录、不计入应交名单；写入学籍履历
+    s, r = call(srv, "PATCH", f"/api/classes/{cid}/students/{stid}", {"enroll_status": "withdrawn", "remark": "随家长迁居"}, T)
+    assert s == 200 and r["enroll_status"] == "withdrawn"
+    assert call(srv, "GET", "/api/auth/me", None, stok)[0] == 401
+    s, d = call(srv, "POST", "/api/auth/login", {"login": "s218801", "password": "newpass1"})
+    assert s == 401 and "退学" in d["detail"]
+    assert stid not in roster()
+    cls = {x["id"]: x for x in call(srv, "GET", f"/api/classes/{cid}", None, T)[1]["students"]}
+    assert cls[stid]["enroll_status"] == "withdrawn"
+    hist = [h["reason"] for h in call(srv, "GET", f"/api/school/students/{stid}/history", None, A)[1]["history"]]
+    assert any("退学" in h and "随家长迁居" in h for h in hist) and any("插班" in h for h in hist)
+    # 3. 改回在读可以登录；改为毕业：能登录看历史，不计入应交名单
+    assert call(srv, "PATCH", f"/api/classes/{cid}/students/{stid}", {"enroll_status": "active"}, T)[0] == 200
+    assert call(srv, "POST", "/api/auth/login", {"login": "s218801", "password": "newpass1"})[0] == 200
+    assert call(srv, "PATCH", f"/api/classes/{cid}/students/{stid}", {"enroll_status": "graduated"}, T)[0] == 200
+    assert call(srv, "POST", "/api/auth/login", {"login": "s218801", "password": "newpass1"})[0] == 200
+    assert stid not in roster()
+    assert call(srv, "PATCH", f"/api/classes/{cid}/students/{stid}", {"enroll_status": "suspended"}, T)[0] == 400
+    # 4. 不开通账号的新生：只建档，可以凭激活码 / 学号自助注册
+    s, r = call(srv, "POST", f"/api/classes/{cid}/students", {"student_no": "218803", "name": "新生乙"}, T)
+    assert s == 200 and r["account"] is None
+    # 5. 退学 / 毕业的学生档案不能被自助注册认领
+    call(srv, "PATCH", f"/api/classes/{cid}/students/{r['id']}", {"enroll_status": "withdrawn"}, T)
+    code = call(srv, "GET", f"/api/classes/{cid}", None, T)[1]["class"]["invite_code"]
+    s, d = call(srv, "POST", "/api/auth/register", {"role": "student", "code": code, "student_no": "218803", "name": "新生乙",
+                                                    "activation_code": cls.get(r["id"], {}).get("activation_code", ""),
+                                                    "login": "s218803x", "password": "123456"})
+    assert s == 400 and "学籍" in d["detail"]
+
+
+def test_v102_promotion_undo_restores_enroll_status(srv, world):
+    S = world["S"]
+    call(srv, "POST", "/api/platform/schools", {"name": "v102毕业校", "admin_login": "v102_pa", "admin_password": "123456", "admin_name": "校长"}, S)
+    PA = _staff_tok(srv, "v102_pa")
+    c = call(srv, "POST", "/api/school/classes", {"name": "高三（9）班", "grade": "高三", "division": "高中"}, PA)[1]["id"]
+    sid = call(srv, "POST", "/api/school/students", {"class_id": c, "student_no": "309901", "name": "毕业生甲"}, PA)[1]["id"]
+    assert call(srv, "POST", "/api/school/classes/promote", {"grad_year": "2032"}, PA)[0] == 200
+    st = lambda: {x["id"]: x for x in call(srv, "GET", "/api/school/students?archived=all", None, PA)[1]["rows"]}[sid]
+    assert st()["enroll_status"] == "graduated"
+    hist = lambda: [h["reason"] for h in call(srv, "GET", f"/api/school/students/{sid}/history", None, PA)[1]["history"]]
+    assert "毕业" in hist()
+    assert call(srv, "POST", "/api/school/classes/promote/undo", {}, PA)[0] == 200
+    assert st()["enroll_status"] == "active"
+    assert "毕业" not in hist() and any("入学建档" in h for h in hist())

@@ -420,6 +420,9 @@ def conn() -> sqlite3.Connection:
             stu_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(students)")}
             if "enroll_status" not in stu_cols:
                 _conn.execute("ALTER TABLE students ADD COLUMN enroll_status TEXT DEFAULT 'active'")
+            # 学籍状态精简为 在读 / 退学 / 毕业：旧的“转出”并入退学，“休学”恢复为在读
+            _conn.execute("UPDATE students SET enroll_status='withdrawn' WHERE enroll_status='transferred'")
+            _conn.execute("UPDATE students SET enroll_status='active' WHERE enroll_status='suspended' OR enroll_status IS NULL OR enroll_status=''")
             ex_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(exams)")}
             if "term_id" not in ex_cols:
                 _conn.execute("ALTER TABLE exams ADD COLUMN term_id INTEGER")

@@ -10,10 +10,13 @@ from . import db
 
 log = logging.getLogger("hongbi.campus")
 
+# 学籍状态：在读 / 退学 / 毕业。班主任、本学部负责人、校长可以随时修改。
+#   在读：正常使用，计入考试应交名单和班级人数；
+#   退学：学生账号停用（不能登录、已登录的立即下线），不计入应交名单，历史成绩保留；
+#   毕业：可以登录查看历史成绩，不计入应交名单。
 ENROLL_STATUSES = {
     "active": "在读",
-    "suspended": "休学",
-    "transferred": "转出",
+    "withdrawn": "退学",
     "graduated": "毕业",
 }
 
@@ -190,13 +193,13 @@ def apply_family_policy(prof: dict, school_id: int | None) -> dict:
 
 
 # ---------------------------------------------------------------- 学籍与班级历史
-def record_class_history(student_id: int, school_id: int, class_id: int | None, student_no: str, reason: str = "") -> None:
+def record_class_history(student_id: int, school_id: int, class_id: int | None, student_no: str, reason: str = "") -> int:
     cname = ""
     if class_id:
         c = db.one("SELECT name FROM classes WHERE id=?", class_id)
         cname = c["name"] if c else ""
     tid = current_term_id(school_id)
-    db.insert(
+    return db.insert(
         "student_class_history",
         student_id=student_id, term_id=tid, class_id=class_id,
         class_name=cname, student_no=student_no, reason=str(reason or "")[:100], created_at=db.now(),

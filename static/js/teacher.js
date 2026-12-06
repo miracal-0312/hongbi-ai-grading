@@ -590,10 +590,14 @@ async function renderMyClasses() {
     async d => { const r = await api('/api/teacher/classes/join', { method: 'POST', json: d }); toast(`已加入 ${r.class}`); renderMyClasses(); });
 }
 
+const ENROLL_TXT = { active: '在读', withdrawn: '退学', graduated: '毕业' };
+let CLS_FILTER = 'active';
 async function renderClass(id, refresh) {
   refresh = refresh || (() => renderClass(id));
   const d = await api(`/api/classes/${id}`);
   const c = d.class, isAdminView = HAS_SCHOOL(), isT = CAN_TEACH() && !isAdminView, canMgr = !!d.can_manage;
+  const cnt = k => d.students.filter(s => (s.enroll_status || 'active') === k).length;
+  const shown = CLS_FILTER === 'all' ? d.students : d.students.filter(s => (s.enroll_status || 'active') === CLS_FILTER);
   main.innerHTML = `<div class="head"><a href="#/${isAdminView ? 'classes' : 'myclasses'}" class="btn ghost sm">← 班级</a><h1>${esc(c.name)}</h1>
     ${c.division ? `<span class="pill">${esc(c.division)}</span>` : ''}
     ${CAN_TEACH() ? (d.is_head ? '<span class="pill red">班主任</span>' : (d.subject ? `<span class="pill">科任老师 · ${esc(d.subject)}</span>` : '')) : ''}
@@ -601,15 +605,21 @@ async function renderClass(id, refresh) {
     ${isT ? (d.is_head ? '<span class="small muted" style="margin-left:auto">班主任需由学校管理员更换后再退出</span>' : '<button class="btn ghost sm" id="leave" style="margin-left:auto">退出这个班级</button>') : ''}</div>
     <div class="split narrow"><div class="card" style="padding:6px 12px">
       ${canMgr && c.strict_roster ? `<div class="small" style="background:var(--warnsoft);border-radius:8px;padding:8px 10px;margin:6px 0">本班开启了“仅限名单内学生注册”：学生注册时除了学号和姓名，还要输入下表里<b>每人不同的注册激活码</b>。请单独发给每个学生（不要发到群里），这样同学之间无法冒用别人的学号注册。</div>` : ''}
-      ${d.students.length ? `<table><tr><th>学号</th><th>姓名</th><th>账号</th>${canMgr && c.strict_roster ? '<th>注册激活码</th>' : ''}${canMgr ? '<th>家长绑定码</th>' : ''}<th class="n">家长</th><th class="n">已批改</th><th></th></tr>
-      ${d.students.map(s => `<tr><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
+      <div class="row" style="gap:6px;margin:8px 0 4px;flex-wrap:wrap" id="clsf">${[['active', '在读'], ['withdrawn', '退学'], ['graduated', '毕业'], ['all', '全部']].map(([k, v]) =>
+        `<button type="button" class="btn ${CLS_FILTER === k ? '' : 'ghost'} sm" data-f="${k}">${v}（${k === 'all' ? d.students.length : cnt(k)}）</button>`).join('')}</div>
+      ${shown.length ? `<table><tr><th>学号</th><th>姓名</th><th>学籍</th><th>账号</th>${canMgr && c.strict_roster ? '<th>注册激活码</th>' : ''}${canMgr ? '<th>家长绑定码</th>' : ''}<th class="n">家长</th><th class="n">已批改</th><th></th></tr>
+      ${shown.map(s => `<tr><td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b></td>
+        <td><span class="pill ${(s.enroll_status || 'active') === 'active' ? 'ok' : 'warn'}">${ENROLL_TXT[s.enroll_status || 'active'] || esc(s.enroll_status)}</span></td>
         <td>${s.registered ? `<span class="pill ok">已注册</span> <span class="small muted">${esc(s.login || '')}</span>` : '<span class="pill">未注册</span>'}</td>
         ${canMgr && c.strict_roster ? `<td>${s.registered ? '<span class="muted small">—</span>' : `<span class="code sm">${esc(s.activation_code || '')}</span> <button class="btn ghost sm" data-act="${s.id}">换码</button>`}</td>` : ''}
         ${canMgr ? `<td><span class="code sm">${esc(s.bind_code)}</span> <button class="btn ghost sm" data-reset="${s.id}" title="重置后旧绑定码失效，已绑定的家长不受影响">重置</button></td>` : ''}
         <td class="n">${canMgr && s.parents ? `<a href="javascript:void 0" data-plist="${s.id}">${s.parents}</a>` : s.parents}</td><td class="n">${s.exams}</td><td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/student/${s.id}">学情档案</a>
-          ${canMgr ? `<button class="btn ghost sm" data-ren="${s.id}">改名</button>${!s.registered && !s.exams ? ` <button class="btn ghost sm" data-rm="${s.id}">移出</button>` : ''}` : ''}</td></tr>`).join('')}</table>`
-      : `<div class="empty">${canMgr ? '还没有学生。在右侧导入名单，或把班级邀请码发给学生自助注册。' : '还没有学生。请联系本班班主任或学校管理员导入学生名单。'}</div>`}</div>
-    <div class="side card">${canMgr ? `<h3 style="font-size:16px;margin-bottom:6px">导入学生名单</h3>
+          ${canMgr ? `<button class="btn ghost sm" data-es="${s.id}">学籍</button> <button class="btn ghost sm" data-ren="${s.id}">改名</button>${!s.registered && !s.exams ? ` <button class="btn ghost sm" data-rm="${s.id}">移出</button>` : ''}` : ''}</td></tr>`).join('')}</table>`
+      : `<div class="empty">${d.students.length ? '这个分类下没有学生。' : (canMgr ? '还没有学生。可以在右侧新增学生、导入名单，或把班级邀请码发给学生自助注册。' : '还没有学生。请联系本班班主任或学校管理员导入学生名单。')}</div>`}</div>
+    <div class="side card">${canMgr ? `${c.archived ? '' : `<h3 style="font-size:16px;margin-bottom:6px">新增学生</h3>
+      <p class="small muted">新生入学或临时插班时使用，可以同时开通学生账号。</p>
+      <button class="btn red" id="addst" style="margin-bottom:18px">＋ 新增学生</button>`}
+      <h3 style="font-size:16px;margin-bottom:6px">导入学生名单</h3>
       <p class="small muted">每行一名：学号,姓名（可以从 Excel 复制）。学生之后用班级邀请码加学号、姓名注册，会自动认领名单里的记录。</p>
       <textarea id="imp" rows="8" placeholder="202601,李明&#10;202602,王芳"></textarea>
       <button class="btn red" id="doimp" style="margin-top:10px">导入</button>
@@ -627,8 +637,32 @@ async function renderClass(id, refresh) {
     refresh();
   });
   const lv = $('#leave'); if (lv) lv.onclick = guard(async () => { if (!confirm(`退出 ${c.name}？退出后你不能再查看这个班的学生，也不能给这个班新建考试；已建的考试不受影响。`)) return; await api(`/api/teacher/classes/${id}/leave`, { method: 'POST' }); toast('已退出'); location.hash = '#/myclasses'; });
+  const addst = $('#addst');
+  if (addst) addst.onclick = () => modal(`<h2>新增学生</h2>
+      <div class="grid2"><div><label class="f">学号</label><input type="text" name="student_no" required maxlength="30"></div>
+      <div><label class="f">姓名</label><input type="text" name="name" required maxlength="30"></div></div>
+      <div><label class="f">类型</label><select name="kind"><option value="new">新生入学</option><option value="transfer">插班（含临时插班）</option></select></div>
+      <div><label class="f">备注（选填）</label><input type="text" name="remark" maxlength="60" placeholder="如：从外校转入，借读一学期"></div>
+      <label class="small" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" name="create_account" value="1" checked style="margin-top:3px"><span>同时开通学生账号<span class="muted">（系统生成初始密码，只显示一次；学生首次登录必须修改密码）</span></span></label>
+      <div><label class="f">登录名（选填，默认 s + 学号）</label><input type="text" name="login" maxlength="32"></div>`,
+    async v => {
+      const r = await api(`/api/classes/${id}/students`, { method: 'POST', json: { ...v, create_account: !!v.create_account } });
+      CLS_FILTER = 'active'; refresh();
+      if (r.account) {
+        const mm = modal(`<h2>学生账号已开通</h2><p class="small muted" style="margin:0">请把登录名和初始密码单独告诉这名学生。<b>密码只显示这一次</b>，学生首次登录时必须修改。</p>
+          <table><tr><th>姓名</th><td>${esc(v.name)}</td></tr><tr><th>登录名</th><td><span class="code sm">${esc(r.account.login)}</span> ${copyBtn(r.account.login)}</td></tr>
+          <tr><th>初始密码</th><td><span class="code sm">${esc(r.account.password)}</span> ${copyBtn(r.account.password)}</td></tr></table>`, async () => { });
+        $('.modal [data-x]', mm).remove(); $('.modal button.red', mm).textContent = '我已记下';
+      } else toast('已新增');
+    });
   main.onclick = guard(async ev => {
-    const t = ev.target, st = d.students.find(x => x.id === +(t.dataset.ren || t.dataset.rm || t.dataset.reset || t.dataset.act || t.dataset.plist));
+    const t = ev.target, st = d.students.find(x => x.id === +(t.dataset.ren || t.dataset.rm || t.dataset.reset || t.dataset.act || t.dataset.plist || t.dataset.es));
+    if (t.dataset.f) { CLS_FILTER = t.dataset.f; return refresh(); }
+    if (t.dataset.es && st) return modal(`<h2>修改学籍状态</h2><div class="small muted">${esc(st.name)}（${esc(st.student_no)}）</div>
+        <div><label class="f">学籍状态</label><select name="enroll_status">${Object.entries(ENROLL_TXT).map(([k, v]) => `<option value="${k}" ${(st.enroll_status || 'active') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div><label class="f">原因（选填，会记入学籍履历）</label><input type="text" name="remark" maxlength="60" placeholder="如：随家长迁居外地"></div>
+        <p class="small muted" style="margin:0"><b>在读</b>：正常使用，计入考试应交名单。<b>退学</b>：学生账号停用、不能登录，不计入应交名单，历史成绩保留，可以随时改回在读。<b>毕业</b>：可以登录查看历史成绩，不计入应交名单。</p>`,
+      async v => { await api(`/api/classes/${id}/students/${st.id}`, { method: 'PATCH', json: v }); toast('已修改'); refresh(); });
     if (t.dataset.act) { if (!confirm('给这名学生换一个注册激活码？旧码立即失效。')) return; await api(`/api/students/${t.dataset.act}/activation-code/reset`, { method: 'POST' }); toast('已更换'); return refresh(); }
     if (t.dataset.plist && st) {
       const mm = modal(`<h2>${esc(st.name)} 的家长</h2><table class="small"><tr><th>家长</th><th>关系</th><th>手机</th><th>绑定时间</th><th></th></tr>

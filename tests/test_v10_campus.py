@@ -133,11 +133,13 @@ def test_terms_policy_and_enrollment_history(srv, env_world):
     # 3. 学籍状态与班级历史
     c_new = call(srv, "POST", "/api/school/classes", {"name": "v10转班目标班", "grade": "高三"}, A)[1]["id"]
     st_id = call(srv, "POST", "/api/school/students", {"student_no": "209988", "name": "学籍生", "class_id": c_new}, A)[1]["id"]
-    assert call(srv, "PATCH", f"/api/school/students/{st_id}", {"enroll_status": "suspended"}, A)[0] == 200
-    rows = call(srv, "GET", "/api/school/students?enroll_status=suspended", None, A)[1]["rows"]
-    assert any(r["id"] == st_id and r["enroll_status"] == "suspended" for r in rows)
+    # v1.0.2：学籍状态精简为 在读 / 退学 / 毕业
+    assert call(srv, "PATCH", f"/api/school/students/{st_id}", {"enroll_status": "suspended"}, A)[0] == 400
+    assert call(srv, "PATCH", f"/api/school/students/{st_id}", {"enroll_status": "withdrawn"}, A)[0] == 200
+    rows = call(srv, "GET", "/api/school/students?enroll_status=withdrawn", None, A)[1]["rows"]
+    assert any(r["id"] == st_id and r["enroll_status"] == "withdrawn" for r in rows)
     hist = call(srv, "GET", f"/api/school/students/{st_id}/history", None, A)[1]
-    assert len(hist["history"]) >= 1 and hist["student"]["enroll_status"] == "suspended"
+    assert len(hist["history"]) >= 1 and hist["student"]["enroll_status"] == "withdrawn"
 
 
 def test_exam_groups_and_score_bands_warnings(srv, env_world):
