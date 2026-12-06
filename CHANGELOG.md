@@ -4,6 +4,19 @@
 
 ---
 
+## v0.5.4 错题本漏录部分得分解答题修复（2026-12-06）
+
+### 修复
+
+- **解答题部分得分漏进错题本**（S-8）：
+  - **根因**：`app/ai/grading.py` 中 `score_item()` 计算解答题结果时将 `correct` 直接赋值为 `final_correct`，未检查步骤总分是否拿到满分（`total >= full`）。当学生最终答案正确但过程缺步骤被扣分（如 `8/12`、`10/12`）时，仍会被记为 `correct=1`，导致试卷页误标绿色的“正确”，且 `app/stats.py` 生成错题本时（仅收录 `not correct`）将其漏掉。
+  - **修复动作**：
+    1. 修改 `app/ai/grading.py`：解答题只有在 `final_correct` 为真**且**拿满该题分值（`total >= full`）时才标记 `correct=True`，与教师手工改分口径保持一致；未拿满分记为 `correct=False`（界面显示“部分正确”并收入错题本）。
+    2. 修改 `app/stats.py`：新增 `_is_correct()` 辅助函数，在成绩分析（正确率、主要错误）和学生学情档案（知识点错题次数、错题本）中统一按 `correct and score >= max_score` 判定，自动兼容修复前已入库的历史答卷数据。
+    3. 补充单元测试（`tests/test_core.py`）：在 `test_answer_first_rule_zeroes_steps` 中增加解答题部分得分（`correct=False`）与满分（`correct=True`）断言。
+
+---
+
 ## v0.5.3 教师端优化（2026-12-06）
 
 ### 新增

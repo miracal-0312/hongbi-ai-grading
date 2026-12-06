@@ -58,4 +58,5 @@ def score_item(q: dict, res: dict, rule: str) -> dict:
     if rule == "answer_first" and not fc:
         steps = [0.0] * len(steps)
     total = min(full, sum(steps)) if full else sum(steps)
-    return {"score": total, "correct": fc, "step_scores": steps}
+    ok = bool(fc) and (total >= full - 1e-6 if full > 0 else True)
+    return {"score": total, "correct": ok, "step_scores": steps}

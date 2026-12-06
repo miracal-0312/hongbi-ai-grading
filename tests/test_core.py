@@ -30,7 +30,11 @@ def test_answer_first_rule_zeroes_steps():
     assert score_item(q, res, "answer_first")["score"] == 0
     assert score_item(q, res, "steps")["score"] == 12
     res_ok = {"final_correct": True, "steps": [{"score": 6}, {"score": 2.3}]}
-    assert score_item(q, res_ok, "answer_first")["score"] == 8.5
+    got_partial = score_item(q, res_ok, "answer_first")
+    assert got_partial["score"] == 8.5 and got_partial["correct"] is False
+    res_full = {"final_correct": True, "steps": [{"score": 6}, {"score": 6}]}
+    got_full = score_item(q, res_full, "answer_first")
+    assert got_full["score"] == 12 and got_full["correct"] is True
 
 
 def test_answers_equal():

@@ -25,6 +25,13 @@ def _summary(totals: list[float], mx: float) -> dict:
             "excellent_rate": round(sum(1 for t in totals if t >= 0.85 * mx) / len(totals), 3)}
 
 
+def _is_correct(it: dict) -> bool:
+    """完全正确：标记为正确且拿满该题分值（兼容历史部分得分被标成 correct=1 的数据）。"""
+    mx = float(it.get("max_score") or 0)
+    sc = float(it.get("score") or 0)
+    return bool(it.get("correct")) and (sc >= mx - 1e-6 if mx > 0 else True)
+
+
 def exam_stats(exam_id: int, class_id: int | None = None) -> dict:
     all_subs = _exam_subs(exam_id)
     qs = db.q("SELECT qno, qtype, score, knowledge FROM questions WHERE exam_id=? ORDER BY sort", exam_id)
@@ -54,11 +61,11 @@ def exam_stats(exam_id: int, class_id: int | None = None) -> dict:
         full = float(q["score"] or 0) * len(its)
         errs: dict[str, int] = defaultdict(int)
         for i in its:
-            if not i["correct"] and i["error_type"] and i["error_type"] != "无错误":
+            if not _is_correct(i) and i["error_type"] and i["error_type"] != "无错误":
                 errs[i["error_type"]] += 1
         qrows.append({"qno": q["qno"], "qtype": q["qtype"], "score": q["score"], "knowledge": q["knowledge"],
                       "avg": round(got / len(its), 2) if its else 0, "rate": round(got / full, 3) if full else 0,
-                      "correct_rate": round(sum(1 for i in its if i["correct"]) / len(its), 3) if its else 0,
+                      "correct_rate": round(sum(1 for i in its if _is_correct(i)) / len(its), 3) if its else 0,
                       "errors": sorted(errs.items(), key=lambda x: -x[1])[:3]})
         for k in [x.strip() for x in (q["knowledge"] or "未标注").replace("，", "、").split("、") if x.strip()]:
             kn[k][0] += got
@@ -96,11 +103,12 @@ def student_profile(student_id: int, published_only: bool = False) -> dict:
         items = db.q("""SELECT i.qno, i.score, i.max_score, i.correct, i.error_type, q.knowledge, q.stem FROM items i
                         LEFT JOIN questions q ON q.exam_id=? AND q.qno=i.qno WHERE i.submission_id=?""", s["exam_id"], s["id"])
         for it in items:
+            ok = _is_correct(it)
             for k in [x.strip() for x in (it["knowledge"] or "未标注").replace("，", "、").split("、") if x.strip()]:
                 kn[k][0] += float(it["score"] or 0)
                 kn[k][1] += float(it["max_score"] or 0)
-                kn[k][2] += 0 if it["correct"] else 1
-            if not it["correct"]:
+                kn[k][2] += 0 if ok else 1
+            if not ok:
                 if it["error_type"] and it["error_type"] != "无错误":
                     errs[it["error_type"]] += 1
                 wrong.append({"exam": s["title"], "submission_id": s["id"], "qno": it["qno"], "knowledge": it["knowledge"],
