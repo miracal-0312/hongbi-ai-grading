@@ -51,12 +51,12 @@ def new_code(n: int = 6, table: str = "", col: str = "") -> str:
 
 
 def validate_password(pw: str) -> None:
-    if len(pw or "") < 6:
+    if not isinstance(pw, str) or len(pw) < 6:
         raise ValueError("密码至少 6 位")
 
 
 def validate_login(login: str) -> str:
-    login = (login or "").strip()
+    login = str(login or "").strip()
     if not (3 <= len(login) <= 32) or any(c.isspace() for c in login):
         raise ValueError("登录名需要 3–32 个字符，不能有空格")
     if db.one("SELECT id FROM users WHERE login=?", login):
@@ -68,7 +68,8 @@ def create_user(role: str, login: str, password: str, name: str, school_id: int 
                 can_teach: bool | None = None, auto_principal: bool = True) -> int:
     validate_password(password)
     login = validate_login(login)
-    if not (name or "").strip():
+    name = str(name or "")
+    if not name.strip():
         raise ValueError("请填写姓名")
     teach_flag = 1 if (can_teach if can_teach is not None else role == "teacher") else 0
     uid = db.insert("users", role=role, login=login, password_hash=hash_password(password), name=name.strip(),

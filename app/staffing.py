@@ -117,7 +117,11 @@ def _hand_over(uid: int, class_id: int, subject: str | None, notes: list[str]) -
             remaining = [c for c in cids if c not in ex]
             if not remaining:   # 原任者已离开这场考试的所有班级：整场移交
                 new_owner = succ
-                db.update("exams", "id=?", (e["id"],), owner_id=new_owner, owner_exclude=[])
+                # 接任者只拥有他自己任教的班级，其余班级的答卷仍由各班现任老师处理
+                taught = {r["class_id"] for r in db.q("SELECT class_id FROM class_teachers WHERE user_id=?", new_owner or -1)}
+                db.update("exams", "id=?", (e["id"],), owner_id=new_owner, owner_exclude=sorted(c for c in cids if c not in taught) if new_owner else [])
+                if new_owner:
+                    db.run("DELETE FROM exam_graders WHERE exam_id=? AND user_id=?", e["id"], new_owner)
                 notes.append(f"《{e['title']}》移交给 {_name(new_owner)}" if new_owner else f"《{e['title']}》待接手")
                 continue
             db.update("exams", "id=?", (e["id"],), owner_exclude=sorted(ex))

@@ -11,7 +11,6 @@ import shutil
 import sys
 import threading
 import time
-import urllib.parse
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -115,7 +114,7 @@ async def schools_patch(request: Request):
         raise LookupError("学校不存在")
     fields = {}
     if str(b.get("name", "")).strip():
-        fields["name"] = b["name"].strip()
+        fields["name"] = str(b["name"]).strip()
     if b.get("status") in ("active", "disabled"):
         fields["status"] = b["status"]
     if b.get("reset_teacher_code"):
@@ -215,8 +214,8 @@ async def users_patch(request: Request):
         _last_super_guard(u, b["status"])
         fields["status"] = b["status"]
         notes.append("停用" if b["status"] == "disabled" else "启用")
-    if str(b.get("name", "")).strip() and b["name"].strip() != u["name"]:
-        fields["name"] = b["name"].strip()[:40]
+    if str(b.get("name", "")).strip() and str(b["name"]).strip() != u["name"]:
+        fields["name"] = str(b["name"]).strip()[:40]
         notes.append(f"姓名改为 {fields['name']}")
     if "phone" in b and str(b["phone"]).strip() != (u["phone"] or ""):
         fields["phone"] = str(b["phone"]).strip()[:20]

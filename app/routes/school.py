@@ -791,11 +791,11 @@ async def student_patch(request: Request):
         fields["enroll_status"] = b["enroll_status"]
         status_changed = campus.ENROLL_STATUSES[b["enroll_status"]]
         notes.append(f"学籍状态改为 {status_changed}")
-    if str(b.get("name", "")).strip() and b["name"].strip() != st["name"]:
-        fields["name"] = b["name"].strip()[:30]
+    if str(b.get("name", "")).strip() and str(b["name"]).strip() != st["name"]:
+        fields["name"] = str(b["name"]).strip()[:30]
         notes.append(f"姓名改为 {fields['name']}")
-    if str(b.get("student_no", "")).strip() and b["student_no"].strip() != st["student_no"]:
-        no = b["student_no"].strip()[:30]
+    if str(b.get("student_no", "")).strip() and str(b["student_no"]).strip() != st["student_no"]:
+        no = str(b["student_no"]).strip()[:30]
         if db.one("SELECT id FROM students WHERE school_id=? AND student_no=? AND id!=?", st["school_id"], no, st["id"]):
             raise ValueError(f"学号 {no} 已经存在")
         fields["student_no"] = no
@@ -1026,8 +1026,8 @@ async def teachers_patch(request: Request):
             else:
                 db.update("users", "id=?", (t["id"],), status="active")
                 notes.append("复职（恢复在职）")
-        if str(b.get("name", "")).strip() and b["name"].strip() != t["name"]:
-            db.update("users", "id=?", (t["id"],), name=b["name"].strip()[:40])
+        if str(b.get("name", "")).strip() and str(b["name"]).strip() != t["name"]:
+            db.update("users", "id=?", (t["id"],), name=str(b["name"]).strip()[:40])
             notes.append(f"姓名改为 {b['name'].strip()}")
         if "phone" in b and str(b["phone"] or "").strip() != (t["phone"] or ""):
             db.update("users", "id=?", (t["id"],), phone=str(b["phone"] or "").strip()[:20])
@@ -1290,7 +1290,7 @@ async def teachers_transfer(request: Request):
     move_ids = [ex["id"] for ex in target_exams]
     if move_ids:
         mmarks = ",".join("?" * len(move_ids))
-        db.run(f"UPDATE exams SET owner_id=? WHERE owner_id=? AND id IN ({mmarks})", dst["id"], src["id"], *move_ids)
+        db.run(f"UPDATE exams SET owner_id=?, owner_exclude='[]' WHERE owner_id=? AND id IN ({mmarks})", dst["id"], src["id"], *move_ids)
     n = len(move_ids)
     sysconf.audit(request, "exam_transfer", f'{src["name"]} → {dst["name"]}', f"{n} 场考试")
     return ok({"moved": n})

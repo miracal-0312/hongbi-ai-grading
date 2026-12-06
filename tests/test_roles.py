@@ -1387,3 +1387,11 @@ def test_v103_cross_class_exam_split_by_post(srv, world):
     assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, Y)[1]} == {"288802"}
     g = call(srv, "GET", f"/api/exams/{eid}/graders", None, X)[1]["graders"]
     assert any(r["user_id"] == y and r["scope_type"] == "classes" and r["scope_values"] == [c2] for r in g)
+
+
+def test_v104_malformed_fields_return_4xx_not_500(srv, world):
+    """非字符串的姓名、登录名、密码不应导致服务器 500。"""
+    A, S = world["A"], world["S"]
+    assert call(srv, "PATCH", "/api/auth/profile", {"name": 5}, A)[0] < 500
+    assert call(srv, "POST", "/api/school/teachers", {"login": 5, "password": 5, "name": 5}, A)[0] == 400
+    assert call(srv, "POST", "/api/platform/supers", {"login": 5, "password": 5, "name": 5}, S)[0] == 400

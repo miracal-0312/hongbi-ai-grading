@@ -15,7 +15,6 @@ from .ai import gateway as gw
 from .ai.offline import ocr_lines
 from .ai.grading import score_item
 from .ai.offline import grade_offline
-from .config import settings
 from .vision import io as vio
 from .vision import paper, sheet
 from .vision.marks import box_ink_lines

@@ -223,8 +223,8 @@ async def update_profile(request: Request):
     b = await body(request)
     u = me(request)
     fields = {}
-    if b.get("name", "").strip() and u["role"] != "student":   # 学生姓名以名单为准
-        fields["name"] = b["name"].strip()
+    if str(b.get("name", "")).strip() and u["role"] != "student":   # 学生姓名以名单为准
+        fields["name"] = str(b["name"]).strip()[:40]
     if "phone" in b:
         fields["phone"] = str(b["phone"]).strip()
     db.update("users", "id=?", (u["id"],), **fields)
