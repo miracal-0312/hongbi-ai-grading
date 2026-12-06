@@ -19,6 +19,7 @@ async def config(request: Request):
     sc = sysconf.system()
     return ok({"site_name": sc["site_name"], "notice": sc["notice"],
                "register": {r: sc[f"allow_register_{r}"] for r in ("teacher", "student", "parent")},
+               "allow_remember": bool(sc.get("allow_remember", True)), "session_days": int(sc.get("session_days") or 14), "idle_minutes": int(sc.get("idle_minutes") or 0),
                "ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
                "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%' AND status='active'"))})
 
@@ -34,7 +35,8 @@ async def login(request: Request):
     if blocked:
         return auth.err(429, blocked)
     try:
-        tok, user = auth.login(name, b.get("password", ""))
+        remember = b.get("remember") in (True, 1, "1", "on", "true")
+        tok, user = auth.login(name, b.get("password", ""), remember)
     except PermissionError as e:
         ratelimit.record_failure(ip, name)
         u = db.one("SELECT * FROM users WHERE login=?", name)
@@ -55,7 +57,6 @@ async def login(request: Request):
         db.run("DELETE FROM sessions WHERE token=?", old_ck)
     resp = ok({"token": tok, "user": user, "ip_changed": ip_changed, "prev_ip": prev_ip if ip_changed else ""})
     auth.set_auth_cookie(resp, tok, request)
-    auth.set_app_entry_cookie(resp, request)
     return resp
 
 
@@ -152,7 +153,6 @@ async def register(request: Request):
         db.run("DELETE FROM sessions WHERE token=?", old_ck)
     resp = ok({"token": tok, "user": auth.public_user(u)})
     auth.set_auth_cookie(resp, tok, request)
-    auth.set_app_entry_cookie(resp, request)
     return resp
 
 
@@ -171,8 +171,11 @@ async def whoami(request: Request):
             a = None
         if a and a.get("tok") != _tok_hash(auth.token_of(request)):
             pub["login_alert"] = {"ip": a.get("ip"), "prev_ip": a.get("prev_ip"), "at": a.get("at")}
-    resp = ok(pub)
     tok = auth.token_of(request)
+    sess = auth.session_of(tok)
+    pub["remember"] = bool(sess and sess.get("remember"))
+    pub["idle_minutes"] = auth.idle_limit(sess) // 60
+    resp = ok(pub)
     if tok and request.cookies.get("hb_token") != tok:
         auth.set_auth_cookie(resp, tok, request)
     return resp
@@ -189,7 +192,6 @@ async def logout(request: Request):
     db.run("DELETE FROM sessions WHERE token=?", auth.token_of(request))
     resp = ok()
     auth.clear_auth_cookie(resp)
-    auth.clear_app_entry_cookie(resp)
     return resp
 
 
@@ -206,7 +208,8 @@ async def change_password(request: Request):
               must_change_password=0)
     u = db.one("SELECT * FROM users WHERE id=?", u["id"])
     sysconf.audit(request, "password_change", u["login"])
-    tok = auth.issue_token(u)
+    old = auth.session_of(auth.token_of(request))
+    tok = auth.issue_token(u, bool(old and old.get("remember")))
     resp = ok({"token": tok})   # 其他设备上的登录失效
     auth.set_auth_cookie(resp, tok, request)
     return resp

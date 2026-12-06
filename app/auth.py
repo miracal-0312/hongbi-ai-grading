@@ -96,7 +96,7 @@ def ensure_super_admin() -> None:
 
 
 # ---------------------------------------------------------------- 会话
-def login(login_name: str, password: str) -> tuple[str, dict]:
+def login(login_name: str, password: str, remember: bool = False) -> tuple[str, dict]:
     u = db.one("SELECT * FROM users WHERE login=?", (login_name or "").strip())
     if not u or not check_password(password or "", u["password_hash"]):
         raise PermissionError("登录名或密码不正确")
@@ -106,22 +106,50 @@ def login(login_name: str, password: str) -> tuple[str, dict]:
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
             raise PermissionError("所在学校已停用")
-    return issue_token(u), public_user(u)
+    return issue_token(u, remember), public_user(u)
 
 
-def issue_token(u: dict) -> str:
+TEMP_SESSION_HOURS = 12   # 未勾选“保持登录”的会话最长有效期（即使一直在用、浏览器一直不关）
+TOUCH_INTERVAL = 60       # 最后操作时间最多每 60 秒写一次库
+
+
+def issue_token(u: dict, remember: bool = False) -> str:
+    """remember=False（默认）：关闭浏览器即退出，闲置超时自动退出；remember=True：保持登录 session_days 天。"""
     tok = secrets.token_urlsafe(32)
-    db.insert("sessions", token=tok, user_id=u["id"], token_version=u["token_version"], created_at=db.now(),
-              expires_at=db.now() + int(sysconf.system().get("session_days") or SESSION_DAYS) * 86400)
+    now = db.now()
+    remember = bool(remember) and bool(sysconf.system().get("allow_remember", True))
+    life = int(sysconf.system().get("session_days") or SESSION_DAYS) * 86400 if remember else TEMP_SESSION_HOURS * 3600
+    db.insert("sessions", token=tok, user_id=u["id"], token_version=u["token_version"], created_at=now,
+              expires_at=now + life, last_seen=now, remember=1 if remember else 0)
     return tok
 
 
-def user_from_token(tok: str) -> dict | None:
+def session_of(tok: str) -> dict | None:
+    return db.one("SELECT * FROM sessions WHERE token=?", tok) if tok else None
+
+
+def idle_limit(sess: dict | None) -> int:
+    """会话的闲置自动退出时间（秒），0 表示不限。"""
+    if sess and sess.get("remember"):
+        return 0
+    return int(sysconf.system().get("idle_minutes") or 0) * 60
+
+
+def user_from_token(tok: str, touch: bool = True) -> dict | None:
+    """touch=False 用于后台自动刷新（轮询批改进度等），不算作用户操作，不会推迟闲置退出。"""
     if not tok:
         return None
     s = db.one("SELECT * FROM sessions WHERE token=?", tok)
-    if not s or s["expires_at"] < db.now():
+    now = db.now()
+    if not s or s["expires_at"] < now:
         return None
+    limit = idle_limit(s)
+    last = s.get("last_seen") or s.get("created_at") or now
+    if limit and now - last > limit:
+        db.run("DELETE FROM sessions WHERE token=?", tok)
+        return None
+    if touch and now - last > TOUCH_INTERVAL:
+        db.run("UPDATE sessions SET last_seen=? WHERE token=?", now, tok)
     u = db.one("SELECT * FROM users WHERE id=?", s["user_id"])
     if not u or u["status"] != "active" or u["token_version"] != s["token_version"]:
         return None
@@ -162,27 +190,18 @@ def _cookie_secure(request: Request | None = None) -> bool:
 
 
 def set_auth_cookie(resp, token: str, request: Request | None = None) -> None:
-    # 会话级 Cookie（不设持久化 Max-Age）：关闭浏览器自动失效，配合 /app 一次性入场票据实现刷新重登
+    """默认是会话级 Cookie，关闭浏览器即失效；勾选“保持登录”时保持到登录有效期结束。"""
+    s = session_of(token)
+    kw = {}
+    if s and s.get("remember"):
+        kw["max_age"] = int(sysconf.system().get("session_days") or SESSION_DAYS) * 86400
     resp.set_cookie(
-        "hb_token", token,
-        httponly=True, secure=_cookie_secure(request), samesite="lax", path="/",
+        "hb_token", token, httponly=True, secure=_cookie_secure(request), samesite="lax", path="/", **kw,
     )
 
 
 def clear_auth_cookie(resp) -> None:
     resp.delete_cookie("hb_token", path="/")
-
-
-def set_app_entry_cookie(resp, request: Request | None = None) -> None:
-    # 一次性入场票据：仅允许登录/注册后首次进入 /app 消费，刷新或新开标签页访问 /app 将强制重登
-    resp.set_cookie(
-        "hb_app_entry", "1", max_age=60,
-        httponly=True, secure=_cookie_secure(request), samesite="lax", path="/app",
-    )
-
-
-def clear_app_entry_cookie(resp) -> None:
-    resp.delete_cookie("hb_app_entry", path="/app")
 
 
 def public_user(u: dict) -> dict:
@@ -238,7 +257,7 @@ def require(*roles: str):
     def deco(fn):
         @wraps(fn)
         async def wrapper(request: Request):
-            u = user_from_token(token_of(request))
+            u = user_from_token(token_of(request), touch=request.headers.get("x-background") != "1")
             if not u:
                 return err(401, "请先登录")
             request.state.real_user = u

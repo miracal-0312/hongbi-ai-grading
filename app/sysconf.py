@@ -24,6 +24,8 @@ SYSTEM_DEFAULTS = {
     "allow_register_student": True,
     "allow_register_parent": True,
     "session_days": 14,
+    "idle_minutes": 30,                # 未勾选“保持登录”时，闲置多久自动退出（分钟），0 表示不限
+    "allow_remember": True,            # 登录页是否显示“保持登录”选项
     "notice": "",                      # 登录页公告，可留空
 }
 
@@ -72,6 +74,8 @@ def update_system(changes: dict, user_id: int) -> dict:
             v = int(v)
             if k == "session_days" and not 1 <= v <= 90:
                 raise ValueError("登录有效期请设为 1~90 天")
+            if k == "idle_minutes" and not (v == 0 or 5 <= v <= 1440):
+                raise ValueError("闲置自动退出时间请设为 5~1440 分钟，0 表示不限")
         else:
             v = str(v).strip()[:200 if k == "site_name" else 500]
         cur[k] = v

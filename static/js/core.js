@@ -16,9 +16,7 @@ const CAN_TEACH = () => !!(ME && ME.can_teach && !(ME.role === 'super' && ACT));
 const CAN_MANAGE_SCHOOL = () => !!(ME && (ME.can_manage_school || (ME.role === 'super' && ACT)));
 const CAN_MANAGE_CLASSES = () => !!(ME && (ME.can_manage_classes || (ME.role === 'super' && ACT)));
 
-const TAB_ID = Math.random().toString(36).slice(2) + '_' + Date.now();
 let TAB_LOCKED = false;
-let _guardChannel = null;
 
 function toLogin(reason = '') {
   TAB_LOCKED = true;
@@ -27,7 +25,8 @@ function toLogin(reason = '') {
   location.href = reason ? (`/login?reason=${encodeURIComponent(reason)}`) : '/login';
 }
 
-function _lockDisplacedTab() {
+/* 本机有人打开登录页或登录了别的账号：锁定这个旧页面，防止别人在这里继续以原账号操作 */
+function _lockTab(text) {
   if (TAB_LOCKED) return;
   TAB_LOCKED = true;
   ME = null;
@@ -36,42 +35,68 @@ function _lockDisplacedTab() {
   const nav = document.getElementById('nav');
   if (nav) nav.innerHTML = `<div class="brand"><b>红笔阅卷</b></div>`;
   main.innerHTML = `<div style="max-width:460px;margin:80px auto"><div class="card" style="display:flex;flex-direction:column;gap:12px">
-    <h2 style="margin:0">当前页面已自动退出</h2>
-    <p class="small muted" style="margin:0">检测到本机其他标签页已打开登录页或重新登录。为避免同一台电脑同时登录多个账号，当前标签页会话已锁定。</p>
+    <h2 style="margin:0">当前页面已退出</h2>
+    <p class="small muted" style="margin:0">${esc(text)}</p>
     <div class="row"><a class="btn red" href="/login">重新登录</a></div>
   </div></div>`;
 }
 
 function _initSessionGuard() {
-  const handleMsg = msg => {
-    if (!msg || TAB_LOCKED) return;
-    if ((msg.type === 'takeover') || (msg.type === 'claim' && msg.id && msg.id !== TAB_ID)) {
-      _lockDisplacedTab();
-    }
+  const handle = msg => {
+    if (!msg || TAB_LOCKED || !ME) return;
+    // 登录页被打开（服务端已注销本浏览器的会话）或有人登录：旧页面锁定
+    if (msg.type === 'takeover') _lockTab('本机有人打开了登录页或登录了其他账号，之前的登录已退出。');
+    // 另一个标签页以不同账号进入系统：同一浏览器只能有一个登录身份
+    else if (msg.type === 'user' && msg.uid && msg.uid !== ME.id) _lockTab('本机已登录了另一个账号，这个页面已停止使用。');
   };
-  try {
-    _guardChannel = new BroadcastChannel('hb_session_guard');
-    _guardChannel.onmessage = ev => handleMsg(ev.data);
-  } catch { }
+  try { const bc = new BroadcastChannel('hb_session_guard'); bc.onmessage = ev => handle(ev.data); } catch { }
   addEventListener('storage', ev => {
-    if (ev.key !== 'hb_tab_guard' || !ev.newValue) return;
-    try { handleMsg(JSON.parse(ev.newValue)); } catch { }
+    if (ev.key === 'hb_tab_guard' && ev.newValue) { try { handle(JSON.parse(ev.newValue)); } catch { } }
+    if (ev.key === 'hb_last_active' && ev.newValue) LAST_ACTIVE = Math.max(LAST_ACTIVE, +ev.newValue || 0);
   });
-  const claim = { type: 'claim', id: TAB_ID, ts: Date.now() };
-  try { localStorage.setItem('hb_tab_guard', JSON.stringify(claim)); } catch { }
-  try { _guardChannel && _guardChannel.postMessage(claim); } catch { }
+  const msg = { type: 'user', uid: ME.id, ts: Date.now() };
+  try { localStorage.setItem('hb_tab_guard', JSON.stringify(msg)); } catch { }
+  try { const bc = new BroadcastChannel('hb_session_guard'); bc.postMessage(msg); bc.close(); } catch { }
 }
 
-addEventListener('pageshow', ev => {
-  if (ev.persisted) toLogin('refresh');
-});
-addEventListener('pagehide', () => {
-  if (!ME || TAB_LOCKED) return;
-  try { navigator.sendBeacon('/api/auth/logout'); } catch { }
-});
+/* 闲置自动退出（未勾选“保持登录”时）：任一标签页有操作都算；到点前 1 分钟提醒。服务端同样按最后操作时间判定。 */
+let LAST_ACTIVE = Date.now(), _idleTimer = null, _idleWarn = null;
+function _markActive() {
+  const now = Date.now();
+  if (now - LAST_ACTIVE < 5000) return;
+  LAST_ACTIVE = now;
+  try { localStorage.setItem('hb_last_active', String(now)); } catch { }
+  if (_idleWarn) { _idleWarn.remove(); _idleWarn = null; }
+}
+function _initIdleLogout() {
+  const mins = ME && !ME.remember ? (ME.idle_minutes || 0) : 0;
+  if (!mins) return;
+  ['click', 'keydown', 'mousemove', 'touchstart', 'scroll', 'wheel'].forEach(ev => addEventListener(ev, _markActive, { passive: true, capture: true }));
+  const limit = mins * 60000;
+  clearInterval(_idleTimer);
+  _idleTimer = setInterval(async () => {
+    if (TAB_LOCKED) return clearInterval(_idleTimer);
+    const left = limit - (Date.now() - LAST_ACTIVE);
+    if (left <= 0) {
+      clearInterval(_idleTimer);
+      try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } }); } catch { }
+      return toLogin('idle');
+    }
+    if (left <= 60000 && !_idleWarn) {
+      _idleWarn = document.createElement('div');
+      _idleWarn.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:9999;background:#fff;border:1px solid #e8c78a;box-shadow:0 6px 24px rgba(0,0,0,.15);border-radius:12px;padding:12px 16px;display:flex;gap:12px;align-items:center';
+      _idleWarn.innerHTML = `<span>长时间没有操作，<b>1 分钟后</b>将自动退出登录。</span><button class="btn sm">继续使用</button>`;
+      _idleWarn.querySelector('button').onclick = () => { LAST_ACTIVE = 0; _markActive(); api('/api/auth/me').catch(() => { }); };
+      document.body.appendChild(_idleWarn);
+    }
+  }, 15000);
+}
 
+let IN_POLL = false;   // 后台轮询发出的请求不算用户操作，不会推迟闲置退出
 async function api(path, opt = {}) {
+  if (TAB_LOCKED) throw new Error('当前页面已退出，请重新登录');
   const headers = Object.assign({ 'X-Requested-With': 'fetch' }, opt.headers || {});
+  if (IN_POLL || opt.background) headers['X-Background'] = '1';
   if (ME && ME.role === 'super' && ACT && !headers['X-School']) headers['X-School'] = String(ACT.id);
   if (opt.json !== undefined) { headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(opt.json); }
   const res = await fetch(path, { method: opt.method || 'GET', credentials: 'same-origin', headers, body: opt.body });
@@ -201,7 +226,8 @@ function poll(fetcher, sig, onChange, stop, ms = 2500) {
   const myRoute = location.hash;
   const tick = async () => {
     if (location.hash !== myRoute) return;
-    let d; try { d = await fetcher(); } catch { timer = setTimeout(tick, ms * 2); return; }
+    let d;
+    try { IN_POLL = true; const p = fetcher(); IN_POLL = false; d = await p; } catch { IN_POLL = false; timer = setTimeout(tick, ms * 2); return; }
     if (location.hash !== myRoute) return;
     const s = JSON.stringify(sig(d));
     if (last !== null && s !== last) await onChange(d);
@@ -248,18 +274,12 @@ addEventListener('hashchange', () => ME && route());
 
 async function boot() {
   try {
-    const nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
-    if (nav && (nav.type === 'reload' || nav.type === 'back_forward')) {
-      try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } }); } catch { }
-      return toLogin('refresh');
-    }
-  } catch { }
-  try {
     [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json())]);
     const nf = await api('/api/notifications').catch(() => ({ unread: 0 }));
     window.UNREAD_NOTIFS = nf.unread || 0;
   } catch { return; }
   _initSessionGuard();
+  _initIdleLogout();
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;
   if (ME.must_change_password) return forceChangePassword();

@@ -253,11 +253,15 @@ async function renderSystem() {
         <label style="display:block"><input type="checkbox" name="allow_register_teacher" ${s.allow_register_teacher ? 'checked' : ''}> 允许教师用学校邀请码注册</label>
         <label style="display:block"><input type="checkbox" name="allow_register_student" ${s.allow_register_student ? 'checked' : ''}> 允许学生用班级邀请码注册</label>
         <label style="display:block"><input type="checkbox" name="allow_register_parent" ${s.allow_register_parent ? 'checked' : ''}> 允许家长自助注册</label></div>
-      <div style="max-width:220px"><label class="f">登录有效期（天）</label><input type="number" name="session_days" min="1" max="90" value="${s.session_days}"><div class="small muted">对之后的新登录生效。</div></div>
+      <div><b>登录安全</b><div class="small muted" style="margin-bottom:6px">默认关闭浏览器即退出登录，防止公用电脑上别人打开网站就进入上一个人的账号。</div>
+        <label style="display:block"><input type="checkbox" name="allow_remember" ${s.allow_remember ? 'checked' : ''}> 登录页显示“保持登录”选项（供用户在自己的电脑上勾选）</label>
+        <div class="row" style="gap:16px;margin-top:6px;align-items:flex-start">
+          <div style="max-width:220px"><label class="f">闲置自动退出（分钟）</label><input type="number" name="idle_minutes" min="0" max="1440" value="${s.idle_minutes}"><div class="small muted">未勾选“保持登录”时生效，0 表示不限。</div></div>
+          <div style="max-width:220px"><label class="f">“保持登录”有效期（天）</label><input type="number" name="session_days" min="1" max="90" value="${s.session_days}"><div class="small muted">对之后的新登录生效。</div></div></div></div>
       <button class="btn red" style="align-self:flex-start">保存设置</button></form>`;
   $('#sf').onsubmit = guard(async e => {
     e.preventDefault(); const f = e.target, d = Object.fromEntries(new FormData(f));
-    ['allow_register_teacher', 'allow_register_student', 'allow_register_parent'].forEach(k => d[k] = f.elements[k].checked);
+    ['allow_register_teacher', 'allow_register_student', 'allow_register_parent', 'allow_remember'].forEach(k => d[k] = f.elements[k].checked);
     await api('/api/platform/system', { method: 'PUT', json: d }); CFG = await fetch('/api/config').then(x => x.json()); document.title = CFG.site_name; toast('已保存');
   });
 }

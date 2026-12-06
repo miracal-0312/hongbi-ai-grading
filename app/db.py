@@ -384,6 +384,11 @@ def conn() -> sqlite3.Connection:
                 _conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0")
             if "login_alert" not in usr_cols:
                 _conn.execute("ALTER TABLE users ADD COLUMN login_alert TEXT DEFAULT ''")
+            ses_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(sessions)")}
+            if "last_seen" not in ses_cols:   # 闲置自动退出：最后一次有操作的时间
+                _conn.execute("ALTER TABLE sessions ADD COLUMN last_seen REAL DEFAULT 0")
+            if "remember" not in ses_cols:   # 勾选“保持登录”：Cookie 长期有效、不受闲置退出限制
+                _conn.execute("ALTER TABLE sessions ADD COLUMN remember INTEGER DEFAULT 0")
             stu_cols = {r["name"] for r in _conn.execute("PRAGMA table_info(students)")}
             if "activation_code" not in stu_cols:
                 _conn.execute("ALTER TABLE students ADD COLUMN activation_code TEXT DEFAULT ''")

@@ -18,6 +18,13 @@ from app.vision import sheet as SH
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+_SRV_DATA = {}
+
+
+def srv_data_dir():
+    return _SRV_DATA["dir"]
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -27,6 +34,7 @@ def _free_port():
 @pytest.fixture(scope="module")
 def srv():
     port, data = _free_port(), tempfile.mkdtemp(prefix="hb_sec_")
+    _SRV_DATA["dir"] = data
     env = {
         **os.environ,
         "DATA_DIR": data,
@@ -194,9 +202,12 @@ def test_layout_dos_and_csv_sanitization():
     assert csv_cell(98.5) == 98.5
 
 
-def test_refresh_requires_relogin(srv):
-    """登录后首次进入 /app 消费一次性票据；刷新或新开标签页再访问 /app 强制注销并回登录页。"""
+def test_no_auto_login_into_previous_account(srv):
+    """防止别人打开网站就进入上一个人的账号：
+    默认会话级 Cookie（关闭浏览器即失效）；打开登录页即注销旧会话；刷新 /app 不再强制重登；
+    勾选“保持登录”才发持久 Cookie；闲置超时由服务端判定，后台轮询不算操作。"""
     import http.client
+    import sqlite3
     import urllib.parse
 
     u = urllib.parse.urlparse(srv)
@@ -212,47 +223,49 @@ def test_refresh_requires_relogin(srv):
         res = conn.getresponse()
         raw_body = res.read()
         sc = res.headers.get_all("Set-Cookie") or []
-        out_hdrs = {k.lower(): v for k, v in res.getheaders()}
         conn.close()
-        return res.status, out_hdrs, sc, raw_body
+        return res.status, sc, raw_body
 
-    # 1. 登录签发会话 Cookie hb_token（无持久化 Max-Age）和一次性入场票据 hb_app_entry=1
-    st, _, sc, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
+    def me(tok, extra=None):
+        st, _, b = req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok}", **(extra or {})})
+        return st, None, (json.loads(b) if st == 200 else {})
+
+    # 1. 默认登录：会话级 Cookie（无 Max-Age），关闭浏览器即失效
+    st, sc, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
     assert st == 200
     tok = json.loads(body)["token"]
-    hb_ck = [c for c in sc if c.startswith("hb_token=")]
-    entry_ck = [c for c in sc if c.startswith("hb_app_entry=1")]
-    assert hb_ck and "max-age=" not in hb_ck[0].lower()
-    assert entry_ck
+    ck = [c for c in sc if c.startswith("hb_token=")][0].lower()
+    assert "max-age=" not in ck and "expires=" not in ck
+    assert me(tok)[2]["remember"] is False and me(tok)[2]["idle_minutes"] == 30
 
-    # 2. 登录后首次进入 /app：放行 200，禁缓存，且立即销毁 hb_app_entry
-    st, hdrs, sc, _ = raw_call("GET", "/app", headers={"Cookie": f"hb_token={tok}; hb_app_entry=1"})
+    # 2. 刷新 / 新开标签页访问 /app：正常打开，会话不受影响
+    for _ in range(2):
+        st, _, _ = raw_call("GET", "/app", headers={"Cookie": f"hb_token={tok}"})
+        assert st == 200
+    assert me(tok)[0] == 200
+
+    # 3. 打开登录页：注销本浏览器的旧会话，不会自动进入上一个人的账号
+    st, sc, _ = raw_call("GET", "/login", headers={"Cookie": f"hb_token={tok}"})
     assert st == 200
-    assert "no-store" in hdrs.get("cache-control", "").lower()
-    assert any(c.startswith("hb_app_entry=") and ("max-age=0" in c.lower() or "1970" in c) for c in sc)
-
-    # 3. 模拟 F5 刷新或新开标签页访问 /app（仅有 hb_token，无 hb_app_entry）：302 重定向到登录页并销毁服务端会话
-    st, hdrs, sc, _ = raw_call("GET", "/app", headers={"Cookie": f"hb_token={tok}"})
-    assert st == 302
-    assert hdrs.get("location") == "/login?reason=refresh"
     assert any(c.startswith("hb_token=") and ("max-age=0" in c.lower() or "1970" in c) for c in sc)
-    # 服务端会话已被吊销，旧 token 调用 /api/auth/me 返回 401
-    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok}"})[0] == 401
+    assert me(tok)[0] == 401
 
-    # 4. 访问 /login 时如果浏览器残留旧 Cookie，同样吊销旧会话；但 ?reason=conflict 不影响新标签页会话
-    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
-    tok2 = json.loads(body)["token"]
-    st, _, _, _ = raw_call("GET", "/login?reason=conflict", headers={"Cookie": f"hb_token={tok2}"})
-    assert st == 200
-    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok2}"})[0] == 200
-    st, _, _, _ = raw_call("GET", "/login", headers={"Cookie": f"hb_token={tok2}"})
-    assert st == 200
-    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok2}"})[0] == 401
+    # 4. 勾选“保持登录”：持久 Cookie，且不受闲置退出限制
+    st, sc, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123", "remember": True})
+    tok_r = json.loads(body)["token"]
+    assert "max-age=" in [c for c in sc if c.startswith("hb_token=")][0].lower()
+    assert me(tok_r)[2]["remember"] is True and me(tok_r)[2]["idle_minutes"] == 0
 
-    # 5. 同浏览器带着旧 Cookie 重新登录，旧会话立刻失效
-    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
-    tok3 = json.loads(body)["token"]
-    st, _, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"}, {"Cookie": f"hb_token={tok3}"})
-    tok4 = json.loads(body)["token"]
-    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok3}"})[0] == 401
-    assert req(srv, "GET", "/api/auth/me", None, {"Cookie": f"hb_token={tok4}"})[0] == 200
+    # 5. 闲置超时：服务端按最后操作时间判定；后台轮询（X-Background）不会刷新最后操作时间
+    st, _, body = raw_call("POST", "/api/auth/login", {"login": "root", "password": "root123"})
+    tok_i = json.loads(body)["token"]
+    db_path = os.path.join(srv_data_dir(), "hongbi.db")
+    with sqlite3.connect(db_path) as c:
+        c.execute("UPDATE sessions SET last_seen=last_seen-1700 WHERE token=?", (tok_i,))
+        c.execute("UPDATE sessions SET last_seen=last_seen-4000 WHERE token=?", (tok_r,))
+    assert me(tok_i, {"X-Background": "1"})[0] == 200      # 还没到 30 分钟
+    with sqlite3.connect(db_path) as c:
+        last = c.execute("SELECT last_seen FROM sessions WHERE token=?", (tok_i,)).fetchone()[0]
+        c.execute("UPDATE sessions SET last_seen=? WHERE token=?", (last - 200, tok_i))
+    assert me(tok_i, {"X-Background": "1"})[0] == 401      # 超过 30 分钟无操作，自动退出
+    assert me(tok_r)[0] == 200                              # 保持登录的会话不受影响
