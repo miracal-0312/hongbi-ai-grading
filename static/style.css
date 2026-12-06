@@ -1,0 +1,55 @@
+/* 红笔 AI 阅卷：共用样式。设计：冷灰桌面 + 白纸 + 红笔，红色只用于批改痕迹和主要按钮。 */
+:root{color-scheme:light;--desk:#d9dde1;--card:#fbfaf7;--paper:#fff;--ink:#16191b;--mute:#61686d;--line:#e2e0db;--red:#cf361d;--redsoft:#fcece8;--ok:#2f7a45;--oksoft:#e6f2e9;--warn:#b26b00;--warnsoft:#fdf1dc;--blue:#1d3a8a}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--desk);color:var(--ink);font:15px/1.55 -apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC",sans-serif}
+h1,h2,h3{margin:0;line-height:1.2;font-family:"Noto Serif SC","Songti SC","Noto Serif CJK SC",serif;font-weight:700}
+a{color:inherit}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+[hidden]{display:none!important}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:38px;padding:6px 14px;border:0;border-radius:8px;background:var(--ink);color:var(--card);font-weight:600;font-size:14px;text-decoration:none;position:relative;overflow:hidden;white-space:nowrap}
+.btn.red{background:var(--red);color:#fff}
+.btn.alt{background:#eceae5;color:var(--ink)}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.btn.sm{min-height:30px;padding:3px 10px;font-size:13px}
+.btn:disabled{opacity:.5;cursor:default}
+.btn input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer}
+input[type=text],input[type=number],input[type=password],select,textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);min-height:38px}
+textarea{resize:vertical;line-height:1.5}
+label.f{display:block;font-size:13px;color:var(--mute);margin:0 0 4px}
+.card{background:var(--card);border-radius:12px;padding:18px}
+.paper{background:var(--paper);border:1px solid var(--line);border-radius:10px}
+.muted{color:var(--mute)}.small{font-size:13px}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;background:#eceae5;color:var(--mute);white-space:nowrap}
+.pill.red{background:var(--redsoft);color:var(--red)}.pill.ok{background:var(--oksoft);color:var(--ok)}.pill.warn{background:var(--warnsoft);color:var(--warn)}.pill.ink{background:var(--ink);color:var(--card)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mute);font-weight:600}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar{height:8px;border-radius:4px;background:#ebe8e2;overflow:hidden;min-width:60px}
+.bar i{display:block;height:100%;background:var(--red);border-radius:4px}
+.bar.ok i{background:var(--ok)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--card);padding:10px 18px;border-radius:99px;font-size:14px;z-index:99;box-shadow:0 10px 30px -10px rgba(0,0,0,.4)}
+.toast.err{background:var(--red)}
+/* 答卷页面 + 批红层 */
+.sheet{position:relative;line-height:0;background:#fff;border-radius:2px;box-shadow:0 1px 2px rgba(0,0,0,.12),0 18px 40px -22px rgba(0,0,0,.5)}
+.sheet img{display:block;width:100%;height:auto}
+.sheet svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.sheet .hl{position:absolute;border:2px solid var(--blue);background:rgba(29,58,138,.06);border-radius:4px;pointer-events:none;transition:all .15s}
+/* 手写体标准解答 */
+.hw{background:#fff;color:var(--blue);border:1px solid var(--line);border-radius:8px;padding:8px 14px}
+.hw p{margin:0;font:500 20px/36px "Caveat","Ma Shan Zheng","KaiTi","STKaiti","Kaiti SC",cursive;white-space:pre-wrap;overflow-wrap:anywhere}
+.hw p.ans{text-decoration:underline;text-decoration-color:rgba(207,54,29,.6);text-underline-offset:5px}
+.stamp{width:86px;height:86px;border:3px solid var(--red);border-radius:50%;display:grid;place-items:center;color:var(--red);transform:rotate(-9deg);text-align:center;line-height:1;font-family:"Noto Serif SC","Songti SC",serif;flex:none}
+.stamp b{font-size:30px;display:block}.stamp span{font-size:12px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px}
+.kpi{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.kpi b{display:block;font:700 24px/1.2 "Noto Serif SC","Songti SC",serif;font-variant-numeric:tabular-nums}
+.kpi span{font-size:12px;color:var(--mute)}
+.empty{padding:40px 16px;text-align:center;color:var(--mute)}
+.empty b{display:block;color:var(--ink);font-size:17px;margin-bottom:6px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

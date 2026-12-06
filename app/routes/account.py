@@ -1,0 +1,116 @@
+"""登录、注册（邀请码）、个人账号。"""
+from __future__ import annotations
+
+from starlette.requests import Request
+from starlette.routing import Route
+
+from .. import auth, db, worker
+from ..ai import gateway as gw
+from .common import body, me, ok
+
+
+async def config(request: Request):
+    g = gw.gateway
+    return ok({"ai": g.enabled("grade"), "solve": g.enabled("solve"), "models": {t: g.routes.get(t, []) for t in gw.TASKS},
+               "queue": worker.pending(), "demo": bool(db.one("SELECT id FROM schools WHERE name LIKE '【演示】%'"))})
+
+
+async def login(request: Request):
+    b = await body(request)
+    try:
+        tok, user = auth.login(b.get("login", ""), b.get("password", ""))
+    except PermissionError as e:
+        return auth.err(401, str(e))
+    return ok({"token": tok, "user": user})
+
+
+async def register(request: Request):
+    """自助注册。teacher：学校教师邀请码；student：班级邀请码 + 学号 + 姓名；parent：无需邀请码，注册后绑定孩子。"""
+    try:
+        b = await body(request)
+        role = b.get("role")
+        code = str(b.get("code", "")).strip().upper()
+        name = str(b.get("name", "")).strip()
+        if role == "teacher":
+            sch = db.one("SELECT * FROM schools WHERE teacher_code=? AND status='active'", code)
+            if not sch:
+                raise ValueError("学校邀请码不正确")
+            uid = auth.create_user("teacher", b.get("login"), b.get("password"), name, sch["id"], b.get("phone", ""))
+        elif role == "student":
+            cls = db.one("SELECT * FROM classes WHERE invite_code=?", code)
+            if not cls:
+                raise ValueError("班级邀请码不正确")
+            no = str(b.get("student_no", "")).strip()
+            if not no:
+                raise ValueError("请填写学号")
+            st = db.one("SELECT * FROM students WHERE school_id=? AND student_no=?", cls["school_id"], no)
+            if st and st["user_id"]:
+                raise ValueError("这个学号已经注册过账号，如忘记密码请联系老师")
+            if st and st["name"] != name:
+                raise ValueError("学号和姓名与名单不一致，请联系老师")
+            with db.tx():
+                uid = auth.create_user("student", b.get("login"), b.get("password"), name, cls["school_id"])
+                if st:
+                    db.update("students", "id=?", (st["id"],), user_id=uid, class_id=st["class_id"] or cls["id"])
+                else:
+                    db.insert("students", school_id=cls["school_id"], class_id=cls["id"], user_id=uid, student_no=no, name=name,
+                              bind_code=auth.new_code(8, "students", "bind_code"))
+        elif role == "parent":
+            uid = auth.create_user("parent", b.get("login"), b.get("password"), name, None, b.get("phone", ""))
+            if code:
+                st = db.one("SELECT id FROM students WHERE bind_code=?", code)
+                if st:
+                    db.insert("parent_links", parent_id=uid, student_id=st["id"], relation=b.get("relation") or "家长", created_at=db.now())
+        else:
+            raise ValueError("请选择注册身份")
+    except ValueError as e:
+        return auth.err(400, str(e))
+    u = db.one("SELECT * FROM users WHERE id=?", uid)
+    return ok({"token": auth.issue_token(u), "user": auth.public_user(u)})
+
+
+@auth.require()
+async def whoami(request: Request):
+    return ok(auth.public_user(me(request)))
+
+
+@auth.require()
+async def logout(request: Request):
+    db.run("DELETE FROM sessions WHERE token=?", auth.token_of(request))
+    return ok()
+
+
+@auth.require()
+async def change_password(request: Request):
+    b = await body(request)
+    u = me(request)
+    if not auth.check_password(b.get("old", ""), u["password_hash"]):
+        raise ValueError("原密码不正确")
+    auth.validate_password(b.get("new", ""))
+    db.update("users", "id=?", (u["id"],), password_hash=auth.hash_password(b["new"]), token_version=u["token_version"] + 1)
+    u = db.one("SELECT * FROM users WHERE id=?", u["id"])
+    return ok({"token": auth.issue_token(u)})   # 其他设备上的登录失效
+
+
+@auth.require()
+async def update_profile(request: Request):
+    b = await body(request)
+    u = me(request)
+    fields = {}
+    if b.get("name", "").strip() and u["role"] != "student":   # 学生姓名以名单为准
+        fields["name"] = b["name"].strip()
+    if "phone" in b:
+        fields["phone"] = str(b["phone"]).strip()
+    db.update("users", "id=?", (u["id"],), **fields)
+    return ok(auth.public_user(db.one("SELECT * FROM users WHERE id=?", u["id"])))
+
+
+routes = [
+    Route("/api/config", config),
+    Route("/api/auth/login", login, methods=["POST"]),
+    Route("/api/auth/register", register, methods=["POST"]),
+    Route("/api/auth/me", whoami),
+    Route("/api/auth/logout", logout, methods=["POST"]),
+    Route("/api/auth/password", change_password, methods=["POST"]),
+    Route("/api/auth/profile", update_profile, methods=["PATCH"]),
+]

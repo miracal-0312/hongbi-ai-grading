@@ -1,0 +1,110 @@
+/* 核心：登录态、接口调用、按身份生成导航与路由、账号设置 */
+let TOKEN = '';
+try { TOKEN = localStorage.getItem('hb_auth') || ''; } catch { }
+let ME = null, CFG = null, timer = null;
+const main = $('#main');
+const ROLE_NAME = { super: '平台管理员', admin: '学校管理员', teacher: '教师', student: '学生', parent: '家长' };
+
+function toLogin() { try { localStorage.removeItem('hb_auth'); } catch { } location.href = '/login'; }
+
+async function api(path, opt = {}) {
+  const headers = Object.assign({}, opt.headers || {});
+  if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
+  if (opt.json !== undefined) { headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(opt.json); }
+  const res = await fetch(path, { method: opt.method || 'GET', headers, body: opt.body });
+  if (res.status === 401) { toLogin(); throw new Error('登录已过期，请重新登录'); }
+  if (opt.raw) { if (!res.ok) throw new Error('下载失败'); return res; }
+  let data = {}; try { data = await res.json(); } catch { }
+  if (!res.ok) throw new Error(data.detail || ('请求失败 ' + res.status));
+  return data;
+}
+async function download(path, filename) {
+  try {
+    const res = await api(path, { raw: true });
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) { toast(e.message, true); }
+}
+const withToken = p => `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
+const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleDateString() : '';
+function copyBtn(text) { return `<button class="btn ghost sm" type="button" data-copy="${esc(text)}">复制</button>`; }
+document.addEventListener('click', async ev => {
+  const t = ev.target.closest('[data-copy]'); if (!t) return;
+  try { await navigator.clipboard.writeText(t.dataset.copy); toast('已复制'); } catch { toast('复制失败，请手动复制', true); }
+});
+function modal(html, onsubmit) {
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<form class="card" style="display:flex;flex-direction:column;gap:12px">${html}
+    <div class="row" style="justify-content:flex-end"><button type="button" class="btn alt" data-x>取消</button><button class="btn red">确定</button></div></form>`;
+  document.body.appendChild(m);
+  const f = $('form', m);
+  $('[data-x]', m).onclick = () => m.remove();
+  m.onclick = e => { if (e.target === m) m.remove(); };
+  f.onsubmit = guard(async e => { e.preventDefault(); await onsubmit(Object.fromEntries(new FormData(f)), f); m.remove(); });
+  return m;
+}
+
+/* ---------------------------------------------------------------- 导航与路由 */
+const NAV = {
+  super: [['platform', '平台概览'], ['schools', '学校管理'], ['models', '模型设置']],
+  admin: [['school', '学校概览'], ['classes', '班级管理'], ['teachers', '教师管理'], ['exams', '全校考试'], ['usage', '模型用量']],
+  teacher: [['exams', '我的考试'], ['myclasses', '我的班级']],
+  student: [['home', '我的试卷'], ['wrong', '错题本'], ['bind', '家长绑定']],
+  parent: [['kids', '孩子的成绩'], ['bindkid', '绑定孩子']],
+};
+const DEFAULT = { super: 'platform', admin: 'school', teacher: 'exams', student: 'home', parent: 'kids' };
+
+function drawNav(active) {
+  $('#nav').innerHTML = `<div class="brand"><svg width="22" height="22" viewBox="0 0 26 26" aria-hidden="true"><path d="M4 22 L6 15 L18 3 L23 8 L11 20 Z" fill="#cf361d"/><path d="M4 22 L6 15 L11 20 Z" fill="#fff"/></svg>红笔阅卷</div>
+    <div class="sect">${ROLE_NAME[ME.role]}</div>
+    ${NAV[ME.role].map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}
+    <a href="#/account" class="${active === 'account' ? 'on' : ''}">账号设置</a>
+    <div class="foot">${ME.role === 'teacher' || ME.role === 'admin' ? (CFG?.ai ? `批改模型：<b>${esc((CFG.models.grade || []).join(' → '))}</b>` : '<b>离线模式</b>：未配置大模型') : ''}</div>
+    <div class="who"><b>${esc(ME.name)}</b>${esc(ME.school_name || ROLE_NAME[ME.role])}${ME.class_name ? ' · ' + esc(ME.class_name) : ''}</div>`;
+}
+
+const ROUTES = {};  // 各身份模块注册：ROUTES[name] = { roles: [...], render: async (params) => {} }
+function register(name, roles, render, navKey) { ROUTES[name] = { roles, render, navKey: navKey || name }; }
+
+async function route() {
+  clearTimeout(timer);
+  main.onclick = null;
+  const parts = (location.hash.replace(/^#\/?/, '') || DEFAULT[ME.role]).split('/');
+  const r = ROUTES[parts[0]];
+  if (!r || !r.roles.includes(ME.role)) { location.hash = '#/' + DEFAULT[ME.role]; return; }
+  drawNav(r.navKey);
+  try { await r.render(parts.slice(1)); } catch (e) { main.innerHTML = `<div class="empty"><b>出错了</b>${esc(e.message)}</div>`; }
+}
+addEventListener('hashchange', () => ME && route());
+
+async function boot() {
+  if (!TOKEN) return toLogin();
+  try {
+    [ME, CFG] = await Promise.all([api('/api/auth/me'), fetch('/api/config').then(r => r.json())]);
+  } catch { return; }
+  route();
+}
+
+/* ---------------------------------------------------------------- 账号设置（所有身份） */
+register('account', ['super', 'admin', 'teacher', 'student', 'parent'], async () => {
+  main.innerHTML = `<div class="head"><h1>账号设置</h1><button class="btn alt" id="logout">退出登录</button></div>
+    <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+      <form class="card" id="prof" style="display:flex;flex-direction:column;gap:10px"><h3 style="font-size:17px">个人信息</h3>
+        <div class="small muted">身份：${ROLE_NAME[ME.role]}${ME.school_name ? ' · ' + esc(ME.school_name) : ''}　登录名：${esc(ME.login)}</div>
+        <div><label class="f">姓名</label><input type="text" name="name" value="${esc(ME.name)}" ${ME.role === 'student' ? 'disabled title="学生姓名以班级名单为准"' : ''}></div>
+        <div><label class="f">手机号</label><input type="text" name="phone" value="${esc(ME.phone || '')}"></div>
+        <button class="btn" style="align-self:flex-start">保存</button></form>
+      <form class="card" id="pw" style="display:flex;flex-direction:column;gap:10px"><h3 style="font-size:17px">修改密码</h3>
+        <div><label class="f">原密码</label><input type="password" name="old" required autocomplete="current-password"></div>
+        <div><label class="f">新密码（至少 6 位）</label><input type="password" name="new" required autocomplete="new-password"></div>
+        <p class="small muted" style="margin:0">修改后，其他设备上的登录会失效。</p>
+        <button class="btn red" style="align-self:flex-start">修改密码</button></form></div>`;
+  $('#logout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
+  $('#prof').onsubmit = guard(async e => { e.preventDefault(); ME = await api('/api/auth/profile', { method: 'PATCH', json: Object.fromEntries(new FormData(e.target)) }); toast('已保存'); drawNav('account'); });
+  $('#pw').onsubmit = guard(async e => {
+    e.preventDefault(); const r = await api('/api/auth/password', { method: 'POST', json: Object.fromEntries(new FormData(e.target)) });
+    TOKEN = r.token; try { localStorage.setItem('hb_auth', TOKEN); } catch { } e.target.reset(); toast('密码已修改');
+  });
+});

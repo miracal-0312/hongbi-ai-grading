@@ -1,0 +1,15 @@
+services:
+  hongbi:
+    build: .
+    image: hongbi-yuejuan:latest
+    container_name: hongbi
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+      # 模型配置：先在宿主机上 cp models.example.json models.json 再启动
+      - ./models.json:/app/models.json:ro
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
