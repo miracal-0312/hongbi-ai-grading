@@ -46,6 +46,38 @@ async function revealIdNo(url) {
   $('.modal button.red', mm).remove(); $('.modal [data-x]', mm).textContent = '关闭';
 }
 
+/* 考号名单（v1.1 T6）：每行 考号,学号[,考场[,座位]]；整份替换，有错的行时整份不导入 */
+async function candidatesModal(getUrl, postUrl, title, canEdit, note) {
+  const d = await api(getUrl);
+  const rows = d.rows || [];
+  const src = d.source === 'group' ? '<div class="small" style="background:var(--warnsoft);border-radius:8px;padding:6px 10px">当前使用的是所属统考批次的考号名单（各科共用）。在这里导入会为本场考试单独建一份，优先使用。</div>' : '';
+  const long = d.sheet_digits && rows.some(r => r.exam_no.length > d.sheet_digits);
+  const mm = modal(`<h2>${esc(title)} · 考号名单</h2>
+    <p class="small muted" style="margin:0">答题卡涂的号码、二维码里的号码会先在考号名单里找学生，找不到再当学号找。成绩一律归到学生档案。${note || ''}</p>${src}
+    ${long ? `<div class="small" style="color:var(--red)">有考号超过答题卡上的 ${d.sheet_digits} 位涂卡格，学生无法涂全，请改用二维码或重新生成答题卡。</div>` : ''}
+    ${rows.length ? `<div class="tbl-wrap" style="max-height:240px;overflow:auto"><table class="small"><tr><th>考号</th><th>学号</th><th>姓名</th><th>班级</th><th>考场</th><th>座位</th></tr>
+      ${rows.map(r => `<tr><td><span class="code sm">${esc(r.exam_no)}</span></td><td>${esc(r.student_no)}</td><td>${esc(r.name)}</td><td>${esc(r.class_name || '')}</td><td>${esc(r.room || '')}</td><td>${esc(r.seat || '')}</td></tr>`).join('')}</table></div>
+      <div class="small muted">共 ${rows.length} 人</div>` : '<div class="small muted">还没有考号名单，识别时按学号查找学生。</div>'}
+    ${canEdit ? `<div><label class="f">导入考号名单（每行 考号,学号[,考场[,座位]]，可以从 Excel 复制；会整份替换现有名单）</label>
+      <textarea name="text" rows="6" placeholder="260101,2024001,第1考场,01&#10;260102,2024002,第1考场,02"></textarea></div>
+      <div id="canderr" class="small" style="color:var(--red)"></div>` : ''}`,
+    canEdit ? async (v, f) => {
+      const r = await api(postUrl, { method: 'POST', json: { text: v.text } });
+      if (r.error_count) {
+        $('#canderr', f).innerHTML = `有 ${r.error_count} 行有问题，整份没有导入：<br>` + r.errors.map(x => `第 ${x.line} 行（${esc(x.text)}）：${esc(x.reason)}`).join('<br>');
+        return false;
+      }
+      toast(`已导入 ${r.imported} 个考号`);
+    } : async () => { });
+  if (!canEdit) { $('button.red', mm)?.remove(); const x = $('[data-x]', mm); if (x) x.textContent = '关闭'; }
+  else if (rows.length && d.source !== 'group') {
+    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn ghost sm'; btn.textContent = '清空名单'; btn.style.color = 'var(--red)';
+    btn.onclick = guard(async () => { if (!confirm('清空考号名单？之后按学号识别学生。')) return; await api(postUrl, { method: 'DELETE' }); mm.remove(); toast('已清空'); });
+    btn.style.marginRight = 'auto';
+    $('[data-x]', mm).parentElement.prepend(btn);
+  }
+}
+
 /* 单学部学校不显示学部筛选、学部标签和学部负责人岗位（v1.1 T3） */
 const MULTI_DIV = () => !ORG || !ORG.capabilities || ORG.capabilities.multi_division;
 const divPill = d => d && MULTI_DIV() ? `<span class="pill">${esc(d)}</span> ` : '';

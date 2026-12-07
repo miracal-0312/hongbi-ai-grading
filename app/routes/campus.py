@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, pipeline, policy, render, stats, subjects, sysconf
+from .. import auth, campus, candidates, db, org, pipeline, policy, render, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -264,6 +264,44 @@ async def exam_groups_create(request: Request):
     )
     sysconf.audit(request, "exam_group_create", title, campus.EXAM_GROUP_KINDS[kind])
     return ok({"id": gid})
+
+
+def _group_for_manage(u: dict, gid: int) -> dict:
+    cap = _require_manage(u)
+    g = db.one("SELECT * FROM exam_groups WHERE id=? AND school_id=?", gid, u["school_id"])
+    if not g:
+        raise LookupError("统考批次不存在")
+    if not cap["is_principal"] and (g.get("division") not in cap["manage_divisions"]):
+        raise PermissionError("没有权限修改其他学部的统考批次")
+    return g
+
+
+@auth.require("admin")
+async def exam_group_candidates_get(request: Request):
+    u = me(request)
+    g = _group_for_manage(u, pint(request))
+    return ok({"rows": candidates.listing("group_id", g["id"])})
+
+
+@auth.require("admin")
+async def exam_group_candidates_import(request: Request):
+    """统考批次的考号名单（各科共用，整份替换）：每行 考号,学号[,考场[,座位]]。"""
+    u = me(request)
+    g = _group_for_manage(u, pint(request))
+    b = await body(request)
+    r = candidates.import_text(u["school_id"], "group_id", g["id"], b.get("text", ""), u["id"])
+    if r["imported"]:
+        sysconf.audit(request, "exam_candidates_import", g["title"], f"统考考号 {r['imported']} 个")
+    return ok(r)
+
+
+@auth.require("admin")
+async def exam_group_candidates_clear(request: Request):
+    u = me(request)
+    g = _group_for_manage(u, pint(request))
+    db.run("DELETE FROM exam_candidates WHERE group_id=?", g["id"])
+    sysconf.audit(request, "exam_candidates_import", g["title"], "清空统考考号名单")
+    return ok()
 
 
 @auth.require("admin")
@@ -941,6 +979,9 @@ routes = [
     Route("/api/exam-groups", exam_groups_list),
     Route("/api/exam-groups", exam_groups_create, methods=["POST"]),
     Route("/api/exam-groups/{id:int}", exam_groups_patch, methods=["PATCH"]),
+    Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_get),
+    Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_import, methods=["POST"]),
+    Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_clear, methods=["DELETE"]),
     Route("/api/exam-groups/{id:int}", exam_groups_delete, methods=["DELETE"]),
     Route("/api/exam-groups/{id:int}/summary", exam_group_summary_get),
     Route("/api/exam-groups/{id:int}/scores.csv", exam_group_scores_csv),

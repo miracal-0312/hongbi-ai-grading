@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
+from .. import auth, campus, candidates, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -513,6 +513,45 @@ async def exam_original(request: Request):
     return ok({"pages": len(rels)})
 
 
+@auth.require("teacher", "admin")
+async def exam_candidates_get(request: Request):
+    """考号名单：本场考试单独的名单；没有时显示所属统考批次的名单（只读）。"""
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
+    own = candidates.listing("exam_id", e["id"])
+    grp = candidates.listing("group_id", e["group_id"]) if e.get("group_id") and not own else []
+    allowed = auth.exam_visible_class_ids(u, e)
+    if allowed is not None:                     # 只读查看者只看到可见班级的学生
+        vis = {s["id"] for s in db.q(f"SELECT id FROM students WHERE class_id IN ({','.join('?' * len(allowed)) or 'NULL'})", *allowed)}
+        own, grp = [r for r in own if r["student_id"] in vis], [r for r in grp if r["student_id"] in vis]
+    idr = db.one("SELECT extra FROM regions WHERE exam_id=? AND kind='student_id' LIMIT 1", e["id"])
+    digits = len((idr.get("extra") or {}).get("digits") or []) if idr else 0
+    return ok({"source": "exam" if own else ("group" if grp else ""), "rows": own or grp, "sheet_digits": digits,
+               "can_edit": e["owner_id"] == u["id"] and not u.get("acting_super")})
+
+
+@auth.require("teacher")
+async def exam_candidates_import(request: Request):
+    """出卷人导入本场考试单独的考号名单（整份替换）：每行 考号,学号[,考场[,座位]]。"""
+    u = me(request)
+    e = auth.check_exam(u, pint(request), write=True)
+    b = await body(request)
+    r = candidates.import_text(e["school_id"], "exam_id", e["id"], b.get("text", ""), u["id"],
+                               allowed_student_ids={s["id"] for s in exam_students(e)})
+    if r["imported"]:
+        sysconf.audit(request, "exam_candidates_import", e["title"], f"导入考号 {r['imported']} 个")
+    return ok(r)
+
+
+@auth.require("teacher")
+async def exam_candidates_clear(request: Request):
+    u = me(request)
+    e = auth.check_exam(u, pint(request), write=True)
+    db.run("DELETE FROM exam_candidates WHERE exam_id=?", e["id"])
+    sysconf.audit(request, "exam_candidates_import", e["title"], "清空考号名单")
+    return ok()
+
+
 def exam_students(e: dict) -> list[dict]:
     cids = e["class_ids"] or []
     if not cids:
@@ -903,6 +942,9 @@ routes = [
     Route("/api/exams/{id:int}/original", exam_original, methods=["POST"]),
     Route("/api/exams/{id:int}/sheet.pdf", sheet_pdf),
     Route("/api/exams/{id:int}/roster", exam_roster),
+    Route("/api/exams/{id:int}/candidates", exam_candidates_get),
+    Route("/api/exams/{id:int}/candidates", exam_candidates_import, methods=["POST"]),
+    Route("/api/exams/{id:int}/candidates", exam_candidates_clear, methods=["DELETE"]),
     Route("/api/exams/{id:int}/submissions", submissions_list),
     Route("/api/exams/{id:int}/submissions", submissions_upload, methods=["POST"]),
     Route("/api/exams/{id:int}/publish", exam_publish, methods=["POST"]),

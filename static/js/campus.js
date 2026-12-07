@@ -182,7 +182,8 @@ async function renderExamGroupDetail(id) {
   main.innerHTML = `<div class="head"><a href="#/groups" class="btn ghost sm">← 统考列表</a><h1>${esc(g.title)}</h1>
     <span class="pill">${esc(GROUP_KIND_LABEL[g.kind] || g.kind)}</span>
     <span class="small muted">${d.exams.length} 科 · ${d.students.length} 名参考学生</span>
-    ${d.students.length ? '<button class="btn alt sm" id="gcsv" style="margin-left:auto">导出全科总分 CSV</button>' : ''}</div>
+    <span style="margin-left:auto"></span>${CAN_MANAGE_CLASSES() ? '<button class="btn ghost sm" id="gcand">考号名单</button>' : ''}
+    ${d.students.length ? '<button class="btn alt sm" id="gcsv">导出全科总分 CSV</button>' : ''}</div>
     ${d.class_summary.length ? `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:8px">各班总分对比</h3>
       <div class="tbl-wrap"><table><tr><th>班级</th><th class="n">人数</th><th class="n">平均总分</th><th class="n">最高分</th><th class="n">最低分</th><th class="n">平均得分率</th><th class="n">及格率</th><th class="n">优秀率</th></tr>
       ${d.class_summary.map(c => `<tr><td><b>${esc(c.class_name)}</b></td><td class="n">${c.count}</td><td class="n"><b>${fmt(c.avg_total)}</b></td><td class="n">${fmt(c.max_total)}</td><td class="n">${fmt(c.min_total)}</td><td class="n">${pct(c.avg_rate)}</td><td class="n">${pct(c.pass_rate)}</td><td class="n">${pct(c.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
@@ -200,6 +201,8 @@ async function renderExamGroupDetail(id) {
             return `<td class="n">${sc ? `<a href="#/sub/${sc.submission_id}">${fmt(sc.total)}</a>` : '<span class="muted">—</span>'}</td>`;
           }).join('')}</tr>`).join('')}</table></div>`
       : '<div class="empty">还没有关联的已批改科目答卷。老师在新建/编辑考试时选择归属此统考批次即可自动汇总。</div>'}</div>`;
+  const gc = $('#gcand');
+  if (gc) gc.onclick = guard(() => candidatesModal(`/api/exam-groups/${id}/candidates`, `/api/exam-groups/${id}/candidates`, g.title, true, ' 统考各科共用这份名单。'));
   const btn = $('#gcsv');
   if (btn) btn.onclick = () => download(`/api/exam-groups/${id}/scores.csv`, `${g.title}_全科总分.csv`);
 }

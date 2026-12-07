@@ -106,11 +106,13 @@ async function renderExam(id, tab) {
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
     <span class="small muted">${esc(e.subject || '')}</span>
     ${e.can_edit ? `<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>
-      <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span>'}</div>
+      <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="candlist">考号名单</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span> <button class="btn ghost sm" id="candlist">考号名单</button>'}</div>
     ${e.status_msg ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;${e.status === 'building' ? 'background:var(--warnsoft)' : ''}">${e.status === 'building' ? '⏳ ' : ''}<span id="bstatus">${esc(e.status_msg)}</span></div>` : ''}
     <nav class="tabs">${tabs.map(([k, t]) => `<a href="#/exam/${id}/${k}" class="${k === tab ? 'on' : ''}">${t}</a>`).join('')}</nav>
     <section id="tab"></section>`;
   if (e.can_edit) $('#rule').value = e.rule;
+  $('#candlist').onclick = guard(() => candidatesModal(`/api/exams/${id}/candidates`, `/api/exams/${id}/candidates`, e.title, !!e.can_edit,
+    e.group_id ? ' 统考的考号一般由学校在统考批次里统一导入。' : ''));
   if (e.can_edit) $('#rule').onchange = guard(async ev => { await api(`/api/exams/${id}`, { method: 'PATCH', json: { rule: ev.target.value } }); toast('评分规则已更新，对之后批改的答卷生效'); });
   if (e.can_edit) {
     $('#editexam').onclick = guard(editExamModal);
@@ -334,7 +336,7 @@ function drawTpl(editable) {
 }
 
 /* ---------------------------------------------------------------- 答卷批改 */
-const IDENT = { qr: '二维码', omr: '学号涂卡', filename: '文件名', manual: '手动' };
+const IDENT = { qr: '二维码', omr: '学号涂卡', qr_exam_no: '二维码（考号）', omr_exam_no: '考号涂卡', filename: '文件名', manual: '手动' };
 const SUBF = {};   // 每场考试的筛选条件：{ status, cls, q }
 function subMatch(s, f) {
   if (f.cls && String(s.class_id || '') !== f.cls) return false;

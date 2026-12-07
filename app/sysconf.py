@@ -150,7 +150,7 @@ ACTIONS = {
     "user_update": "修改账号", "user_password_reset": "重置密码", "super_create": "新增平台管理员",
     "model_save": "保存模型", "model_delete": "删除模型", "routes_save": "修改任务路由", "models_import": "导入模型配置",
     "system_update": "修改系统设置", "demo_create": "生成演示学校",
-    "subject_create": "新增学科", "subject_update": "修改学科", "subject_merge": "合并学科", "subject_delete": "删除学科", "school_divisions": "学部与学制", "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "class_promote": "学年升学结转", "students_import": "导入名单",
+    "exam_candidates_import": "考号名单", "subject_create": "新增学科", "subject_update": "修改学科", "subject_merge": "合并学科", "subject_delete": "删除学科", "school_divisions": "学部与学制", "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "class_promote": "学年升学结转", "students_import": "导入名单",
     "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生", "student_id_view": "查看学生证件号", "student_export": "导出学生名单", "parent_primary": "设置家长主联系人",
     "teacher_create": "新增教师", "teacher_import": "批量导入教职工", "exam_transfer": "移交考试", "class_promote_undo": "撤销升学结转", "parent_bind": "家长绑定", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
     "staff_roles_update": "调整校内职务",

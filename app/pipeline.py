@@ -8,7 +8,7 @@ import traceback
 import cv2
 import numpy as np
 
-from . import db, snapshot
+from . import candidates, db, snapshot
 from .ai import prompts
 from .ai.gateway import LLMError
 from .ai import gateway as gw
@@ -207,6 +207,11 @@ def _identify(exam: dict, qr_student: str, omr_student: str, source_name: str) -
         return None, ""
     pool = db.q(f"SELECT id, student_no, name FROM students WHERE class_id IN ({','.join('?' * len(cids))})", *cids)
     by_no = {s["student_no"]: s["id"] for s in pool}
+    # v1.1 T6：有考号名单时，号码先当考号查（统考各科考号不同，但都归到同一个学生档案）
+    for num, how in ((qr_student, "qr_exam_no"), (omr_student if omr_student and "?" not in omr_student else "", "omr_exam_no")):
+        stid = candidates.lookup(exam, num) if num else None
+        if stid:
+            return stid, how
     if qr_student and qr_student in by_no:
         return by_no[qr_student], "qr"
     if omr_student and "?" not in omr_student and omr_student in by_no:
