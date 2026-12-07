@@ -8,7 +8,7 @@ import traceback
 import cv2
 import numpy as np
 
-from . import db
+from . import db, snapshot
 from .ai import prompts
 from .ai.gateway import LLMError
 from .ai import gateway as gw
@@ -383,7 +383,8 @@ def process_submission(sid: int) -> None:
                       needs_review=int(needs), marks=marks, crop=crop_rel)
             total += sc["score"]
         db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
-                  max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how)
+                  max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
+                  **snapshot.fields_for(sub, student_id))
         db.cleanup_files([f for f in old_files if f])
     except Exception as e:  # noqa: BLE001
         log.error("submission %s failed: %s\n%s", sid, e, traceback.format_exc())

@@ -694,8 +694,11 @@ def check_submission_view(u: dict, sid: int) -> dict:
         e = check_exam(u, sub["exam_id"])
         allowed = exam_visible_class_ids(u, e)
         if allowed is not None:
-            st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub["student_id"] else None
-            if not st or st["class_id"] not in allowed:
+            cid = sub.get("class_id_snapshot")
+            if not cid and sub["student_id"]:
+                st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"])
+                cid = st["class_id"] if st else None
+            if not cid or cid not in allowed:
                 raise PermissionError("没有权限查看其他班级的答卷")
         return sub
     if u["role"] in ("student", "parent") and sub["published"] and sub["student_id"]:

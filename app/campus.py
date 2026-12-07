@@ -246,15 +246,16 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
     if allowed_class_ids is not None:
         if not allowed_class_ids:
             return {"group": grp, "exams": exams, "students": [], "class_summary": []}
-        conds.append(f"st.class_id IN ({','.join('?' * len(allowed_class_ids))})")
+        conds.append(f"COALESCE(s.class_id_snapshot, st.class_id) IN ({','.join('?' * len(allowed_class_ids))})")
         args.extend(allowed_class_ids)
 
+    # 班级按答卷的班级快照（v1.1 T8）
     raw_subs = db.q(
         f"""SELECT s.id, s.exam_id, s.student_id, s.total, s.max_total,
-                   st.name, st.student_no, st.class_id, COALESCE(c.name, '未分班') AS class_name
+                   st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, COALESCE(c.name, '未分班') AS class_name
             FROM submissions s
             JOIN students st ON st.id=s.student_id
-            LEFT JOIN classes c ON c.id=st.class_id
+            LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
             WHERE {' AND '.join(conds)}
             ORDER BY s.id""",
         *args,

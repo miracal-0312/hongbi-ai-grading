@@ -9,8 +9,11 @@ from . import campus, db
 
 def _exam_subs(exam_id: int) -> list[dict]:
     """本场考试已批改的答卷；同一学生有多份时只取最新一份（重复上传不影响统计）。"""
-    rows = db.q("""SELECT s.id, s.total, s.max_total, s.student_id, st.name, st.student_no, st.class_id, c.name AS class_name
-                   FROM submissions s LEFT JOIN students st ON st.id = s.student_id LEFT JOIN classes c ON c.id = st.class_id
+    # 班级按答卷的班级快照（v1.1 T8）：学生转班后，旧考试仍算在当时的班级
+    rows = db.q("""SELECT s.id, s.total, s.max_total, s.student_id, st.name, st.student_no,
+                   COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name
+                   FROM submissions s LEFT JOIN students st ON st.id = s.student_id
+                   LEFT JOIN classes c ON c.id = COALESCE(s.class_id_snapshot, st.class_id)
                    WHERE s.exam_id=? AND s.status='done' ORDER BY s.id""", exam_id)
     latest = {}
     for r in rows:
@@ -110,7 +113,7 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
         conds.append("e.term_id=?")
         args.append(term_id)
     raw_subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.student_read_at,
-                        s.parent_ack_at, s.parent_ack_by, s.parent_ack_note, s.created_at,
+                        s.parent_ack_at, s.parent_ack_by, s.parent_ack_note, s.created_at, s.class_id_snapshot,
                         e.title, e.subject, e.owner_id, e.term_id, e.group_id FROM submissions s
                         JOIN exams e ON e.id = s.exam_id WHERE {' AND '.join(conds)} ORDER BY s.id""", *args)
     # 同一场考试若有重复答卷，只取最新一份
@@ -159,7 +162,7 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
     knowledge = sorted(({"name": k, "rate": round(v[0] / v[1], 3) if v[1] else 0, "wrong": v[2]} for k, v in kn.items()), key=lambda r: r["rate"])
     exams_out = []
     for s in subs:
-        cavg, crank = _class_avg_and_rank(s["exam_id"], st.get("class_id"), s["total"], published_only=published_only)
+        cavg, crank = _class_avg_and_rank(s["exam_id"], s.get("class_id_snapshot") or st.get("class_id"), s["total"], published_only=published_only)
         exams_out.append({
             "submission_id": s["id"], "exam_id": s["exam_id"], "title": s["title"], "subject": s["subject"] or "",
             "term_id": s.get("term_id"), "group_id": s.get("group_id"),
@@ -218,7 +221,7 @@ def _class_avg_and_rank(exam_id: int, class_id: int | None, total, published_onl
     if published_only:
         conds.append("s.published=1")
     if class_id is not None:
-        conds.append("st.class_id=?")
+        conds.append("COALESCE(s.class_id_snapshot, st.class_id)=?")
         args.append(class_id)
     rows = db.q(f"""SELECT s.id, s.student_id, s.total FROM submissions s
                     JOIN students st ON st.id = s.student_id

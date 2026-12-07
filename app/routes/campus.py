@@ -348,9 +348,10 @@ def _family_view(res: dict, st: dict, pol: dict) -> dict:
     """学生 / 家长：排名在全体参考学生中计算，只返回本人一行；按学校策略隐藏排名、班均或精确分（M1、M4）。"""
     mine = next((s for s in res["students"] if s["student_id"] == st["id"]), None)
     total_n = len(res["students"])
-    cls_n = sum(1 for s in res["students"] if s["class_id"] == st["class_id"])
+    my_cid = mine["class_id"] if mine else st["class_id"]      # 考试时所在班级（班级快照）
+    cls_n = sum(1 for s in res["students"] if s["class_id"] == my_cid)
     res["students"] = [mine] if mine else []
-    res["class_summary"] = [c for c in res["class_summary"] if c["class_id"] == st["class_id"]] if pol.get("show_class_avg_to_family", True) else []
+    res["class_summary"] = [c for c in res["class_summary"] if c["class_id"] == my_cid] if pol.get("show_class_avg_to_family", True) else []
     for c in res["class_summary"]:
         c.pop("max_total", None)
         c.pop("min_total", None)
@@ -523,10 +524,10 @@ async def exam_by_question(request: Request):
 
     # 汇总每题待复核与总数
     subs = db.q(
-        """SELECT s.id, s.student_id, s.source_name, s.published, st.name, st.student_no, st.class_id, c.name AS class_name
+        """SELECT s.id, s.student_id, s.source_name, s.published, st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name
            FROM submissions s
            LEFT JOIN students st ON st.id=s.student_id
-           LEFT JOIN classes c ON c.id=st.class_id
+           LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
            WHERE s.exam_id=? AND s.status='done' ORDER BY s.id""",
         e["id"],
     )
@@ -729,14 +730,14 @@ async def appeals_list(request: Request):
     rows = db.q(
         f"""SELECT r.*, e.title AS exam_title, e.subject, e.owner_id, e.school_id, e.class_ids,
                    i.score, i.max_score, i.step_scores, i.feedback,
-                   s.student_id, st.name AS student_name, st.student_no, st.class_id, c.name AS class_name,
+                   s.student_id, st.name AS student_name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name,
                    req_u.name AS requester_name, h_u.name AS handler_name
             FROM regrade_requests r
             JOIN exams e ON e.id=r.exam_id
             LEFT JOIN items i ON i.id=r.item_id
             LEFT JOIN submissions s ON s.id=r.submission_id
             LEFT JOIN students st ON st.id=s.student_id
-            LEFT JOIN classes c ON c.id=st.class_id
+            LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
             LEFT JOIN users req_u ON req_u.id=r.requester_id
             LEFT JOIN users h_u ON h_u.id=r.handler_id
             WHERE {' AND '.join(conds)}

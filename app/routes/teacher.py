@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, people, pipeline, stats, subjects, sysconf, worker
+from .. import auth, campus, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -592,8 +592,8 @@ async def submissions_list(request: Request):
     allowed = auth.exam_visible_class_ids(u, e)
     rows = db.q("""SELECT s.id, s.source_name, s.status, s.status_msg, s.total, s.max_total, s.needs_review, s.published,
                    s.student_read_at, s.parent_ack_at, s.parent_ack_by, s.parent_ack_note,
-                   s.identify, s.issues, s.student_id, s.created_at, st.name, st.student_no, st.class_id, c.name AS class_name
-                   FROM submissions s LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
+                   s.identify, s.issues, s.student_id, s.created_at, st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name
+                   FROM submissions s LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
                    WHERE s.exam_id=? ORDER BY s.id""", e["id"])
     if allowed is not None:
         allow_set = set(allowed)
@@ -683,7 +683,7 @@ async def submission_patch(request: Request):
         stid = b["student_id"] or None
         if stid and stid not in {s["id"] for s in exam_students(e)}:
             raise ValueError("这名学生不在本场考试的班级里")
-        db.update("submissions", "id=?", (sid,), student_id=stid, identify="manual")
+        db.update("submissions", "id=?", (sid,), student_id=stid, identify="manual", **snapshot.fields_for(sub, stid))
         if stid:
             others = [r["id"] for r in db.q("SELECT id FROM submissions WHERE exam_id=? AND student_id=? AND id!=?", e["id"], stid, sid)]
             if others:
@@ -865,8 +865,8 @@ async def exam_csv(request: Request):
     e = auth.check_exam(u, pint(request))
     allowed = auth.exam_visible_class_ids(u, e)
     qs = db.q("SELECT qno, score FROM questions WHERE exam_id=? ORDER BY sort", e["id"])
-    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no, st.class_id, c.name AS class_name FROM submissions s
-                   LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=st.class_id
+    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name FROM submissions s
+                   LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
                    WHERE s.exam_id=? AND s.status='done' ORDER BY st.student_no""", e["id"])
     if allowed is not None:
         allow_set = set(allowed)

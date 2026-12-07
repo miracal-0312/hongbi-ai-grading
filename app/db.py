@@ -545,6 +545,8 @@ def conn() -> sqlite3.Connection:
             policy.migrate(_conn)
             from . import people     # v1.1 T4 / T16：学生证件与各角色字段
             people.migrate(_conn)
+            from . import snapshot   # v1.1 T8：答卷的班级快照
+            snapshot.migrate(_conn)
         return _conn
 
 

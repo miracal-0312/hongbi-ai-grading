@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, people, staffing, subjects, sysconf
+from .. import auth, campus, db, org, people, snapshot, staffing, subjects, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -204,14 +204,14 @@ async def overview(request: Request):
     classes = db.q(f"""SELECT c.id, c.division, c.name, c.grade, c.archived,
                       (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id) AS students,
                       (SELECT COUNT(*) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
-                       WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS graded,
+                       WHERE COALESCE(x.class_id_snapshot, s.class_id)=c.id AND x.status='done'{ex_fcond}) AS graded,
                       (SELECT AVG(x.total / NULLIF(x.max_total, 0)) FROM submissions x JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id
-                       WHERE s.class_id=c.id AND x.status='done'{ex_fcond}) AS rate
+                       WHERE COALESCE(x.class_id_snapshot, s.class_id)=c.id AND x.status='done'{ex_fcond}) AS rate
                       FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}{dcond}{gcond} ORDER BY c.division, c.grade, c.name""",
                    *ex_fargs, *ex_fargs, sid, *cargs, *dargs, *gargs)
     overall = db.one(f"""SELECT AVG(x.total / NULLIF(x.max_total, 0)) AS rate, COUNT(*) AS n FROM submissions x
-                        JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id LEFT JOIN classes c ON c.id=s.class_id
-                        WHERE s.school_id=? AND x.status='done'{scond}{ex_fcond}{dcond}{gcond}""",
+                        JOIN students s ON s.id=x.student_id JOIN exams e ON e.id=x.exam_id LEFT JOIN classes c ON c.id=COALESCE(x.class_id_snapshot, s.class_id)
+                        WHERE s.school_id=? AND x.status='done'{scond.replace('s.class_id', 'COALESCE(x.class_id_snapshot, s.class_id)')}{ex_fcond}{dcond}{gcond}""",
                      sid, *sargs, *ex_fargs, *dargs, *gargs)
     by_division = db.q(f"""SELECT COALESCE(NULLIF(c.division,''), '未分学部') AS division,
                           COUNT(DISTINCT c.id) AS classes,
@@ -222,8 +222,7 @@ async def overview(request: Request):
                           AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.6 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS pass_rate,
                           AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.85 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS excellent_rate
                           FROM classes c
-                          LEFT JOIN students s ON s.class_id=c.id
-                          LEFT JOIN submissions x ON x.student_id=s.id AND x.status='done'
+                          LEFT JOIN submissions x ON x.class_id_snapshot=c.id AND x.status='done'
                             AND x.exam_id IN (SELECT e.id FROM exams e WHERE e.school_id=?{ex_fcond})
                           WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}
                           GROUP BY COALESCE(NULLIF(c.division,''), '未分学部')
@@ -232,19 +231,20 @@ async def overview(request: Request):
     by_grade = db.q(f"""SELECT COALESCE(NULLIF(c.division,''), '') AS division,
                        COALESCE(NULLIF(c.grade,''), '未标注') AS grade,
                        COUNT(DISTINCT c.id) AS classes,
-                       COUNT(DISTINCT s.id) AS students,
+                       (SELECT COUNT(*) FROM students s2 JOIN classes c3 ON c3.id=s2.class_id WHERE c3.school_id=c.school_id
+                        AND COALESCE(c3.archived,0)=0 AND COALESCE(NULLIF(c3.division,''), '')=COALESCE(NULLIF(c.division,''), '')
+                        AND COALESCE(NULLIF(c3.grade,''), '未标注')=COALESCE(NULLIF(c.grade,''), '未标注'){ccond.replace('c.id', 'c3.id')}) AS students,
                        COUNT(x.id) AS graded,
                        AVG(x.total / NULLIF(x.max_total, 0)) AS rate,
                        AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.6 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS pass_rate,
                        AVG(CASE WHEN x.max_total > 0 AND x.total >= 0.85 * x.max_total THEN 1.0 WHEN x.id IS NOT NULL THEN 0.0 END) AS excellent_rate
                        FROM classes c
-                       LEFT JOIN students s ON s.class_id=c.id
-                       LEFT JOIN submissions x ON x.student_id=s.id AND x.status='done'
+                       LEFT JOIN submissions x ON x.class_id_snapshot=c.id AND x.status='done'
                          AND x.exam_id IN (SELECT e.id FROM exams e WHERE e.school_id=?{ex_fcond})
                        WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond}{dcond}
                        GROUP BY COALESCE(NULLIF(c.division,''), ''), COALESCE(NULLIF(c.grade,''), '未标注')
                        ORDER BY division, grade""",
-                    sid, *ex_fargs, sid, *cargs, *dargs)
+                    *cargs, sid, *ex_fargs, sid, *cargs, *dargs)
     archived_cnt = db.one(f"SELECT COUNT(*) AS n FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=1{ccond}", sid, *cargs)["n"]
 
     # 近期考试：仅展示当前用户权限可见的考试，并按可见班级统计已批改与得分率
@@ -267,7 +267,7 @@ async def overview(request: Request):
                                AVG(CASE WHEN student_id IS NOT NULL THEN total / NULLIF(max_total, 0) END) AS rate
                                FROM submissions WHERE exam_id=? AND status='done'""", e["id"])
         else:
-            vc, va = _scope_sql(vis, "st.class_id")
+            vc, va = _scope_sql(vis, "COALESCE(s.class_id_snapshot, st.class_id)")
             st_row = db.one(f"""SELECT COUNT(*) AS graded,
                                 SUM(CASE WHEN s.needs_review=1 AND s.published=0 THEN 1 ELSE 0 END) AS review,
                                 AVG(s.total / NULLIF(s.max_total, 0)) AS rate
@@ -324,7 +324,7 @@ async def overview(request: Request):
         "avg_rate": round(overall["rate"], 3) if overall and overall["rate"] is not None else None,
         "graded": overall["n"] if overall else 0,
         "recent_exams": recent_exams, "classes": classes, "todo": todo,
-        "by_division": by_division, "by_grade": by_grade, "archived_classes": archived_cnt,
+        "by_division": by_division, "by_grade": by_grade, "archived_classes": archived_cnt, "snapshot_uncertain": snapshot.report(sid)["uncertain"] if cap["is_principal"] else 0,
         "divisions": [r["division"] for r in db.q(f"SELECT DISTINCT c.division FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND COALESCE(c.division,'')!='' ORDER BY c.division", sid, *cargs)],
         "grades": [r["grade"] for r in db.q(f"SELECT DISTINCT c.grade FROM classes c WHERE c.school_id=? AND COALESCE(c.archived,0)=0{ccond} AND c.grade!='' ORDER BY c.grade", sid, *cargs)],
         "subjects": [r["subject"] for r in db.q("SELECT DISTINCT subject FROM exams WHERE school_id=? AND subject!='' ORDER BY subject", sid)],
