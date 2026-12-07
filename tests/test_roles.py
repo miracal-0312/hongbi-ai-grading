@@ -705,7 +705,8 @@ def test_v07_school_hierarchy_and_division_grade_subject_lead(srv, world):
     ov_div = call(srv, "GET", "/api/school/overview", None, DIV)[1]
     assert ov_div["school"]["teacher_code"] == "" and ov_div["can_manage_classes"] is True
     assert call(srv, "POST", "/api/school/teacher-code/reset", {}, DIV)[0] == 403
-    assert call(srv, "GET", "/api/models/usage", None, DIV)[0] == 403
+    st_, du = call(srv, "GET", "/api/models/usage", None, DIV)          # v1.1 T14：学部负责人只看本学部用量
+    assert st_ == 200 and du["division_only"]
     # 只能管理高中班级，不可建初中班或修改初中学生
     assert call(srv, "POST", "/api/school/classes", {"name": "v07高中部自建班", "grade": "高一"}, DIV)[0] == 200
     assert call(srv, "POST", "/api/school/classes", {"name": "v07越权初中班", "grade": "初一", "division": "初中"}, DIV)[0] == 403
@@ -1112,8 +1113,9 @@ def test_v091_division_head_cannot_manage_other_divisions(srv, world):
     assert call(srv, "PATCH", f"/api/school/teachers/{ids['v091_both']}", {"classes": [{"class_id": c_j, "subject": "化学"}]}, D)[0] == 200
     both = [t for t in call(srv, "GET", "/api/school/teachers", None, A)[1] if t["id"] == ids["v091_both"]][0]
     assert {c["id"] for c in both["classes"]} == {c_j, c_h}                 # 高中的任课没有被删
-    # 本校操作日志只对校长开放
-    assert call(srv, "GET", "/api/school/audit", None, D)[0] == 403
+    # 本校操作日志：校长看全部，学部负责人看本学部
+    st_, da = call(srv, "GET", "/api/school/audit", None, D)             # v1.1 T14：学部负责人只看本学部日志
+    assert st_ == 200 and da["division_only"]
     assert call(srv, "GET", "/api/school/audit", None, A)[0] == 200
 
 

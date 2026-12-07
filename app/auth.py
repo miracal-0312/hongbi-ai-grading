@@ -552,9 +552,22 @@ def check_exam_for_grading(u: dict, exam_id: int) -> dict:
     e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
     if not e:
         raise LookupError("考试不存在")
+    _tag_exam(e)
     if campus.is_exam_grader(u, e):
         return e
     return check_exam(u, exam_id)
+
+
+def log_division_scope(u: dict) -> list[int] | None:
+    """操作日志、模型用量的查看范围（v1.1 T14）：校长 None（全部）；学部负责人为所负责学部的编号；其他人没有权限。"""
+    cap = staff_capabilities(u)
+    if cap["is_principal"]:
+        return None
+    from . import org
+    ids = [d["id"] for d in (org.division_by_name(u["school_id"], n) for n in cap["manage_divisions"]) if d]
+    if not ids:
+        raise PermissionError("仅校长或学部负责人可以查看")
+    return ids
 
 
 def owner_excluded_ids(e: dict) -> set[int]:
@@ -625,11 +638,25 @@ def student_id_of(user_id: int) -> int | None:
     return s["id"] if s else None
 
 
+def tag_division(division_id) -> None:
+    """v1.1 T14：记下本次请求操作对象所属的学部，操作日志和模型用量按学部归属。"""
+    from . import sysconf
+    from .ai import gateway as gw
+    sysconf.audit_division.set(division_id)
+    gw.current_division.set(division_id)
+
+
+def _tag_exam(e: dict) -> None:
+    from . import org
+    tag_division(org.division_id_of_classes(e.get("class_ids") if isinstance(e.get("class_ids"), list) else []))
+
+
 def check_exam(u: dict, exam_id: int, write: bool = False) -> dict:
     """出卷人可读写；校长、学部/年级负责人、备课组长、班主任与同科老师在各自权限范围内只读。"""
     e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
     if not e:
         raise LookupError("考试不存在")
+    _tag_exam(e)
     if u.get("role") in ("teacher", "admin") and e["school_id"] == u.get("school_id"):
         if not u.get("acting_super") and e["owner_id"] == u["id"] and staff_capabilities(u)["can_teach"]:
             return e
@@ -644,6 +671,7 @@ def check_class(u: dict, class_id: int, manage: bool = False) -> dict:
     c = db.one("SELECT * FROM classes WHERE id=?", class_id)
     if not c:
         raise LookupError("班级不存在")
+    tag_division(c.get("division_id"))
     if c["school_id"] != u.get("school_id"):
         raise PermissionError("没有权限访问这个班级")
     if manage:
@@ -669,6 +697,9 @@ def check_student(u: dict, student_id: int) -> dict:
     s = db.one("SELECT * FROM students WHERE id=?", student_id)
     if not s:
         raise LookupError("学生不存在")
+    if s.get("class_id"):
+        c_ = db.one("SELECT division_id FROM classes WHERE id=?", s["class_id"])
+        tag_division(c_["division_id"] if c_ else None)
     r = u["role"]
     if r == "student" and s["user_id"] == u["id"]:
         return s

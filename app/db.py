@@ -557,6 +557,8 @@ def conn() -> sqlite3.Connection:
             multirule.migrate(_conn)
             from . import gradework    # v1.1 T19 / T20：按份数分配、问题卷
             gradework.migrate(_conn)
+            from . import governance   # v1.1 T12 / T14 / T17 / T22
+            governance.migrate(_conn)
         return _conn
 
 

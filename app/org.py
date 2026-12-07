@@ -109,6 +109,15 @@ def division_by_name(school_id: int, name: str | None) -> dict | None:
     return db.one("SELECT * FROM school_divisions WHERE school_id=? AND stage=? AND enabled=1", school_id, st)
 
 
+def division_id_of_classes(class_ids) -> int | None:
+    """一组班级所属的学部（v1.1 T14）：取第一个有学部的班级。"""
+    ids = [int(c) for c in (class_ids or []) if c]
+    if not ids:
+        return None
+    r = db.one(f"SELECT division_id FROM classes WHERE id IN ({','.join('?' * len(ids))}) AND division_id IS NOT NULL ORDER BY id LIMIT 1", *ids)
+    return r["division_id"] if r else None
+
+
 def division_of_grade(school_id: int, grade_no: int) -> dict | None:
     if not grade_no:
         return None

@@ -42,13 +42,25 @@ CATALOG = [
 ]
 
 
+REGION_OF_GROUP = {"国内": "domestic", "海外": "overseas", "本地": "local"}
+REGION_LABELS = {"domestic": "国内", "overseas": "境外", "local": "本地部署", "": "未标注"}
+
+
+def default_region(provider: str) -> str:
+    """按厂商目录分组带出模型所在地区（v1.1 T12）；目录外的接口（自定义网关、插件）返回空，由平台管理员标注。"""
+    for c in CATALOG:
+        if c["id"] == provider:
+            return REGION_OF_GROUP.get(c["group"], "")
+    return ""
+
+
 def catalog() -> list[dict]:
     out = []
     for c in CATALOG:
         cls = PROVIDERS.get(c["id"])
         if not cls:
             continue
-        out.append({**c, "default_base_url": getattr(cls, "default_base_url", "") or "",
+        out.append({**c, "default_region": REGION_OF_GROUP.get(c["group"], ""), "default_base_url": getattr(cls, "default_base_url", "") or "",
                     "needs_key": bool(getattr(cls, "requires_key", True)), "vision_default": c.get("vision_default", True)})
     known = {c["id"] for c in out}
     # 自定义接口（放在 app/ai/providers/ 下的插件）也列出来

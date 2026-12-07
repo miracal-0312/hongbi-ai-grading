@@ -151,7 +151,7 @@ ACTIONS = {
     "model_save": "保存模型", "model_delete": "删除模型", "routes_save": "修改任务路由", "models_import": "导入模型配置",
     "system_update": "修改系统设置", "demo_create": "生成演示学校",
     "exam_candidates_import": "考号名单", "score_rule_update": "赋分规则", "exam_score_mode": "考试计分方式", "exam_multi_rule": "多选题少选规则", "grading_assign": "阅卷任务分配", "grading_reclaim": "收回阅卷任务", "problem_mark": "标记问题卷", "problem_resolve": "处理问题卷", "subject_create": "新增学科", "subject_update": "修改学科", "subject_merge": "合并学科", "subject_delete": "删除学科", "school_divisions": "学部与学制", "class_create": "新建班级", "class_update": "修改班级", "class_delete": "删除班级", "class_promote": "学年升学结转", "students_import": "导入名单",
-    "scoring_clear_pending": "清空升级前 AI 主观题分数", "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生", "student_id_view": "查看学生证件号", "student_export": "导出学生名单", "parent_primary": "设置家长主联系人",
+    "scoring_clear_pending": "清空升级前 AI 主观题分数", "school_ai_region": "境外模型开关", "student_create": "新增学生", "student_update": "修改学生", "student_delete": "删除学生", "student_id_view": "查看学生证件号", "student_export": "导出学生名单", "parent_primary": "设置家长主联系人",
     "teacher_create": "新增教师", "teacher_import": "批量导入教职工", "exam_transfer": "移交考试", "class_promote_undo": "撤销升学结转", "parent_bind": "家长绑定", "teacher_update": "修改教师", "parent_unlink": "解除家长绑定",
     "staff_roles_update": "调整校内职务",
     "exam_delete": "删除考试", "school_enter": "进入学校管理",
@@ -244,7 +244,13 @@ def client_ip(req) -> str:
     return (peer or "")[:64]
 
 
-def audit(request_or_user, action: str, target: str = "", detail: str = "", school_id: int | None = None, ok: bool = True) -> None:
+import contextvars as _cv
+# v1.1 T14：本次请求操作对象所属的学部（auth.check_exam / check_class / check_student 时自动记下）
+audit_division: _cv.ContextVar = _cv.ContextVar("audit_division", default=None)
+
+
+def audit(request_or_user, action: str, target: str = "", detail: str = "", school_id: int | None = None, ok: bool = True,
+          division_id: int | None = None) -> None:
     """记录一条操作日志。第一个参数可以是 Request（取当前用户和 IP）或用户 dict。失败不影响业务。"""
     try:
         u, ip = request_or_user, ""
@@ -258,6 +264,7 @@ def audit(request_or_user, action: str, target: str = "", detail: str = "", scho
         u = u or {}
         db.insert("audit_logs", ts=db.now(), user_id=u.get("id"), user_name=u.get("name", ""), role=u.get("role", ""),
                   school_id=school_id if school_id is not None else u.get("school_id"),
-                  action=action, target=str(target)[:200], detail=str(detail)[:1000], ip=ip, ok=1 if ok else 0)
+                  action=action, target=str(target)[:200], detail=str(detail)[:1000], ip=ip, ok=1 if ok else 0,
+                  division_id=division_id if division_id is not None else audit_division.get())
     except Exception as e:  # pragma: no cover
         log.warning("操作日志写入失败：%s", e)

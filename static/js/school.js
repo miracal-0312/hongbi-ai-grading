@@ -17,15 +17,19 @@ const QTYPE_S = { choice: '单选', multi: '多选', fill: '填空', solve: '解
 async function renderScoringCard() {
   const el = $('#scoringcard'); if (!el) return;
   const r = await api('/api/school/scoring'), L = r.legacy, D = r.deviation;
-  if (!L.ai_legacy && !L.ai_pending && !D.overall.n) return;
-  el.innerHTML = `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">主观题阅卷</h3>
+  const ovs = r.models.filter(m => m.region === 'overseas').map(m => m.name), none = r.no_overseas_ai && !(r.usable.grade || []).length;
+  el.innerHTML = `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">AI 与阅卷</h3>
     <div class="small muted" style="margin-bottom:8px">本校规则：AI 不给主观题打分，正式分数由老师打；开启双评的考试，AI 只给参考分。</div>
+    <div class="paper small" style="padding:10px 12px;margin-bottom:10px"><label><input type="checkbox" id="noovs" ${r.no_overseas_ai ? 'checked' : ''}> <b>不使用境外模型</b></label>
+      <span class="muted">打开后，本校的批改、解题不会调用标为“境外”的模型${ovs.length ? `（当前平台的境外模型：${ovs.map(esc).join('、')}）` : ''}；只剩境外模型时按 AI 不可用处理（主观题照常由老师打分，客观题按离线方式判分）。</span>
+      ${none ? '<div style="color:var(--red);margin-top:4px">当前没有可用的国内或本地批改模型，本校处于离线批改状态。</div>' : ''}</div>
     ${L.ai_legacy || L.ai_pending ? `<div class="paper small" style="padding:10px 12px;margin-bottom:10px">
       <b>升级前的 AI 主观题分数</b>：已发布的 ${L.ai_legacy} 道题保持原样（标记为“升级前分数”）；未发布、未复核的 ${L.ai_pending} 道题等待老师确认。
       ${L.ai_pending ? `<div class="row" style="margin-top:6px">老师可以在复核页逐题“确认这个分数”，也可以全部清空，让老师重新打分（AI 分数保留为参考分）。<button class="btn ghost sm" id="clearpend" style="color:var(--red)">清空 ${L.ai_pending} 道待确认的 AI 分数</button></div>` : ''}</div>` : ''}
     ${D.overall.n ? `<b class="small">AI 参考分偏差（老师已打分的 ${D.overall.n} 道主观题）</b>
       <div class="tbl-wrap"><table class="small"><tr><th>学科</th><th>题型</th><th class="n">题数</th><th class="n">完全一致</th><th class="n">±1 分以内</th><th class="n">平均绝对偏差</th><th class="n">平均偏差（AI−老师）</th></tr>
       ${D.by_subject_type.map(x => `<tr><td>${esc(x.subject)}</td><td>${QTYPE_S[x.qtype] || esc(x.qtype)}</td><td class="n">${x.n}</td><td class="n">${pct(x.agree_rate)}</td><td class="n">${pct(x.within_1)}</td><td class="n">${fmt(x.mean_abs)}</td><td class="n">${x.bias > 0 ? '+' : ''}${fmt(x.bias)}</td></tr>`).join('')}</table></div>` : ''}</div>`;
+  $('#noovs').onchange = guard(async ev => { await api('/api/school/ai-settings', { method: 'PUT', json: { no_overseas_ai: ev.target.checked } }); toast(ev.target.checked ? '已设置：不使用境外模型' : '已允许使用境外模型'); renderScoringCard(); });
   const b = $('#clearpend'); if (b) b.onclick = guard(async () => {
     if (!confirm(`清空 ${L.ai_pending} 道未发布主观题的升级前 AI 分数？这些题会变成“待老师打分”，AI 分数保留为参考分。`)) return;
     const x = await api('/api/school/scoring/clear-pending', { method: 'POST' }); toast(`已清空 ${x.cleared} 道题，等待老师打分`); renderScoringCard();
@@ -430,7 +434,7 @@ async function renderTeachers() {
 let USE_DAYS = 30;
 async function renderUsage() {
   const u = await api(`/api/models/usage?days=${USE_DAYS}`);
-  main.innerHTML = `<div class="head"><h1>模型用量</h1><span class="small muted">本校的 AI 调用情况。模型由平台管理员统一配置。</span>
+  main.innerHTML = `<div class="head"><h1>${u.division_only ? '本学部模型用量' : '模型用量'}</h1><span class="small muted">${u.division_only ? '按考试班级所属学部统计的 AI 调用情况；无法归属学部的记录只有校长可见。' : '本校的 AI 调用情况。模型由平台管理员统一配置。'}${(u.by_region || []).length ? ' 按地区：' + u.by_region.map(r => `${esc({ domestic: '国内', overseas: '境外', local: '本地' }[r.region] || r.region)} ${r.calls} 次`).join('，') : ''}</span>
     <select id="days" style="width:auto">${[7, 30, 90, 365].map(n => `<option value="${n}" ${USE_DAYS === n ? 'selected' : ''}>最近 ${n} 天</option>`).join('')}</select></div>${usageHTML(u)}`;
   $('#days').onchange = e => { USE_DAYS = +e.target.value; renderUsage(); };
 }
@@ -450,7 +454,7 @@ let SAQ = { q: '', action: '', page: 1 };
 async function renderSchoolAudit() {
   const d = await api('/api/school/audit?' + new URLSearchParams(SAQ));
   const pages = Math.max(1, Math.ceil(d.total / d.size));
-  main.innerHTML = `<div class="head"><h1>操作日志</h1><span class="small muted">本校账号、班级、学生、教师相关的关键操作</span></div>
+  main.innerHTML = `<div class="head"><h1>${d.division_only ? '本学部操作日志' : '操作日志'}</h1><span class="small muted">${d.division_only ? '操作对象（学生、班级、考试）属于本学部的记录；无法归属学部的只有校长可见' : '本校账号、班级、学生、教师相关的关键操作'}</span></div>
     <form class="card row" id="af" style="margin-bottom:14px;gap:10px"><input type="text" name="q" placeholder="操作人 / 对象 / 详情" value="${esc(SAQ.q)}" style="flex:1;min-width:180px">
       <select name="action"><option value="">全部操作</option>${Object.entries(d.actions).map(([k, v]) => `<option value="${k}" ${SAQ.action === k ? 'selected' : ''}>${v}</option>`).join('')}</select><button class="btn">筛选</button></form>
     <div class="card" style="padding:6px 12px">${d.rows.length ? `<table class="small"><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>详情</th></tr>
@@ -523,8 +527,8 @@ async function renderSubjects() {
   });
 }
 register('teachers', ['admin'], () => renderTeachers());
-register('usage', ['admin'], () => renderUsage());
-register('saudit', ['admin'], () => renderSchoolAudit());
+register('usage', ['admin', 'teacher'], () => renderUsage());
+register('saudit', ['admin', 'teacher'], () => renderSchoolAudit());
 
 function staffRolesModal(u, isP, classes, reload) {
   const divs = isP ? DIVISIONS : (ME.manage_divisions || []);

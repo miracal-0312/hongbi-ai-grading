@@ -85,6 +85,8 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
     try:
         exam = load_exam(exam_id)
         gw.current_school.set(exam.get("school_id"))
+        from . import org
+        gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
         pages = [vio.read_img(db.file_abs(r)) for r in raw_rels]
         db.update("exams", "id=?", (exam_id,), status="building", status_msg="正在识别题目…")
         regions, seg_qs = paper.segment(pages)
@@ -264,6 +266,8 @@ def process_submission(sid: int) -> None:
     try:
         exam = load_exam(sub["exam_id"])
         gw.current_school.set(exam.get("school_id"))
+        from . import org
+        gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
         if not exam["pages"]:
             raise ValueError("这场考试还没有模板（A 类请先生成答题卡，B 类请先上传原卷）")
         issues: list[str] = []

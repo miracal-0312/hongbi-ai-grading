@@ -49,6 +49,7 @@ def _own_class(request: Request, class_id, manage: bool = False) -> dict:
     c = db.one("SELECT * FROM classes WHERE id=? AND school_id=?", int(class_id or 0), _sid(request))
     if not c:
         raise LookupError("班级不存在")
+    auth.tag_division(c.get("division_id"))
     allowed = auth.admin_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
     if allowed is not None and c["id"] not in allowed:
         raise PermissionError("没有权限操作或查看该学部/年级的班级")
@@ -67,6 +68,7 @@ def _own_class_for_students(request: Request, class_id) -> dict:
     c = db.one("SELECT * FROM classes WHERE id=? AND school_id=?", int(class_id or 0), _sid(request))
     if not c:
         raise LookupError("班级不存在")
+    auth.tag_division(c.get("division_id"))
     allowed = auth.student_manage_class_ids(me(request))
     if allowed is not None and c["id"] not in allowed:
         raise PermissionError("只能操作自己负责的学部 / 年级的班级")
@@ -76,6 +78,8 @@ def _own_class_for_students(request: Request, class_id) -> dict:
 def _own_student(request: Request, student_id, manage: bool = False) -> dict:
     u = me(request)
     st = db.one("SELECT * FROM students WHERE id=? AND school_id=?", int(student_id or 0), _sid(request))
+    if st and st.get("class_id"):
+        auth.tag_division((db.one("SELECT division_id FROM classes WHERE id=?", st["class_id"]) or {}).get("division_id"))
     if not st:
         raise LookupError("学生不存在")
     allowed = auth.student_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
@@ -543,7 +547,7 @@ async def classes_create(request: Request):
     cid = db.insert("classes", school_id=sid, name=name, invite_code=auth.new_code(6, "classes", "invite_code"),
                     strict_roster=strict, archived=0, created_at=db.now(), class_no=int(m.group(1)) if m else 0,
                     cohort=people.cohort_of_class({"school_id": sid, **gf}), **gf)
-    sysconf.audit(request, "class_create", name, f"{division} {gf['grade']}".strip())
+    sysconf.audit(request, "class_create", name, f"{division} {gf['grade']}".strip(), division_id=gf.get("division_id"))
     return ok({"id": cid})
 
 
@@ -1613,10 +1617,13 @@ _PLATFORM_ONLY_AUDIT = (
 
 @auth.require("admin")
 async def audit_list(request: Request):
-    _require_principal(request)          # 日志无法按学部切分，只对校长（及平台代管）开放
+    divs = auth.log_division_scope(me(request))   # v1.1 T14：学部负责人只看本学部；无法归属学部的只有校长可见
     p = request.query_params
     marks = ",".join("?" * len(_PLATFORM_ONLY_AUDIT))
     conds, args = ["a.school_id=?", f"a.action NOT IN ({marks})"], [_sid(request), *_PLATFORM_ONLY_AUDIT]
+    if divs is not None:
+        conds.append(f"a.division_id IN ({','.join('?' * len(divs))})")
+        args += divs
     if p.get("action"):
         conds.append("a.action=?")
         args.append(p["action"])
@@ -1631,7 +1638,7 @@ async def audit_list(request: Request):
         r["action_name"] = sysconf.ACTIONS.get(r["action"], r["action"])
         if r.get("role") == "super":          # 平台运营方的 IP 不对学校展示
             r["ip"] = ""
-    return ok({"rows": rows, "total": total, "page": page, "size": size,
+    return ok({"rows": rows, "total": total, "page": page, "size": size, "division_only": divs is not None,
                "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in _PLATFORM_ONLY_AUDIT}})
 
 
@@ -1640,7 +1647,24 @@ async def scoring_report(request: Request):
     """阅卷改造（v1.1 T9）：升级前 AI 给分的处理统计 + 全校 AI 参考分偏差（按学科、题型）。校长可见。"""
     _require_principal(request)
     sid = _sid(request)
-    return ok({"legacy": scoring.legacy_report(sid), "deviation": scoring.deviation(school_id=sid)})
+    s = db.one("SELECT no_overseas_ai FROM schools WHERE id=?", sid)
+    from ..ai import gateway as gw
+    models = [{"name": n, "region": c.region} for n, c in gw.gateway.models.items()]
+    return ok({"legacy": scoring.legacy_report(sid), "deviation": scoring.deviation(school_id=sid),
+               "no_overseas_ai": bool(s and s.get("no_overseas_ai")), "models": models,
+               "usable": {t: [n for n in names if not (s and s.get("no_overseas_ai")) or gw.gateway.models[n].region != "overseas"]
+                          for t, names in gw.gateway.routes.items()}})
+
+
+@auth.require("admin")
+async def ai_settings(request: Request):
+    """学校 AI 设置（v1.1 T12）：不使用境外模型。校长可改。"""
+    _require_principal(request)
+    b = await body(request)
+    v = 1 if b.get("no_overseas_ai") else 0
+    db.update("schools", "id=?", (_sid(request),), no_overseas_ai=v)
+    sysconf.audit(request, "school_ai_region", "", "不使用境外模型" if v else "允许使用境外模型")
+    return ok()
 
 
 @auth.require("admin")
@@ -1655,6 +1679,7 @@ async def scoring_clear_pending(request: Request):
 routes = [
     Route("/api/school/overview", overview),
     Route("/api/school/scoring", scoring_report),
+    Route("/api/school/ai-settings", ai_settings, methods=["PUT"]),
     Route("/api/school/scoring/clear-pending", scoring_clear_pending, methods=["POST"]),
     Route("/api/school/org", org_summary),
     Route("/api/school/subjects", subjects_list), Route("/api/school/subjects", subjects_create, methods=["POST"]),

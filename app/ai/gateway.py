@@ -36,6 +36,16 @@ TASKS = {
 
 
 current_school: contextvars.ContextVar = contextvars.ContextVar("current_school", default=None)  # 用于按学校统计用量
+current_division: contextvars.ContextVar = contextvars.ContextVar("current_division", default=None)  # v1.1 T14：按学部统计用量
+
+
+def school_blocks_overseas(school_id: int) -> bool:
+    try:
+        from .. import db
+        r = db.one("SELECT no_overseas_ai FROM schools WHERE id=?", school_id)
+        return bool(r and r.get("no_overseas_ai"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class LLMError(RuntimeError):
@@ -103,6 +113,9 @@ class Gateway:
             for k in ("temperature", "price_in", "price_out"):
                 if k in kw and kw[k] not in (None, ""):
                     kw[k] = float(kw[k])
+            if not kw.get("region"):
+                from .catalog import default_region
+                kw["region"] = default_region(str(kw.get("provider", "")))
             models[name] = ModelConfig(name=name, **kw)
         routes = data.get("routes") or {}
         default = data.get("default") or (next(iter(models)) if models else None)
@@ -150,8 +163,16 @@ class Gateway:
         return cls.from_env()
 
     # ------------------------------------------------------------ 查询
+    def names_for(self, task: str) -> list[str]:
+        """任务可用的模型：当前学校设置了“不使用境外模型”时跳过境外模型（v1.1 T12）。"""
+        names = self.routes.get(task) or []
+        sid = current_school.get()
+        if sid and names and school_blocks_overseas(sid):
+            names = [n for n in names if self.models[n].region != "overseas"]
+        return names
+
     def enabled(self, task: str) -> bool:
-        return bool(self.routes.get(task))
+        return bool(self.names_for(task))
 
     def provider(self, name: str) -> Provider:
         with self._lock:
@@ -195,8 +216,10 @@ class Gateway:
 
     def ask_json(self, task: str, prompt: str, image_b64: str | None = None,
                  text_fallback: str | Callable[[], str] | None = None) -> dict:
-        names = self.routes.get(task) or []
+        names = self.names_for(task)
         if not names:
+            if self.routes.get(task):
+                raise LLMError("学校已设置不使用境外模型，当前没有可用的国内或本地模型")
             raise LLMError(f"任务 {task} 没有配置可用的模型")
         errors = []
         now = time.monotonic()
@@ -276,7 +299,8 @@ def _record(task: str, name: str, cfg: ModelConfig, ok: bool, t0: float, tin: in
         from .. import db
 
         cost = (tin * cfg.price_in + tout * cfg.price_out) / 1_000_000
-        db.insert("llm_calls", ts=db.now(), school_id=current_school.get(), task=task, model_name=name, model=cfg.model, ok=int(ok),
+        db.insert("llm_calls", ts=db.now(), school_id=current_school.get(), task=task, model_name=name, model=cfg.model, ok=int(ok), region=cfg.region,
+                  division_id=current_division.get(),
                   latency_ms=int((time.monotonic() - t0) * 1000), input_tokens=tin, output_tokens=tout,
                   cost=round(cost, 6), error=error[:500])
     except Exception as e:  # noqa: BLE001  统计失败不影响批改
@@ -285,7 +309,7 @@ def _record(task: str, name: str, cfg: ModelConfig, ok: bool, t0: float, tin: in
 
 # ---------------------------------------------------------------- 网页配置（保存在数据库 settings 表）
 CONFIG_FIELDS = ("provider", "model", "api_key", "base_url", "vision", "json_mode", "timeout", "max_tokens", "temperature",
-                 "api_version", "headers", "extra_body", "price_in", "price_out", "response_path", "enabled", "note")
+                 "api_version", "headers", "extra_body", "price_in", "price_out", "response_path", "enabled", "note", "region")
 
 
 def models_file() -> Path:

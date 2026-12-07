@@ -337,6 +337,11 @@ def _clean_model(b: dict, old: dict | None) -> dict:
          "vision": bool(b.get("vision", True)), "json_mode": bool(b.get("json_mode", False)),
          "enabled": bool(b.get("enabled", True)), "note": str(b.get("note", "")).strip()[:100],
          "api_version": str(b.get("api_version", "")).strip(), "response_path": str(b.get("response_path", "")).strip()}
+    region = str(b.get("region", "") or "").strip()
+    if region not in ("", "domestic", "overseas", "local"):
+        raise ValueError("模型地区只能是国内、境外或本地部署")
+    from ..ai.catalog import default_region
+    m["region"] = region or default_region(prov)
     if not m["model"] and prov not in ("http",):
         raise ValueError("请填写模型名")
     for k, typ, lo, hi in (("timeout", int, 5, 600), ("max_tokens", int, 256, 65536), ("temperature", float, 0, 2),
@@ -515,11 +520,15 @@ async def models_usage(request: Request):
         acting = auth.acting_admin(u, request)
         if acting:
             u = acting
-    elif not auth.staff_capabilities(u)["is_principal"]:
-        raise PermissionError("仅校长或平台管理员可以查看模型用量和费用")
+    divs = None
+    if u["role"] != "super":
+        divs = auth.log_division_scope(u)          # v1.1 T14：学部负责人只看本学部的用量
     days = max(1, min(3650, int(request.query_params.get("days") or 30)))
     since = db.now() - 86400 * days
     cond, args = ("AND school_id=?", [u["school_id"]]) if u["role"] != "super" else ("", [])
+    if divs is not None:
+        cond += f" AND division_id IN ({','.join('?' * len(divs))})"
+        args += divs
     rows = db.q(f"""SELECT model_name, task, COUNT(*) AS calls, SUM(ok) AS ok_calls, AVG(latency_ms) AS avg_ms,
                    SUM(input_tokens) AS tin, SUM(output_tokens) AS tout, SUM(cost) AS cost
                    FROM llm_calls WHERE ts>=? AND task!='test' {cond} GROUP BY model_name, task ORDER BY calls DESC""", since, *args)
@@ -531,7 +540,8 @@ async def models_usage(request: Request):
         by_school = db.q("""SELECT COALESCE(s.name, '未归属') AS school, COUNT(*) AS calls, SUM(l.cost) AS cost FROM llm_calls l
                             LEFT JOIN schools s ON s.id=l.school_id WHERE l.ts>=? AND l.task!='test' GROUP BY l.school_id ORDER BY calls DESC""", since)
     errors = db.q(f"SELECT ts, model_name, task, error FROM llm_calls WHERE ok=0 AND ts>=? {cond} ORDER BY id DESC LIMIT 20", since, *args)
-    return ok({"rows": rows, "by_task": by_task, "errors": errors, "by_school": by_school})
+    by_region = db.q(f"SELECT COALESCE(NULLIF(region,''),'未标注') AS region, COUNT(*) AS calls FROM llm_calls WHERE ts>=? AND task!='test' {cond} GROUP BY region", since, *args)
+    return ok({"rows": rows, "by_task": by_task, "errors": errors, "by_school": by_school, "by_region": by_region, "division_only": divs is not None})
 
 
 # ---------------------------------------------------------------- 系统设置、操作日志、系统状态

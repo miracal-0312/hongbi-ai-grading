@@ -51,13 +51,14 @@ class ModelConfig:
     response_path: str = ""                # http 网关：响应 JSON 中文本字段的路径，如 "data.text"
     price_in: float = 0.0                  # 每百万输入 token 价格（用于成本估算，可不填）
     price_out: float = 0.0                 # 每百万输出 token 价格
+    region: str = ""                       # v1.1 T12：domestic 国内 / overseas 境外 / local 本地；留空按厂商目录带出
 
     def public(self) -> dict:
         """给前端展示的信息（不含密钥）。"""
         key = self.api_key
         masked = (key[:4] + "…" + key[-4:]) if len(key) > 12 else ("已设置" if key else "未设置")
         return {"name": self.name, "provider": self.provider, "model": self.model, "base_url": self.base_url,
-                "vision": self.vision, "json_mode": self.json_mode, "api_key": masked, "timeout": self.timeout}
+                "vision": self.vision, "json_mode": self.json_mode, "api_key": masked, "timeout": self.timeout, "region": self.region}
 
 
 @dataclass

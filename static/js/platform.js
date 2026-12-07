@@ -213,6 +213,8 @@ function modelForm(m, provs, taken) {
         <div class="small muted" id="keyhelp" style="margin-top:4px">保存时加密存储，页面上只显示前后 4 位。也可以填 <code>\${DASHSCOPE_API_KEY}</code> 这样的环境变量引用。</div>
         ${m.has_key ? '<label class="small"><input type="checkbox" name="clear_key"> 清除已保存的 Key</label>' : ''}</div>
       <div class="full"><label class="f">接口地址（留空使用默认）</label><input type="text" name="base_url" value="${esc(m.base_url || '')}" id="baseurl"></div>
+      <div><label class="f">模型所在地区</label><select name="region"><option value="">按厂商带出</option><option value="domestic" ${m.region === 'domestic' ? 'selected' : ''}>国内</option><option value="overseas" ${m.region === 'overseas' ? 'selected' : ''}>境外</option><option value="local" ${m.region === 'local' ? 'selected' : ''}>本地部署</option></select>
+        <div class="small muted" style="margin-top:4px">学校设置“不使用境外模型”后，不会调用标为境外的模型。用 OpenAI 兼容接口接国内服务时请改为“国内”。</div></div>
       <div><label class="small"><input type="checkbox" name="vision" ${m.vision ? 'checked' : ''}> 能看图（批改必须）</label></div>
       <div><label class="small"><input type="checkbox" name="enabled" ${m.enabled !== false ? 'checked' : ''}> 启用</label></div>
       <div class="full"><label class="f">备注（选填）</label><input type="text" name="note" value="${esc(m.note || '')}" placeholder="如：主力批改模型 / 备用"></div>
