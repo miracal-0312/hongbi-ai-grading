@@ -336,7 +336,7 @@ def user_staff_roles(u: dict) -> list[dict]:
     if u.get("acting_super"):
         return [{"role_type": "principal", "division": "", "grade": "", "subject": ""}]
     rows = db.q(
-        "SELECT id, role_type, division, grade, subject FROM staff_roles WHERE user_id=? AND school_id=? ORDER BY id",
+        "SELECT id, role_type, division, grade, subject, division_id, grade_no FROM staff_roles WHERE user_id=? AND school_id=? ORDER BY id",
         u["id"], u["school_id"],
     )
     if not rows and u.get("role") == "admin":
@@ -350,6 +350,9 @@ def staff_capabilities(u: dict) -> dict:
     is_principal = bool(u.get("acting_super")) or any(r["role_type"] == "principal" for r in roles)
     manage_divisions = {r["division"] for r in roles if r["role_type"] == "division_head" and r.get("division")}
     grade_scopes = [(r.get("division") or "", r.get("grade") or "") for r in roles if r["role_type"] == "grade_head" and r.get("grade")]
+    # v1.1 T5：按学部编号 + 数字年级匹配班级（旧数据没有编号时退回文字匹配）
+    grade_scope_ids = [(r.get("division_id") or 0, r.get("grade_no") or 0, r.get("division") or "", r.get("grade") or "")
+                       for r in roles if r["role_type"] == "grade_head" and (r.get("grade") or r.get("grade_no"))]
     subject_lead_scopes = [
         (r.get("division") or "", r.get("grade") or "", r.get("subject") or "")
         for r in roles if r["role_type"] == "subject_lead" and r.get("subject")
@@ -370,12 +373,56 @@ def staff_capabilities(u: dict) -> dict:
         "is_principal": is_principal,
         "manage_divisions": manage_divisions,
         "grade_scopes": grade_scopes,
+        "grade_scope_ids": grade_scope_ids,
         "subject_lead_scopes": subject_lead_scopes,
         "has_school_panel": bool(admin_level),
         "can_manage_school": is_principal,
         "can_manage_classes": is_principal or bool(manage_divisions),
         "can_teach": can_teach,
     }
+
+
+def _in_grade_scope(c: dict, scope: tuple) -> bool:
+    """班级是否在某个年级范围内：(division_id, grade_no, 学部文字, 年级文字)。"""
+    did, gno, sdiv, sgr = scope
+    if gno and c.get("grade_no"):
+        return c["grade_no"] == gno and (not did or not c.get("division_id") or c["division_id"] == did)
+    return _match_div_grade(c.get("division") or "", c.get("grade") or "", sdiv, sgr)
+
+
+def _active_classes(school_id: int) -> list[dict]:
+    return db.q("SELECT id, division, grade, division_id, grade_no FROM classes WHERE school_id=? AND COALESCE(archived,0)=0", school_id)
+
+
+def grade_head_class_ids(u: dict) -> list[int]:
+    """年级负责人负责的在读班级。"""
+    cap = staff_capabilities(u)
+    if not cap["grade_scope_ids"]:
+        return []
+    return sorted({c["id"] for c in _active_classes(u["school_id"]) if any(_in_grade_scope(c, sc) for sc in cap["grade_scope_ids"])})
+
+
+def teacher_grade_class_ids(u: dict) -> list[int]:
+    """v1.1 T5 “负责年级”：老师任教的任一在读班级所在年级的全部在读班级（全科只读），以及任教班级本身。"""
+    if u.get("acting_super") or not u.get("school_id"):
+        return []
+    taught = db.q("""SELECT c.id, c.division_id, c.grade_no FROM class_teachers ct JOIN classes c ON c.id=ct.class_id
+                     WHERE ct.user_id=? AND c.school_id=?""", u["id"], u["school_id"])
+    out = {r["id"] for r in taught}
+    keys = {(r["division_id"], r["grade_no"]) for r in taught if r["grade_no"]}
+    if keys:
+        for c in _active_classes(u["school_id"]):
+            if c["grade_no"] and (c["division_id"], c["grade_no"]) in keys:
+                out.add(c["id"])
+    return sorted(out)
+
+
+def student_manage_class_ids(u: dict) -> list[int] | None:
+    """可以修改学生信息的班级：校长 None（全校）；学部负责人本学部；年级负责人本年级（v1.1 T5）。班主任走班级页接口。"""
+    m = admin_manage_class_ids(u)
+    if m is None:
+        return None
+    return sorted(set(m) | set(grade_head_class_ids(u)))
 
 
 def _match_div_grade(c_div: str, c_grade: str, s_div: str, s_grade: str) -> bool:
@@ -395,7 +442,10 @@ def admin_manage_class_ids(u: dict) -> list[int] | None:
         return []
     divs = sorted(cap["manage_divisions"])
     marks = ",".join("?" * len(divs))
-    return [r["id"] for r in db.q(f"SELECT id FROM classes WHERE school_id=? AND division IN ({marks})", u["school_id"], *divs)]
+    ids = [r["id"] for r in db.q(f"SELECT id FROM school_divisions WHERE school_id=? AND name IN ({marks})", u["school_id"], *divs)]
+    cond = f"division_id IN ({','.join('?' * len(ids))})" if ids else "0"
+    return [r["id"] for r in db.q(f"SELECT id FROM classes WHERE school_id=? AND ({cond} OR (division_id IS NULL AND division IN ({marks})))",
+                                  u["school_id"], *ids, *divs)]
 
 
 def admin_view_class_ids(u: dict) -> list[int] | None:
@@ -403,17 +453,10 @@ def admin_view_class_ids(u: dict) -> list[int] | None:
     cap = staff_capabilities(u)
     if cap["is_principal"]:
         return None
-    if not cap["manage_divisions"] and not cap["grade_scopes"]:
+    if not cap["manage_divisions"] and not cap["grade_scope_ids"]:
         return []
-    rows = db.q("SELECT id, division, grade FROM classes WHERE school_id=?", u["school_id"])
-    out = []
-    for c in rows:
-        div, gr = c.get("division") or "", c.get("grade") or ""
-        if div and div in cap["manage_divisions"]:
-            out.append(c["id"])
-        elif any(_match_div_grade(div, gr, sd, sg) for sd, sg in cap["grade_scopes"]):
-            out.append(c["id"])
-    return sorted(set(out))
+    out = set(admin_manage_class_ids(u) or []) | set(grade_head_class_ids(u))
+    return sorted(out)
 
 
 def subject_lead_class_ids(u: dict, subject: str | None = None) -> list[int]:
@@ -421,13 +464,17 @@ def subject_lead_class_ids(u: dict, subject: str | None = None) -> list[int]:
     cap = staff_capabilities(u)
     if not cap["subject_lead_scopes"]:
         return []
-    rows = db.q("SELECT id, division, grade FROM classes WHERE school_id=?", u["school_id"])
+    rows = _active_classes(u["school_id"])
+    sl = [(r.get("division_id") or 0, r.get("grade_no") or 0, r.get("division") or "", r.get("grade") or "", r.get("subject") or "")
+          for r in cap["roles"] if r["role_type"] == "subject_lead" and r.get("subject")]
     out = []
     subj = (subject or "").strip()
     for c in rows:
-        div, gr = c.get("division") or "", c.get("grade") or ""
-        for sd, sg, ss in cap["subject_lead_scopes"]:
-            if not _match_div_grade(div, gr, sd, sg):
+        for did, gno, sd, sg, ss in sl:
+            if not gno and not sg:      # 只指定了学部
+                if not (c.get("division_id") == did if did and c.get("division_id") else (c.get("division") or "") == sd):
+                    continue
+            elif not _in_grade_scope(c, (did, gno, sd, sg)):
                 continue
             if not subj or subj in parse_subjects(ss):
                 out.append(c["id"])
@@ -444,14 +491,17 @@ def school_panel_class_ids(u: dict) -> list[int] | None:
 
 
 def is_class_manager(u: dict, class_id: int) -> bool:
-    """是否有权管理该班学生名单与家长绑定码：校长、该班所在学部负责人、或该班班主任。"""
-    c = db.one("SELECT school_id, division FROM classes WHERE id=?", class_id)
+    """是否有权管理该班学生名单与家长绑定码：校长、该班所在学部负责人、该班所在年级负责人（v1.1 T5）、或该班班主任。"""
+    c = db.one("SELECT school_id, division, grade, division_id, grade_no, archived FROM classes WHERE id=?", class_id)
     if not c or c["school_id"] != u.get("school_id"):
         return False
     cap = staff_capabilities(u)
     if cap["is_principal"]:
         return True
-    if c.get("division") and c["division"] in cap["manage_divisions"]:
+    m = admin_manage_class_ids(u)
+    if m and class_id in m:
+        return True
+    if cap["grade_scope_ids"] and not c.get("archived") and any(_in_grade_scope(c, sc) for sc in cap["grade_scope_ids"]):
         return True
     if not u.get("acting_super") and db.one("SELECT 1 AS x FROM class_teachers WHERE class_id=? AND user_id=? AND is_head=1", class_id, u["id"]):
         return True
@@ -485,14 +535,9 @@ def exam_visible_class_ids(u: dict, e: dict) -> list[int] | None:
     # 2. 备课组长：管辖学部/年级内对应学科可见
     if e_subj and cap["subject_lead_scopes"]:
         allowed.update(e_cids & set(subject_lead_class_ids(u, e_subj)))
-    # 3. 教学身份：班主任全科可见 / 科任本学科可见 / 受邀协同阅卷教师可见所分配班级
+    # 3. 教学身份（v1.1 T5）：负责年级内的全部班级、全部学科只读可见；受邀协同阅卷教师可见所分配班级
     if not u.get("acting_super"):
-        for r in teacher_classes(u["id"]):
-            cid = r["class_id"]
-            if cid not in e_cids:
-                continue
-            if r.get("is_head") or (e_subj and e_subj in parse_subjects(r.get("subject"))):
-                allowed.add(cid)
+        allowed.update(e_cids & set(teacher_grade_class_ids(u)))
         # 受邀协同阅卷：盲评考试不因协批身份获得查看学生身份的权限，只能通过“按题复核”匿名批改（H2）
         if campus.is_exam_grader(u, e) and not e.get("blind_review"):
             _, g_cids = campus.grader_filter(u, e)
@@ -556,6 +601,9 @@ def student_profile_scope(u: dict, st: dict) -> dict:
     ct = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", cid, u["id"]) if not u.get("acting_super") else None
     if ct and ct.get("is_head"):
         return {"published_only": False, "subjects": None, "owner_id": None, "is_head": True, "scope_label": "班主任视角 · 全科数据"}
+    if cid and cid in teacher_grade_class_ids(u):      # v1.1 T5：负责年级内全科只读
+        return {"published_only": False, "subjects": None, "owner_id": None, "is_head": False,
+                "scope_label": ("任课老师视角" if ct else "同年级老师视角") + " · 全科数据（只读）"}
     subjs: set[str] = set()
     if ct:
         subjs.update(parse_subjects(ct.get("subject")))
@@ -601,11 +649,11 @@ def check_class(u: dict, class_id: int, manage: bool = False) -> dict:
     if manage:
         if is_class_manager(u, class_id):
             return c
-        raise PermissionError("只有校长、本学部负责人或本班班主任可以管理该班级名单和绑定码")
+        raise PermissionError("只有校长、本学部负责人、本年级负责人或本班班主任可以管理该班级名单和绑定码")
     p_cids = school_panel_class_ids(u)
     if p_cids is None or class_id in p_cids:
         return c
-    if not u.get("acting_super") and class_id in teacher_class_ids(u["id"]):
+    if class_id in teacher_grade_class_ids(u):          # 负责年级内的班级（只读）
         return c
     raise PermissionError("没有权限访问这个班级")
 
@@ -632,7 +680,7 @@ def check_student(u: dict, student_id: int) -> dict:
         p_cids = school_panel_class_ids(u)
         if p_cids is None or s["class_id"] in p_cids:
             return s
-        if not u.get("acting_super") and s["class_id"] in teacher_class_ids(u["id"]):
+        if s["class_id"] and s["class_id"] in teacher_grade_class_ids(u):   # 负责年级内的学生（只读）
             return s
     raise PermissionError("没有权限查看这名学生")
 

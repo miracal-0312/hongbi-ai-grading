@@ -40,6 +40,16 @@ async def my_classes(request: Request):
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND COALESCE(s.enroll_status,'active')='active') AS students,
                    (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL AND COALESCE(s.enroll_status,'active')='active') AS registered
                    FROM class_teachers ct JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY ct.is_head DESC, c.grade, c.name""", u["id"])
+    if request.query_params.get("with_grade"):      # v1.1 T5：附上负责年级内的其他班级（只读）
+        mine = {r["id"] for r in rows}
+        peers = [cid for cid in auth.teacher_grade_class_ids(u) if cid not in mine]
+        extra = db.q(f"""SELECT c.*, '' AS subject, 0 AS is_head, 1 AS grade_peer,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND COALESCE(s.enroll_status,'active')='active') AS students,
+                   (SELECT COUNT(*) FROM students s WHERE s.class_id=c.id AND s.user_id IS NOT NULL AND COALESCE(s.enroll_status,'active')='active') AS registered
+                   FROM classes c WHERE c.id IN ({','.join('?' * len(peers)) or 'NULL'}) ORDER BY c.grade_no, c.name""", *peers)
+        for r in extra:
+            r["invite_code"] = ""
+        return ok({"mine": rows, "grade_peers": extra})
     return ok(rows)
 
 
@@ -170,11 +180,14 @@ async def class_detail(request: Request):
                "is_head": bool(ct and ct.get("is_head")), "subject": (ct["subject"] if ct else "")})
 
 
-@auth.require("teacher")
+@auth.require("teacher", "admin")
 async def class_import(request: Request):
+    """班主任、年级负责人（v1.1 T5）等班级管理者导入名单（不跨班转入）。"""
     c = auth.check_class(me(request), pint(request), manage=True)
     b = await body(request)
-    return ok(import_students(c["school_id"], c["id"], b.get("text", "")))
+    r = import_students(c["school_id"], c["id"], b.get("text", ""))
+    sysconf.audit(request, "students_import", c["name"], f'新增 {r["added"]}，更新 {r["updated"]}，冲突 {len(r["conflicts"])}', school_id=c["school_id"])
+    return ok(r)
 
 
 @auth.require("teacher", "admin")

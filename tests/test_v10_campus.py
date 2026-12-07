@@ -252,14 +252,12 @@ def test_v105_group_summary_blind_review_and_grade_audit(srv, env_world):
     assert call(srv, "PATCH", f"/api/exams/{e0}", {"group_id": g_g1}, T)[0] == 400
     assert call(srv, "PATCH", f"/api/exams/{e0}", {"group_id": gid}, T)[0] == 200
 
-    # H1：物理老师（科任）看统考汇总，看不到数学成绩；班主任（数学）能看到
-    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 403
+    # v1.1 T5：物理老师（科任）与班主任同在本年级，统考汇总全科只读可见；仍不能改数学考试
+    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 200
+    assert call(srv, "PATCH", f"/api/exams/{e0}", {"title": "x"}, T2)[0] == 403
     s2 = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, T2)
-    assert s2[0] == 200 and s2[1]["exams"] == [] and s2[1]["students"] == []
-    st_csv, raw = raw_get(srv, f"/api/exam-groups/{gid}/scores.csv", T2)
-    assert st_csv == 200 and len(raw.decode("utf-8-sig").strip().splitlines()) == 1
     s1 = call(srv, "GET", f"/api/exam-groups/{gid}/summary", None, T)[1]
-    assert len(s1["exams"]) == 2 and s1["students"]
+    assert s2[0] == 200 and len(s2[1]["exams"]) == len(s1["exams"]) == 2 and s1["students"]
     full_n = len(s1["students"])
 
     # M1：学生只看到本人一行，排名在全体参考学生中计算（不是永远第 1）
@@ -281,19 +279,25 @@ def test_v105_group_summary_blind_review_and_grade_audit(srv, env_world):
     # L4：学生只看到包含本班考试的统考批次
     assert {g["id"] for g in call(srv, "GET", "/api/exam-groups", None, ST)[1]} == {gid}
 
-    # H2：盲评时协批老师在按题复核里匿名，且不能通过答卷列表、答卷详情、整页图片看到姓名；切题小图可以看
+    # H2（v1.1 T5 后）：盲评只保证“阅卷界面不显示姓名”。同年级老师（T2）本来就能在其他页面看到学生身份；
+    # 不在本年级任教的协批老师（FAR）仍然不能通过答卷列表、答卷详情、整页图片看到姓名，切题小图可以看
+    far_id = call(srv, "POST", "/api/school/teachers", {"login": "v105_far", "password": "123456", "name": "外年级老师"}, A)[1]["id"]
+    FAR = call(srv, "POST", "/api/auth/login", {"login": "v105_far", "password": "123456"})[1]["token"]
     assert call(srv, "PUT", f"/api/exams/{e0}/graders", {"blind_review": True,
-                "graders": [{"user_id": t2_id, "scope_type": "questions", "scope_values": ["1"]}]}, T)[0] == 200
-    bq = call(srv, "GET", f"/api/exams/{e0}/by-question?qno=1", None, T2)[1]
-    assert bq["blind"] and bq["items"] and all("匿名答卷" in it["student_label"] for it in bq["items"])
+                "graders": [{"user_id": t2_id, "scope_type": "questions", "scope_values": ["1"]},
+                            {"user_id": far_id, "scope_type": "questions", "scope_values": ["1"]}]}, T)[0] == 200
+    for tok in (T2, FAR):
+        bq = call(srv, "GET", f"/api/exams/{e0}/by-question?qno=1", None, tok)[1]
+        assert bq["blind"] and bq["items"] and all("匿名答卷" in it["student_label"] for it in bq["items"])
     it = bq["items"][0]
-    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 403
-    assert call(srv, "GET", f"/api/submissions/{it['submission_id']}", None, T2)[0] == 403
-    assert call(srv, "GET", f"/api/exams/{e0}/roster", None, T2)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, FAR)[0] == 403
+    assert call(srv, "GET", f"/api/submissions/{it['submission_id']}", None, FAR)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{e0}/roster", None, FAR)[0] == 403
     assert it["crop"], "演示答卷应有切题小图"
-    assert raw_get(srv, "/" + it["crop"], T2)[0] == 200
+    assert raw_get(srv, "/" + it["crop"], FAR)[0] == 200
     page = call(srv, "GET", f"/api/submissions/{it['submission_id']}", None, T)[1]["submission"]["pages"][0]["image"]
-    assert raw_get(srv, "/" + page, T2)[0] == 403
+    assert raw_get(srv, "/" + page, FAR)[0] == 403
 
     # H3：已发布的成绩协批老师不能改；出卷人改已发布成绩写入操作日志并通知学生和家长
     assert it["published"]

@@ -297,23 +297,16 @@ def student_view(st: dict, can_see: bool) -> dict:
 
 
 def can_see_sensitive(u: dict, class_id: int | None) -> bool:
-    """敏感字段（证件号后 4 位、完整号码）：班主任及以上——校长、本学部负责人、本年级负责人、本班班主任。
+    """敏感字段（证件号、家长手机号、绑定码、激活码）：班主任及以上——校长、本学部负责人、本年级负责人、本班班主任。
 
-    平台管理员代管学校时不能查看（v1.1 角色权限 R1：平台代管默认不接触学生敏感信息）。
+    平台管理员代管学校时不能查看证件号（v1.1 角色权限 R1：平台代管默认不接触学生敏感信息）。
     """
     from . import auth
     if u.get("acting_super") or u.get("role") not in ("admin", "teacher"):
         return False
     if not class_id:
         return auth.staff_capabilities(u)["is_principal"]
-    if auth.is_class_manager(u, class_id):
-        return True
-    c = db.one("SELECT school_id, division, grade FROM classes WHERE id=?", class_id)
-    if not c or c["school_id"] != u.get("school_id"):
-        return False
-    return bool(db.one("""SELECT 1 AS x FROM staff_roles WHERE school_id=? AND user_id=? AND role_type='grade_head'
-                          AND COALESCE(grade,'')=? AND (COALESCE(division,'')='' OR division=?)""",
-                       c["school_id"], u["id"], c["grade"] or "", c["division"] or ""))
+    return auth.is_class_manager(u, class_id)
 
 
 # ---------------------------------------------------------------- 教职工字段

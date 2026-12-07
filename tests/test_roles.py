@@ -95,8 +95,9 @@ def test_admin_reads_but_cannot_create_exams(srv, world):
 
 def test_co_teacher_is_read_only(srv, world):
     eid = world["exams"][0]["id"]
-    # T2（物理科任，非班主任）不可查看同班数学老师的考试
-    assert call(srv, "GET", f"/api/exams/{eid}", None, world["T2"])[0] == 403
+    # v1.1 T5：T2（物理科任，非班主任）可以只读查看同年级的数学考试，但不能修改
+    s, d = call(srv, "GET", f"/api/exams/{eid}", None, world["T2"])
+    assert s == 200 and d["can_edit"] is False
     assert call(srv, "PATCH", f"/api/exams/{eid}", {"title": "x"}, world["T2"])[0] == 403
     assert call(srv, "GET", f"/api/exams/{eid}", None, world["T"])[1]["can_edit"] is True
     # 班主任 T（数学+班主任）查看同班物理老师 T2 创建的考试时为只读（全科可见）
@@ -151,7 +152,10 @@ def test_invite_flows(srv, world):
     assert call(srv, "POST", "/api/teacher/classes/join", {"code": cls["invite_code"], "subject": "化学"}, NT)[0] == 403
     nt_id = call(srv, "GET", "/api/auth/me", None, NT)[1]["id"]
     assert call(srv, "PATCH", f"/api/school/teachers/{nt_id}", {"classes": [{"class_id": cls["id"], "subject": "化学"}]}, A)[0] == 200
-    assert call(srv, "GET", "/api/exams", None, NT)[1] == []               # 化学科任看不到数学考试
+    # v1.1 T5：化学科任可以只读查看本年级的数学考试，但不能编辑
+    nt_exams = call(srv, "GET", "/api/exams", None, NT)[1]
+    assert nt_exams and all(call(srv, "GET", f"/api/exams/{x['id']}", None, NT)[1]["can_edit"] is False for x in nt_exams)
+    assert all(call(srv, "PATCH", f"/api/exams/{x['id']}", {"title": "x"}, NT)[0] == 403 for x in nt_exams)
     assert call(srv, "POST", f"/api/teacher/classes/{cls['id']}/leave", None, NT)[0] == 403
     assert call(srv, "PATCH", f"/api/school/teachers/{nt_id}", {"classes": [{"class_id": cls["id"], "subject": "数学"}]}, A)[0] == 200
     assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 2          # 同科数学老师可只读看到本班数学考试
@@ -602,16 +606,18 @@ def test_teacher_multi_role_head_vs_subject_and_joint_exam(srv, world):
     # 跨班物理联考（T2 出卷，覆盖 c1 + c2）与 c2 单独物理考试
     pe_joint = call(srv, "POST", "/api/exams", {"title": "物理联考", "subject": "物理", "kind": "A", "class_ids": [c1, c2]}, T2)[1]["id"]
     pe_c2 = call(srv, "POST", "/api/exams", {"title": "二班物理", "subject": "物理", "kind": "A", "class_ids": [c2]}, T2)[1]["id"]
-    # T1 在 c2 只是数学科任：看不到 c2 物理考试；但在 c1 是班主任：能看到物理联考，且花名册/覆盖范围仅限 c1
-    assert call(srv, "GET", f"/api/exams/{pe_c2}", None, T1)[0] == 403
+    # v1.1 T5：T1 在 c2 是数学科任，c2 在他的负责年级内：c2 物理考试、物理联考都能只读查看（全科），但不能改
+    d_c2 = call(srv, "GET", f"/api/exams/{pe_c2}", None, T1)
+    assert d_c2[0] == 200 and d_c2[1]["can_edit"] is False
+    assert call(srv, "PATCH", f"/api/exams/{pe_c2}", {"title": "x"}, T1)[0] == 403
     assert call(srv, "GET", f"/api/exams/{pe_joint}", None, T1)[0] == 200
     roster = call(srv, "GET", f"/api/exams/{pe_joint}/roster", None, T1)[1]
-    assert {r["student_no"] for r in roster} == {"205101"}
-    # 学生学情档案范围：T1 看 c1 学生为全科（scope_subjects=None），看 c2 学生仅数学
+    assert {r["student_no"] for r in roster} >= {"205101"}
+    # 学生学情档案范围：T1 看 c1 学生（班主任）、c2 学生（同年级）都是全科；只有班主任视角可管理
     p1 = call(srv, "GET", f"/api/students/{st1['id']}/profile", None, T1)[1]
     p2 = call(srv, "GET", f"/api/students/{st2['id']}/profile", None, T1)[1]
     assert p1["is_head"] is True and p1["scope_subjects"] is None
-    assert p2["is_head"] is False and p2["scope_subjects"] == ["数学"]
+    assert p2["is_head"] is False and p2["scope_subjects"] is None and "只读" in p2["scope_label"]
     # 同班同科老师可读：新增 c2 另一位数学老师 T3，可读 T1 在 c2 出的数学考试；空学科老师 T4 不可读
     me_c2 = call(srv, "POST", "/api/exams", {"title": "二班数学", "subject": "数学", "kind": "A", "class_ids": [c2]}, T1)[1]["id"]
     call(srv, "POST", "/api/school/teachers", {
@@ -624,9 +630,11 @@ def test_teacher_multi_role_head_vs_subject_and_joint_exam(srv, world):
     }, A)
     T3 = call(srv, "POST", "/api/auth/login", {"login": "t_math_co", "password": "123456"})[1]["token"]
     T4 = call(srv, "POST", "/api/auth/login", {"login": "t_nosubj", "password": "123456"})[1]["token"]
+    # v1.1 T5：在 c2 任教的老师（不论学科，没填学科也一样）都能只读查看 c2 的全部考试
     assert call(srv, "GET", f"/api/exams/{me_c2}", None, T3)[0] == 200
-    assert call(srv, "GET", f"/api/exams/{pe_c2}", None, T3)[0] == 403
-    assert call(srv, "GET", f"/api/exams/{me_c2}", None, T4)[0] == 403
+    assert call(srv, "GET", f"/api/exams/{pe_c2}", None, T3)[0] == 200
+    assert call(srv, "GET", f"/api/exams/{me_c2}", None, T4)[0] == 200
+    assert call(srv, "PATCH", f"/api/exams/{me_c2}", {"title": "x"}, T4)[0] == 403
 
 
 def test_exam_stats_per_class(srv, world):
@@ -714,16 +722,17 @@ def test_v07_school_hierarchy_and_division_grade_subject_lead(srv, world):
     div_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, DIV)[1]
     assert {r["student_no"] for r in div_roster} == {"207301", "207201"}
 
-    # 4. 验证高三年级负责人（grade_head：只读）
+    # 4. 验证高三年级负责人（v1.1 T5：班级、职务只读；可以修改本年级学生，能看本年级敏感字段）
     ov_gr = call(srv, "GET", "/api/school/overview", None, GR)[1]
     assert ov_gr["can_manage_classes"] is False and ov_gr["school"]["teacher_code"] == ""
     gr_classes = call(srv, "GET", "/api/school/classes", None, GR)[1]
     assert all(c["grade"] == "高三" and c["invite_code"] == "" for c in gr_classes)
     gr_students = call(srv, "GET", "/api/school/students", None, GR)[1]["rows"]
-    assert all(s_["bind_code"] == "" for s_ in gr_students)
-    # 写操作与日志/模型用量一律 403
+    assert gr_students and all(s_["bind_code"] for s_ in gr_students)
+    # 班级、职务、日志、模型用量的写操作一律 403；本年级新增学生可以，其他年级不行
     assert call(srv, "POST", "/api/school/classes", {"name": "年级长违规建班", "grade": "高三"}, GR)[0] == 403
-    assert call(srv, "POST", "/api/school/students", {"student_no": "207999", "name": "x", "class_id": c_g3["id"]}, GR)[0] == 403
+    assert call(srv, "POST", "/api/school/students", {"student_no": "207999", "name": "x", "class_id": c_g3["id"]}, GR)[0] == 200
+    assert call(srv, "POST", "/api/school/students", {"student_no": "207998", "name": "x", "class_id": c_g2["id"]}, GR)[0] == 403
     assert call(srv, "PUT", f"/api/school/staff/{sl_uid}/roles", {"roles": []}, GR)[0] == 403
     assert call(srv, "GET", "/api/school/audit", None, GR)[0] == 403
     assert call(srv, "GET", "/api/models/usage", None, GR)[0] == 403
@@ -733,7 +742,7 @@ def test_v07_school_hierarchy_and_division_grade_subject_lead(srv, world):
     assert call(srv, "GET", f"/api/exams/{ex_g2_math}", None, GR)[0] == 403
     assert call(srv, "GET", f"/api/exams/{ex_j2_math}", None, GR)[0] == 403
     gr_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, GR)[1]
-    assert {r["student_no"] for r in gr_roster} == {"207301"}
+    assert {r["student_no"] for r in gr_roster} == {"207301", "207999"}   # 207999 是上面年级负责人新增的高三学生
     p_gr = call(srv, "GET", f"/api/students/{st_g3['id']}/profile", None, GR)[1]
     assert p_gr["scope_subjects"] is None and "年级" in p_gr["scope_label"]
 
@@ -742,7 +751,7 @@ def test_v07_school_hierarchy_and_division_grade_subject_lead(srv, world):
     assert call(srv, "GET", f"/api/exams/{ex_g3_phys}", None, SL)[0] == 403
     assert call(srv, "GET", f"/api/exams/{ex_g2_math}", None, SL)[0] == 403
     sl_roster = call(srv, "GET", f"/api/exams/{ex_joint}/roster", None, SL)[1]
-    assert {r["student_no"] for r in sl_roster} == {"207301"}
+    assert {r["student_no"] for r in sl_roster} == {"207301", "207999"}
     p_sl = call(srv, "GET", f"/api/students/{st_g3['id']}/profile", None, SL)[1]
     assert p_sl["scope_subjects"] == ["数学"]
     assert call(srv, "POST", "/api/school/classes", {"name": "组长违规建班", "grade": "高三"}, SL)[0] == 403
@@ -785,11 +794,12 @@ def test_v07_leader_concurrent_teaching_and_principal_guard(srv, world):
     assert s == 200
     assert call(srv, "GET", f"/api/exams/{my_ex['id']}", None, COMBO)[1]["can_edit"] is True
     assert call(srv, "PATCH", f"/api/exams/{my_ex['id']}", {"title": "兼任高二数学考（改）"}, COMBO)[0] == 200
-    # 看不到高二物理考试（既不在高三管理范围，也不在高二数学任教范围）
-    assert call(srv, "GET", f"/api/exams/{ex_g2_phys}", None, COMBO)[0] == 403
-    # 看高二学生档案仅限数学学科
+    # v1.1 T5：在高二任教数学，高二是他的负责年级：高二物理考试只读可见、不能改；高二学生档案全科只读
+    s, d = call(srv, "GET", f"/api/exams/{ex_g2_phys}", None, COMBO)
+    assert s == 200 and d["can_edit"] is False
+    assert call(srv, "PATCH", f"/api/exams/{ex_g2_phys}", {"title": "x"}, COMBO)[0] == 403
     p_g2 = call(srv, "GET", f"/api/students/{st_g2['id']}/profile", None, COMBO)[1]
-    assert p_g2["scope_subjects"] == ["数学"]
+    assert p_g2["scope_subjects"] is None and "只读" in p_g2["scope_label"]
     assert call(srv, "DELETE", f"/api/exams/{my_ex['id']}", None, COMBO)[0] == 200
 
     # 3. 校长本人开启兼任教师权限（can_teach=True）后也可直接建卷批改；关闭后恢复只读
@@ -853,7 +863,7 @@ def test_v08_security_file_auth_query_token_and_reg_guards(srv, world):
     assert _raw_get(srv, img_mine, ST)[0] == 200                                        # 本人已发布可读
     assert _raw_get(srv, img_mine, None, {"Cookie": f"hb_token={ST}"})[0] == 200        # 浏览器 Cookie 可读
     assert _raw_get(srv, img_other, ST)[0] == 403                                       # 他人答卷图片拒绝
-    assert _raw_get(srv, img_mine, T2)[0] == 403                                        # 非本学科科任老师拒绝
+    assert _raw_get(srv, img_mine, T2)[0] == 200                                        # v1.1 T5：同年级其他学科老师只读可看
     assert _raw_get(srv, img_mine, T)[0] == 200                                         # 出卷/班主任可读
     assert _raw_get(srv, img_mine, P)[0] == 200                                         # 已绑定家长可读
 
@@ -1383,8 +1393,11 @@ def test_v103_cross_class_exam_split_by_post(srv, world):
     # 孟老师接 2 班数学，孔老师调离 2 班
     call(srv, "PATCH", f"/api/school/teachers/{y}", {"classes": [{"class_id": c2, "subject": "数学"}]}, A)
     call(srv, "PATCH", f"/api/school/teachers/{x}", {"classes": [{"class_id": c1, "subject": "数学"}]}, A)
-    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, X)[1]} == {"288801"}
-    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, Y)[1]} == {"288802"}
+    # v1.1 T5：两个班同属高一，孔老师仍在高一任教，所以 2 班学生仍只读可见；但 2 班的答卷交给孟老师，孔老师不能再改
+    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, X)[1]} == {"288801", "288802"}
+    assert {r["student_no"] for r in call(srv, "GET", f"/api/exams/{eid}/roster", None, Y)[1]} == {"288801", "288802"}
+    from app import auth as _auth
+    assert _auth.owner_excluded_ids({"owner_exclude": call(srv, "GET", f"/api/exams/{eid}", None, X)[1]["owner_exclude"]}) == {c2}
     g = call(srv, "GET", f"/api/exams/{eid}/graders", None, X)[1]["graders"]
     assert any(r["user_id"] == y and r["scope_type"] == "classes" and r["scope_values"] == [c2] for r in g)
 

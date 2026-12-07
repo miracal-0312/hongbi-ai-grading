@@ -55,12 +55,30 @@ def _own_class(request: Request, class_id, manage: bool = False) -> dict:
     return c
 
 
+def _require_student_manage(request: Request) -> dict:
+    """修改学生信息：校长、学部负责人、年级负责人（v1.1 T5：年级主任可以修改本年级学生）。"""
+    cap = _cap(request)
+    if not (cap["can_manage_classes"] or cap["grade_scope_ids"]):
+        raise PermissionError("备课组长仅支持查看数据，不可修改学生信息")
+    return cap
+
+
+def _own_class_for_students(request: Request, class_id) -> dict:
+    c = db.one("SELECT * FROM classes WHERE id=? AND school_id=?", int(class_id or 0), _sid(request))
+    if not c:
+        raise LookupError("班级不存在")
+    allowed = auth.student_manage_class_ids(me(request))
+    if allowed is not None and c["id"] not in allowed:
+        raise PermissionError("只能操作自己负责的学部 / 年级的班级")
+    return c
+
+
 def _own_student(request: Request, student_id, manage: bool = False) -> dict:
     u = me(request)
     st = db.one("SELECT * FROM students WHERE id=? AND school_id=?", int(student_id or 0), _sid(request))
     if not st:
         raise LookupError("学生不存在")
-    allowed = auth.admin_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
+    allowed = auth.student_manage_class_ids(u) if manage else auth.school_panel_class_ids(u)
     if allowed is not None and st["class_id"] not in allowed:
         raise PermissionError("没有权限操作或查看其他学部/年级的学生")
     return st
@@ -811,15 +829,15 @@ async def class_students_list(request: Request):
         plist = db.q("""SELECT u.id, u.name, u.phone, p.relation, p.is_primary, p.bind_method FROM parent_links p JOIN users u ON u.id=p.parent_id
                         WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"])
         for p in plist:
-            p["phone"] = _mask_phone(p.get("phone"))
+            p["phone"] = _mask_phone(p.get("phone")) if see else ""
         r["parent_list"] = plist
     return ok(rows)
 
 
 @auth.require("admin")
 async def class_students_import(request: Request):
-    cap = _require_manage(request)
-    c = _own_class(request, pint(request), manage=True)
+    cap = _require_student_manage(request)
+    c = _own_class_for_students(request, pint(request))
     b = await body(request)
     # 学部负责人仅允许在自己负责的学部内转班，不能跨学部抢学生
     move = bool(b.get("move")) and cap["is_principal"]
@@ -872,25 +890,27 @@ async def students_list(request: Request):
                    WHERE {where} ORDER BY c.name IS NULL DESC, c.division, c.grade, c.name, s.student_no LIMIT ? OFFSET ?""",
                 *args, size, (page - 1) * size)
     for r in rows:
-        people.apply_student_view(r, people.can_see_sensitive(u, r["class_id"]))
-        if not cap["can_manage_classes"]:
+        see = people.can_see_sensitive(u, r["class_id"])
+        people.apply_student_view(r, see)
+        if not see:                   # 敏感字段（绑定码、激活码、家长手机号）只给班主任及以上
             r["bind_code"] = ""
+            r["activation_code"] = ""
             r["activation_code"] = ""
         plist = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at, p.is_primary, p.bind_method FROM parent_links p
                         JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"])
         for pr in plist:
-            pr["phone"] = _mask_phone(pr.get("phone"))
+            pr["phone"] = _mask_phone(pr.get("phone")) if see else ""
         r["parents"] = plist
     unassigned = db.one("SELECT COUNT(*) AS n FROM students WHERE school_id=? AND class_id IS NULL", sid)["n"] if cap["is_principal"] else 0
     return ok({"rows": rows, "total": total, "page": page, "size": size, "unassigned": unassigned,
-               "can_manage": cap["can_manage_classes"]})
+               "can_manage": cap["can_manage_classes"] or bool(cap["grade_scope_ids"])})
 
 
 @auth.require("admin")
 async def students_create(request: Request):
-    _require_manage(request)
+    _require_student_manage(request)
     b = await body(request)
-    c = _own_class(request, b.get("class_id"), manage=True)
+    c = _own_class_for_students(request, b.get("class_id"))
     no, name = str(b.get("student_no", "")).strip()[:30], str(b.get("name", "")).strip()[:30]
     if not no or not name:
         raise ValueError("请填写学号和姓名")
@@ -908,13 +928,13 @@ async def students_create(request: Request):
 
 @auth.require("admin")
 async def student_patch(request: Request):
-    _require_manage(request)
+    _require_student_manage(request)
     st = _own_student(request, pint(request), manage=True)
     b = await body(request)
     fields, notes = {}, []
     moved_cls = None
     if b.get("class_id"):
-        c = _own_class(request, b["class_id"], manage=True)
+        c = _own_class_for_students(request, b["class_id"])
         if c["id"] != st["class_id"]:
             fields["class_id"] = c["id"]
             moved_cls = c
@@ -972,14 +992,14 @@ async def student_patch(request: Request):
 
 @auth.require("admin")
 async def students_move(request: Request):
-    _require_manage(request)
+    _require_student_manage(request)
     b = await body(request)
-    c = _own_class(request, b.get("class_id"), manage=True)
+    c = _own_class_for_students(request, b.get("class_id"))
     raw_ids = b.get("ids")
     if not isinstance(raw_ids, list) or not raw_ids:
         raise ValueError("请选择学生")
     ids = [int(i) for i in raw_ids][:500]
-    allowed_src = auth.admin_manage_class_ids(me(request))
+    allowed_src = auth.student_manage_class_ids(me(request))
     n = 0
     with db.tx():
         for i in ids:
@@ -1011,7 +1031,7 @@ async def student_delete(request: Request):
 
 @auth.require("admin")
 async def unlink_parent(request: Request):
-    _require_manage(request)
+    _require_student_manage(request)
     b = await body(request)
     st = _own_student(request, b.get("student_id"), manage=True)
     parent = db.one("SELECT name FROM users WHERE id=?", int(b.get("parent_id", 0))) or {"name": "?"}
@@ -1082,7 +1102,7 @@ async def students_csv(request: Request):
 @auth.require("admin")
 async def parent_set_primary(request: Request):
     """设置学生的主联系人（重要通知优先发给他）。"""
-    _require_manage(request)
+    _require_student_manage(request)
     b = await body(request)
     st = _own_student(request, b.get("student_id"), manage=True)
     pid = int(b.get("parent_id") or 0)

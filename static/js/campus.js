@@ -298,7 +298,7 @@ async function openGradersModal(e, qs) {
   const g = await api(`/api/exams/${e.id}/graders`);
   const list = (g.graders || []).map(x => ({ user_id: x.user_id, scope_type: x.scope_type, scope_values: (x.scope_values || []).join(',') }));
   const m = modal(`<h2>协同阅卷与匿名盲评设置</h2>
-    <label class="small"><input type="checkbox" name="blind_review" ${g.blind_review ? 'checked' : ''}> 开启匿名盲评（按题复核时隐藏学生姓名与学号）</label>
+    <label class="small"><input type="checkbox" name="blind_review" ${g.blind_review ? 'checked' : ''}> 开启匿名盲评（按题复核时隐藏学生姓名与学号，减少打分时受学生身份影响；不是保密措施，同年级老师在其他页面仍能看到学生）</label>
     <p class="small muted" style="margin:0">可分配本校同科教师按题号或全卷协助复核；题号用英文逗号分隔（如 <code>8,9</code>）。</p>
     <div id="grows" style="display:flex;flex-direction:column;gap:8px"></div>
     <div><button type="button" class="btn ghost sm" id="addg">＋ 添加协批教师</button></div>`,

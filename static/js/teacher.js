@@ -143,7 +143,7 @@ async function editExamModal() {
     <div><label class="f">学科</label>${subjectSelect('subject', e.subject)}</div>
     ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${e.term_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
     ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
-    <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评</label>
+    <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评<span class="muted">（阅卷界面不显示姓名，减少打分时受学生身份影响；同年级老师在其他页面仍能看到学生）</span></label>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
     <div class="small muted" style="margin-top:4px">去掉某个班级后，该班学生的答卷仍然保留，但不再计入名单对照。</div></div>`,
     async (d, form) => {
@@ -592,14 +592,18 @@ async function renderReview(sid, opt = {}) {
 
 /* ---------------------------------------------------------------- 我的班级（教师） */
 async function renderMyClasses() {
-  const list = await api('/api/teacher/classes');
+  const d = await api('/api/teacher/classes?with_grade=1'), list = d.mine, peers = d.grade_peers || [];
   main.innerHTML = `<div class="head"><h1>我的班级</h1><span class="small muted">任教班级和班主任由学校管理员（校长或学部负责人）安排</span></div>
     ${list.length ? `<div class="examcards">${list.map(c => `<a class="examcard" href="#/class/${c.id}">
       <div class="row"><span class="pill">${esc(c.grade || '')}</span>${c.is_head ? '<span class="pill red">班主任</span>' : '<span class="pill">科任老师</span>'}${c.subject ? `<span class="pill ink">${esc(c.subject)}</span>` : ''}</div>
       <h3>${esc(c.name)}</h3>
       <div class="stats4" style="grid-template-columns:repeat(2,1fr)"><div><b>${c.students}</b><span>学生</span></div><div><b>${c.registered}</b><span>已注册账号</span></div></div>
-      <div class="small muted">${c.is_head ? `班主任 · 可查看全科数据、管理名单与绑定码 · 班级码 <span class="code sm">${esc(c.invite_code)}</span>` : `科任老师 · 可查看本学科成绩与学生名单`}</div></a>`).join('')}</div>`
-      : `<div class="card empty"><b>还没有任教班级</b>请联系学校管理员（校长或学部负责人）为你分配任教班级和学科。</div>`}`;
+      <div class="small muted">${c.is_head ? `班主任 · 可查看全科数据、管理名单与绑定码 · 班级码 <span class="code sm">${esc(c.invite_code)}</span>` : `科任老师 · 可只读查看全科成绩与学生名单`}</div></a>`).join('')}</div>`
+      : `<div class="card empty"><b>还没有任教班级</b>请联系学校管理员（校长或学部负责人）为你分配任教班级和学科。</div>`}
+    ${peers.length ? `<h2 style="font-size:18px;margin:22px 0 10px">同年级其他班级 <span class="small muted" style="font-weight:400">只读：可以查看这些班级的全科成绩和学生档案，不能修改</span></h2>
+      <div class="examcards">${peers.map(c => `<a class="examcard" href="#/class/${c.id}" style="opacity:.92">
+        <div class="row"><span class="pill">${esc(c.grade || '')}</span><span class="pill">只读</span></div><h3>${esc(c.name)}</h3>
+        <div class="stats4" style="grid-template-columns:repeat(2,1fr)"><div><b>${c.students}</b><span>学生</span></div><div><b>${c.registered}</b><span>已注册账号</span></div></div></a>`).join('')}</div>` : ''}`;
 }
 
 const ENROLL_TXT = { active: '在读', withdrawn: '退学', graduated: '毕业' };
@@ -640,7 +644,7 @@ async function renderClass(id, refresh) {
       <h3 style="font-size:16px;margin:18px 0 6px">家长怎么绑定</h3>
       <p class="small muted" style="margin:0">把表格里的“家长绑定码”发给对应的家长。家长注册后输入绑定码，就能看到孩子的成绩。每个学生一个码，家长看不到其他学生。<b>绑定码用过一次就会自动更换</b>，第二位家长需要用新码。点“家长”列的数字可以查看已绑定的家长，发现不认识的人可以直接解除绑定。</p>`
       : `<h3 style="font-size:16px;margin-bottom:6px">只读视图</h3>
-      <p class="small muted" style="margin:0">你当前对本班为只读权限，可以查看学生名单与对应学科/年级学情档案。<br><br>学生名单维护与家长绑定码由本班<b>班主任</b>、<b>学部负责人</b>和<b>校长</b>管理。</p>`}</div></div>`;
+      <p class="small muted" style="margin:0">你当前对本班为只读权限：本班在你的负责年级内，可以查看学生名单和全科学情档案，不能修改。<br><br>学生名单、学籍和家长绑定码由本班<b>班主任</b>、<b>年级负责人</b>、<b>学部负责人</b>和<b>校长</b>管理。</p>`}</div></div>`;
   const doimp = $('#doimp');
   if (doimp) doimp.onclick = guard(async () => {
     const url = CAN_MANAGE_CLASSES() ? `/api/school/classes/${id}/students/import` : `/api/classes/${id}/students/import`;
