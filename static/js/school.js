@@ -208,7 +208,7 @@ async function renderAdminClass(id) {
 }
 
 /* ---------------------------------------------------------------- 学生与家长 */
-let SQ = { q: '', class_id: '', registered: '', status: '', enroll_status: '', page: 1 };
+let SQ = { q: '', class_id: '', registered: '', status: '', enroll_status: '', archived: '', page: 1 };
 async function renderStudents(params) {
   const hashQ = new URLSearchParams(location.hash.split('?')[1] || '');
   if (hashQ.has('class')) { SQ = { ...SQ, class_id: hashQ.get('class'), page: 1 }; history.replaceState(null, '', '#/students'); }
@@ -226,11 +226,12 @@ async function renderStudents(params) {
       <select name="registered"><option value="">注册状态</option><option value="1" ${SQ.registered === '1' ? 'selected' : ''}>已注册</option><option value="0" ${SQ.registered === '0' ? 'selected' : ''}>未注册</option></select>
       <select name="status"><option value="">账号状态</option><option value="disabled" ${SQ.status === 'disabled' ? 'selected' : ''}>已停用</option></select>
       <select name="enroll_status"><option value="">全部学籍</option><option value="active" ${SQ.enroll_status === 'active' ? 'selected' : ''}>在读</option><option value="withdrawn" ${SQ.enroll_status === 'withdrawn' ? 'selected' : ''}>退学</option><option value="graduated" ${SQ.enroll_status === 'graduated' ? 'selected' : ''}>毕业</option></select>
+      <select name="archived"><option value="">未归档</option><option value="1" ${SQ.archived === '1' ? 'selected' : ''}>已归档</option><option value="all" ${SQ.archived === 'all' ? 'selected' : ''}>全部（含归档）</option></select>
       <button class="btn">筛选</button></form>
     <div class="card" style="padding:6px 12px">${d.rows.length ? `${canMgr ? `<div class="row small" style="padding:6px 0;gap:8px"><label><input type="checkbox" id="all"> 全选本页</label>
         <span class="muted" id="selcount">未选择</span><select id="moveto"><option value="">批量转入班级…</option>${clsOpts('')}</select></div>` : ''}
       <table><tr>${canMgr ? '<th></th>' : ''}<th>学号</th><th>姓名</th><th>班级</th><th>证件 / 届别</th><th>学生账号</th><th>家长</th>${canMgr ? '<th>家长绑定码</th>' : ''}<th class="n">答卷</th><th></th></tr>
-      ${d.rows.map(s => `<tr>${canMgr ? `<td><input type="checkbox" data-sel="${s.id}"></td>` : ''}<td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b>${s.enroll_status && s.enroll_status !== 'active' ? ` <span class="pill warn">${esc(ENROLL_LABEL[s.enroll_status] || s.enroll_status)}</span>` : ''}</td>
+      ${d.rows.map(s => `<tr>${canMgr ? `<td><input type="checkbox" data-sel="${s.id}"></td>` : ''}<td>${esc(s.student_no)}</td><td><b>${esc(s.name)}</b>${s.enroll_status && s.enroll_status !== 'active' ? ` <span class="pill warn">${esc(ENROLL_LABEL[s.enroll_status] || s.enroll_status)}</span>` : ''}${s.archived_at ? ' <span class="pill" title="学生不能登录，家长看不到">已归档</span>' : ''}</td>
         <td>${s.class_name ? `${divPill(s.division)}${esc(s.class_name)}` : '<span class="pill warn">未分班</span>'}</td>
         <td class="small">${s.id_masked ? `${esc(s.id_masked)} <a href="javascript:void 0" data-idv="${s.id}" title="查看完整号码（写操作日志）">查看</a>` : (s.has_id_no ? '已登记' : '<span class="muted">未登记</span>')}
           <div class="muted">${s.cohort ? s.cohort + '届' : ''}${s.category && s.category !== 'regular' ? ' · ' + (CATEGORY_TXT[s.category] || '') : ''}${(s.former_nos || []).length ? ` · 曾用学号 ${esc(s.former_nos.join('、'))}` : ''}</div></td>
@@ -297,6 +298,8 @@ async function renderStudents(params) {
           <button type="button" class="btn alt" data-a="st">${s.account_status === 'active' ? '停用学生账号（立即下线，无法登录）' : '启用学生账号'}</button>` : '<div class="small muted">学生还没有注册账号。</div>'}
         <button type="button" class="btn alt" data-a="bind">重置家长绑定码（旧码失效，已绑定的家长不受影响）</button>
         <button type="button" class="btn alt" data-a="hist">查看学籍与班级变更历史</button>
+        ${CAN_MANAGE_CLASSES() ? `<button type="button" class="btn alt" data-a="arc">${s.archived_at ? '取消归档（恢复学生登录和家长查看）' : '归档（学生不能登录，家长看不到，数据保留）'}</button>
+          ${s.archived_at ? '<button type="button" class="btn ghost" data-a="purge" style="color:var(--red)">彻底删除这名学生的全部数据（不可恢复）</button>' : ''}` : ''}
         <a class="btn alt" href="#/student/${s.id}" style="justify-content:center">查看学情档案</a>
         <button type="button" class="btn ghost" data-a="del" style="color:var(--red)">${s.exams ? `删除档案（已有 ${s.exams} 份答卷，不能删除）` : '删除档案（误导入时使用，连同学生账号和家长绑定一起删除）'}</button>
       </div>`, async () => { });
@@ -306,6 +309,16 @@ async function renderStudents(params) {
       if (a === 'pw') { m.remove(); return modal(`<h2>重置 ${esc(s.name)} 的密码</h2><div><label class="f">新密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div>`, async v => { await api(`/api/school/users/${s.user_id}/password`, { method: 'POST', json: v }); toast('已重置，请告知学生'); }); }
       if (a === 'st' && confirm(s.account_status === 'active' ? `停用 ${s.name} 的账号？` : `启用 ${s.name} 的账号？`)) { await api(`/api/school/students/${s.id}`, { method: 'PATCH', json: { account_status: s.account_status === 'active' ? 'disabled' : 'active' } }); m.remove(); toast('已更新'); reload(); }
       if (a === 'bind' && confirm('重置家长绑定码？')) { await api(`/api/school/students/${s.id}`, { method: 'PATCH', json: { reset_bind_code: true } }); m.remove(); toast('已重置'); reload(); }
+      if (a === 'arc') {
+        if (!confirm(s.archived_at ? `取消归档 ${s.name}？` : `归档 ${s.name}？归档后学生账号不能登录，家长看不到这个孩子的数据，数据保留。毕业满一年的学生会自动归档。`)) return;
+        await api(`/api/school/students/${s.id}/archive`, { method: 'POST', json: { archive: !s.archived_at } }); m.remove(); toast('已更新'); return reload();
+      }
+      if (a === 'purge') {
+        m.remove();
+        return modal(`<h2 style="color:var(--red)">彻底删除 ${esc(s.name)} 的全部数据</h2><p class="small">将删除这名学生的全部答卷、批改图片、错题记录、家长绑定和学生账号，<b>无法恢复</b>。建议先让学生或家长下载个人数据包。</p>
+          <label class="f">请输入学生姓名“${esc(s.name)}”确认</label><input name="confirm_name" required>`,
+          async v => { const r = await api(`/api/school/students/${s.id}/purge`, { method: 'POST', json: v }); toast(`已删除（答卷 ${r.submissions} 份）`); reload(); });
+      }
       if (a === 'hist') {
         const h = await api(`/api/school/students/${s.id}/history`);
         m.remove();

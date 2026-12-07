@@ -107,6 +107,8 @@ def login(login_name: str, password: str, remember: bool = False, otp: str | Non
         raise PermissionError("账号已停用，请联系学校管理员")
     if student_withdrawn(u):
         raise PermissionError("学籍状态为退学，学生账号已停用。如有疑问请联系班主任")
+    if student_archived(u):
+        raise PermissionError("学籍已归档，学生账号已停用。如需取回个人数据请联系学校")
     if u["school_id"]:
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
@@ -174,6 +176,13 @@ def student_withdrawn(u: dict) -> bool:
         return False
     st = db.one("SELECT enroll_status FROM students WHERE user_id=?", u["id"])
     return bool(st and st.get("enroll_status") == "withdrawn")
+
+
+def student_archived(u: dict) -> bool:
+    if u.get("role") != "student":
+        return False
+    st = db.one("SELECT archived_at FROM students WHERE user_id=?", u["id"])
+    return bool(st and (st.get("archived_at") or 0))
 
 
 def token_of(request: Request) -> str:
@@ -639,7 +648,9 @@ def student_profile_scope(u: dict, st: dict) -> dict:
 
 
 def child_ids(parent_id: int) -> list[int]:
-    return [r["student_id"] for r in db.q("SELECT student_id FROM parent_links WHERE parent_id=?", parent_id)]
+    """家长绑定的孩子；已归档的学生不再对家长可见（v1.1 T10）。"""
+    return [r["student_id"] for r in db.q("SELECT pl.student_id FROM parent_links pl JOIN students s ON s.id=pl.student_id "
+                                          "WHERE pl.parent_id=? AND COALESCE(s.archived_at,0)=0", parent_id)]
 
 
 def student_id_of(user_id: int) -> int | None:

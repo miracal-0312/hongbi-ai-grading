@@ -881,13 +881,17 @@ async def students_list(request: Request):
     if p.get("enroll_status") in campus.ENROLL_STATUSES:
         conds.append("COALESCE(s.enroll_status,'active')=?")
         args.append(p["enroll_status"])
+    if p.get("archived") == "1":                  # v1.1 T10：已归档的学生单独查看
+        conds.append("COALESCE(s.archived_at,0)>0")
+    elif p.get("archived") != "all":
+        conds.append("COALESCE(s.archived_at,0)=0")
     where = " AND ".join(conds)
     size, page = 50, max(1, int(p.get("page") or 1))
     total = db.one(f"SELECT COUNT(*) AS n FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE {where}", *args)["n"]
     rows = db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name, c.division, c.strict_roster, s.bind_code,
                    CASE WHEN s.user_id IS NULL THEN s.activation_code ELSE '' END AS activation_code, s.user_id,
                    COALESCE(s.enroll_status,'active') AS enroll_status, s.id_type, s.id_no_last4, s.cohort, s.category,
-                   s.entry_year, s.withdrawn_at, s.graduated_at, s.former_nos,
+                   s.entry_year, s.withdrawn_at, s.graduated_at, s.former_nos, COALESCE(s.archived_at,0) AS archived_at,
                    u.login, u.status AS account_status,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=s.user_id) AS last_login,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id) AS exams
@@ -1643,6 +1647,52 @@ async def audit_list(request: Request):
                "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in _PLATFORM_ONLY_AUDIT}})
 
 
+# ---------------------------------------------------------------- 归档与删除（v1.1 T10）
+def _archive_target(request: Request, student_id: int) -> dict:
+    """校长：全校；学部负责人：仅本学部的学生。"""
+    u = me(request)
+    divs = auth.log_division_scope(u)
+    st = db.one("SELECT s.*, c.division_id FROM students s LEFT JOIN classes c ON c.id=s.class_id WHERE s.id=? AND s.school_id=?",
+                int(student_id), _sid(request))
+    if not st:
+        raise LookupError("学生不存在")
+    if divs is not None and st.get("division_id") not in divs:
+        raise PermissionError("只能处理本学部的学生")
+    auth.tag_division(st.get("division_id"))
+    return st
+
+
+@auth.require("admin")
+async def student_archive(request: Request):
+    from .. import archive
+    st = _archive_target(request, pint(request))
+    b = await body(request)
+    if b.get("archive", True):
+        if archive.is_archived(st):
+            raise ValueError("这名学生已经归档")
+        archive.archive_students([st["id"]])
+        sysconf.audit(request, "student_archive", f"{st['name']}（{st['student_no']}）", "手动归档：学生不能登录，家长看不到")
+    else:
+        archive.unarchive(st["id"])
+        sysconf.audit(request, "student_unarchive", f"{st['name']}（{st['student_no']}）", "取消归档")
+    return ok()
+
+
+@auth.require("admin")
+async def student_purge(request: Request):
+    """删除已归档学生的全部数据；须输入学生姓名确认。"""
+    from .. import archive
+    st = _archive_target(request, pint(request))
+    b = await body(request)
+    if not archive.is_archived(st):
+        raise ValueError("只能删除已归档的学生；请先归档")
+    if str(b.get("confirm_name") or "").strip() != st["name"]:
+        raise ValueError("请输入学生姓名确认删除")
+    r = archive.purge_student(st["id"])
+    sysconf.audit(request, "student_purge", f"{st['name']}（{st['student_no']}）", f"删除答卷 {r['submissions']} 份、图片 {r['files']} 个")
+    return ok(r)
+
+
 @auth.require("admin")
 async def scoring_report(request: Request):
     """阅卷改造（v1.1 T9）：升级前 AI 给分的处理统计 + 全校 AI 参考分偏差（按学科、题型）。校长可见。"""
@@ -1680,6 +1730,8 @@ async def scoring_clear_pending(request: Request):
 routes = [
     Route("/api/school/overview", overview),
     Route("/api/school/scoring", scoring_report),
+    Route("/api/school/students/{id:int}/archive", student_archive, methods=["POST"]),
+    Route("/api/school/students/{id:int}/purge", student_purge, methods=["POST"]),
     Route("/api/school/ai-settings", ai_settings, methods=["PUT"]),
     Route("/api/school/scoring/clear-pending", scoring_clear_pending, methods=["POST"]),
     Route("/api/school/org", org_summary),

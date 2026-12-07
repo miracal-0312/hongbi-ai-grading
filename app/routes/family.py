@@ -75,7 +75,7 @@ async def children(request: Request):
                    JOIN students s ON s.id=p.student_id
                    LEFT JOIN classes c ON c.id=s.class_id
                    JOIN schools sc ON sc.id=s.school_id AND sc.status='active'
-                   WHERE p.parent_id=? ORDER BY p.created_at""", me(request)["id"])
+                   WHERE p.parent_id=? AND COALESCE(s.archived_at,0)=0 ORDER BY p.created_at""", me(request)["id"])
     for r in rows:
         last = db.one("""SELECT x.id AS submission_id, x.total, x.max_total, x.created_at, x.parent_ack_at, e.title, e.subject
                          FROM submissions x JOIN exams e ON e.id=x.exam_id
@@ -164,7 +164,62 @@ async def parent_ack_submission(request: Request):
     return ok({"parent_ack_at": now, "parent_ack_by": by, "parent_ack_note": note})
 
 
+# ---------------------------------------------------------------- 个人数据下载包（v1.1 T10）
+def _pack_student(u: dict, b: dict) -> int:
+    if u["role"] == "student":
+        sid = auth.student_id_of(u["id"])
+        if not sid:
+            raise LookupError("没有学生档案")
+        return sid
+    sid = int(b.get("student_id") or 0)
+    if sid not in auth.child_ids(u["id"]):
+        raise PermissionError("只能下载自己孩子的数据")
+    return sid
+
+
+@auth.require("student", "parent")
+async def export_request(request: Request):
+    from .. import archive
+    u = me(request)
+    b = await body(request)
+    sid = _pack_student(u, b)
+    jid = archive.request_pack(u, sid)
+    st = db.one("SELECT name, student_no, school_id FROM students WHERE id=?", sid)
+    sysconf.audit(request, "export_request", f"{st['name']}（{st['student_no']}）", school_id=st["school_id"])
+    return ok({"id": jid})
+
+
+@auth.require("student", "parent")
+async def export_list(request: Request):
+    u = me(request)
+    rows = db.q("SELECT j.id, j.student_id, j.status, j.created_at, j.done_at, j.expires_at, j.size, j.token, j.error, s.name AS student_name "
+                "FROM export_jobs j LEFT JOIN students s ON s.id=j.student_id WHERE j.user_id=? ORDER BY j.id DESC LIMIT 10", u["id"])
+    for r in rows:
+        if r["status"] != "done":
+            r.pop("token", None)
+    return ok(rows)
+
+
+@auth.require("student", "parent")
+async def export_download(request: Request):
+    from starlette.responses import FileResponse
+    u = me(request)
+    j = db.one("SELECT * FROM export_jobs WHERE id=? AND user_id=?", pint(request), u["id"])
+    if not j or j["status"] != "done" or not j["file"]:
+        raise LookupError("下载包不存在或已过期")
+    if (j["expires_at"] or 0) < db.now():
+        raise LookupError("下载链接已过期，请重新生成")
+    if request.query_params.get("token") != j["token"]:
+        raise PermissionError("下载链接无效")
+    st = db.one("SELECT name, student_no, school_id FROM students WHERE id=?", j["student_id"]) or {}
+    sysconf.audit(request, "export_download", f"{st.get('name', '')}（{st.get('student_no', '')}）", school_id=st.get("school_id"))
+    return FileResponse(db.file_abs(j["file"]), media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="personal_data_{j["student_id"]}.zip"'})
+
+
 routes = [
+    Route("/api/exports", export_list), Route("/api/exports", export_request, methods=["POST"]),
+    Route("/api/exports/{id:int}/download", export_download),
     Route("/api/student/home", student_home),
     Route("/api/student/bind-code/reset", student_reset_bind_code, methods=["POST"]),
     Route("/api/student/wrong/{id:int}/mastery", student_wrong_mastery, methods=["POST"]),

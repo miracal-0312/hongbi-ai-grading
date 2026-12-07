@@ -206,6 +206,23 @@ function showRecovery(codes, done) {
     <div class="row">${copyBtn(codes.join('\n'))}<span class="small muted">复制全部</span></div>`, () => { done && done(); });
   $('[data-x]', m).remove();
 }
+/* 个人数据下载包（v1.1 T10） */
+async function drawPackCard(el) {
+  const [jobs, kids] = await Promise.all([api('/api/exports'), ME.role === 'parent' ? api('/api/parent/children').catch(() => []) : Promise.resolve([])]);
+  const kidList = Array.isArray(kids) ? kids : (kids.children || []);
+  const st = { pending: '排队中', running: '生成中', done: '可以下载', error: '失败', expired: '已过期' };
+  el.innerHTML = `<h3 style="font-size:17px">个人数据下载包</h3>
+    <p class="small muted">打包下载${ME.role === 'parent' ? '孩子' : '自己'}已发布的批改试卷 PDF（带查看人水印）、成绩单和错题本。生成后会收到通知，${7} 天内可以下载。毕业满一年后账号会归档，请提前下载保存。</p>
+    <div class="row" style="gap:6px">${ME.role === 'parent' ? `<select id="packkid">${kidList.map(k => `<option value="${k.id}">${esc(k.name)}</option>`).join('')}</select>` : ''}<button class="btn sm" id="packgo">生成下载包</button></div>
+    ${jobs.length ? `<table class="small" style="margin-top:10px"><tr><th>学生</th><th>申请时间</th><th>状态</th><th></th></tr>${jobs.map(j => `<tr><td>${esc(j.student_name || '')}</td><td>${fmtDate(j.created_at)}</td><td>${st[j.status] || j.status}${j.status === 'error' ? `<div class="muted">${esc(j.error)}</div>` : ''}</td>
+      <td class="n">${j.status === 'done' ? `<a class="btn ghost sm" href="/api/exports/${j.id}/download?token=${encodeURIComponent(j.token)}">下载（${(j.size / 1048576).toFixed(1)} MB）</a>` : ''}</td></tr>`).join('')}</table>` : ''}`;
+  $('#packgo', el).onclick = guard(async () => {
+    const kid = $('#packkid', el);
+    if (ME.role === 'parent' && !kid?.value) throw new Error('还没有绑定孩子');
+    await api('/api/exports', { method: 'POST', json: kid ? { student_id: +kid.value } : {} }); toast('已开始生成，完成后会通知你'); drawPackCard(el);
+  });
+}
+
 async function drawMfaCard(el) {
   const s = await api('/api/account/2fa');
   el.innerHTML = `<h3 style="font-size:17px">二次验证 ${s.enabled ? '<span class="pill ok">已开启</span>' : '<span class="pill">未开启</span>'}</h3>
@@ -444,8 +461,10 @@ register('account', ['super', 'admin', 'teacher', 'student', 'parent'], async ()
         <div><label class="f">新密码（至少 6 位）</label><input type="password" name="new" required autocomplete="new-password"></div>
         <p class="small muted" style="margin:0">修改后，其他设备上的登录会失效。</p>
         <button class="btn red" style="align-self:flex-start">修改密码</button></form>
-      ${['super', 'admin', 'teacher'].includes(ME.role) ? '<div class="card" id="mfacard"></div>' : ''}</div>`;
+      ${['super', 'admin', 'teacher'].includes(ME.role) ? '<div class="card" id="mfacard"></div>' : ''}
+      ${['student', 'parent'].includes(ME.role) ? '<div class="card" id="packcard"></div>' : ''}</div>`;
   const mc = $('#mfacard'); if (mc) drawMfaCard(mc);
+  const pc = $('#packcard'); if (pc) drawPackCard(pc);
   $('#logout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
   $('#prof').onsubmit = guard(async e => { e.preventDefault(); ME = await api('/api/auth/profile', { method: 'PATCH', json: Object.fromEntries(new FormData(e.target)) }); toast('已保存'); drawNav('account'); });
   $('#pw').onsubmit = guard(async e => {

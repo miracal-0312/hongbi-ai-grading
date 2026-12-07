@@ -559,6 +559,8 @@ def conn() -> sqlite3.Connection:
             gradework.migrate(_conn)
             from . import governance   # v1.1 T12 / T14 / T17 / T22
             governance.migrate(_conn)
+            from . import archive      # v1.1 T10：个人数据下载包
+            archive.migrate(_conn)
         return _conn
 
 

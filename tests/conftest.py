@@ -3,3 +3,4 @@
 import os
 
 os.environ.setdefault("MFA_ENFORCE", "0")
+os.environ.setdefault("SCHEDULER", "0")
