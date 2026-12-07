@@ -88,6 +88,14 @@ $('#f').onsubmit = async e => {
   try {
     const r = await fetch(tab === 'login' ? '/api/auth/login' : '/api/auth/register', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(data) });
     const d = await r.json();
+    if (!r.ok && d.code === 'mfa_required' && !$('#i_otp')) {     // v1.1 T17：密码正确，还需要动态码
+      const box = document.createElement('div');
+      box.innerHTML = `<label class="f" for="i_otp">动态码</label><input id="i_otp" name="otp" inputmode="numeric" autocomplete="one-time-code" required placeholder="验证器 App 里的 6 位数字">
+        <div class="small muted" style="margin-top:4px">手机丢失时可以输入一个恢复码（每个只能用一次），或请平台管理员重置二次验证。</div>`;
+      $('#f button.btn').before(box); $('#i_otp').focus();
+      $('#i_login').readOnly = true; $('#i_password').readOnly = true;
+      throw new Error(d.detail);
+    }
     if (!r.ok) throw new Error(d.detail || '失败');
     try { localStorage.removeItem('hb_auth'); } catch { }
     _notifyTabs('takeover');

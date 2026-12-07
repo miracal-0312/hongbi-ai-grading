@@ -99,7 +99,7 @@ def ensure_super_admin() -> None:
 
 
 # ---------------------------------------------------------------- 会话
-def login(login_name: str, password: str, remember: bool = False) -> tuple[str, dict]:
+def login(login_name: str, password: str, remember: bool = False, otp: str | None = None) -> tuple[str, dict]:
     u = db.one("SELECT * FROM users WHERE login=?", (login_name or "").strip())
     if not u or not check_password(password or "", u["password_hash"]):
         raise PermissionError("登录名或密码不正确")
@@ -111,6 +111,8 @@ def login(login_name: str, password: str, remember: bool = False) -> tuple[str, 
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
             raise PermissionError("所在学校已停用")
+    from . import mfa
+    mfa.check(u, otp)                    # v1.1 T17：已开启二次验证的账号需要动态码
     return issue_token(u, remember), public_user(u)
 
 
@@ -221,6 +223,9 @@ def clear_auth_cookie(resp) -> None:
 def public_user(u: dict) -> dict:
     out = {"id": u["id"], "role": u["role"], "role_name": ROLES[u["role"]], "login": u["login"], "name": u["name"],
            "phone": u.get("phone", ""), "school_id": u["school_id"], "must_change_password": bool(u.get("must_change_password"))}
+    from . import mfa
+    out["mfa_enabled"] = bool(u.get("totp_enabled"))
+    out["mfa_setup_required"] = mfa.setup_pending(u)
     if u["school_id"]:
         sch = db.one("SELECT name FROM schools WHERE id=?", u["school_id"])
         out["school_name"] = sch["name"] if sch else ""
@@ -277,6 +282,10 @@ def require(*roles: str):
             request.state.real_user = u
             if u.get("must_change_password") and request.url.path not in MUST_CHANGE_ALLOWED:
                 return err(403, "为了账号安全，请先修改初始密码", code="must_change_password")
+            if not u.get("totp_enabled") and request.url.path not in MUST_CHANGE_ALLOWED and not request.url.path.startswith("/api/account/2fa"):
+                from . import mfa
+                if mfa.setup_pending(u):         # v1.1 T17：平台管理员、校长须先绑定二次验证
+                    return err(403, "为了账号安全，请先开启二次验证", code="mfa_setup_required")
             if not _role_allowed(u, roles):
                 # 平台管理员拥有最高权限：带上 X-School 头即可以该校校长身份使用学校管理员的全部接口
                 acting = acting_admin(u, request) if "admin" in roles else None

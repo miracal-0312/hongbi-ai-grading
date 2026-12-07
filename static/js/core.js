@@ -181,11 +181,63 @@ async function api(path, opt = {}) {
   if (opt.raw) { if (!res.ok) throw new Error('下载失败'); return res; }
   let data = {}; try { data = await res.json(); } catch { }
   if (res.status === 403 && data.code === 'must_change_password') { forceChangePassword(); throw new Error(data.detail); }
+  if (res.status === 403 && data.code === 'mfa_setup_required') { forceMfaSetup(); throw new Error(data.detail); }
   if (!res.ok) throw new Error(data.detail || ('请求失败 ' + res.status));
   return data;
 }
 
 /* 管理员重置过密码、或批量导入的账号：必须先改密码才能继续使用 */
+/* 二次验证（v1.1 T17）：绑定流程，平台管理员和校长首次登录时强制 */
+async function mfaSetupFlow(box, done) {
+  const s = await api('/api/account/2fa/setup', { method: 'POST', json: {} });
+  box.innerHTML = `<div class="row" style="gap:16px;align-items:flex-start;flex-wrap:wrap"><img src="data:image/png;base64,${s.qr}" alt="二维码" style="width:180px;height:180px;border:1px solid var(--line);border-radius:8px">
+    <div style="flex:1;min-width:220px" class="small"><ol style="margin:0;padding-left:18px;line-height:1.8"><li>手机安装验证器 App（如 Microsoft Authenticator、Google Authenticator、腾讯身份验证器）。</li>
+      <li>用 App 扫描左边的二维码；不能扫码时手动输入密钥：<code style="word-break:break-all">${esc(s.secret)}</code></li><li>输入 App 显示的 6 位动态码。</li></ol>
+      <form id="mfaok" class="row" style="margin-top:10px;gap:6px"><input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位动态码" style="width:140px" required><button class="btn red">确认绑定</button></form></div></div>`;
+  $('#mfaok', box).onsubmit = guard(async e => {
+    e.preventDefault();
+    const r = await api('/api/account/2fa/confirm', { method: 'POST', json: { code: e.target.code.value } });
+    showRecovery(r.recovery_codes, done);
+  });
+}
+function showRecovery(codes, done) {
+  const m = modal(`<h2>请保存恢复码</h2><p class="small muted" style="margin:0">手机丢失或换机时，可以用下面任意一个恢复码代替动态码登录，每个只能用一次。请抄写或打印后妥善保管，关闭后不再显示。</p>
+    <div class="paper" style="padding:12px;display:grid;grid-template-columns:repeat(2,1fr);gap:6px;font-family:monospace;font-size:15px">${codes.map(c => `<span>${esc(c)}</span>`).join('')}</div>
+    <div class="row">${copyBtn(codes.join('\n'))}<span class="small muted">复制全部</span></div>`, () => { done && done(); });
+  $('[data-x]', m).remove();
+}
+async function drawMfaCard(el) {
+  const s = await api('/api/account/2fa');
+  el.innerHTML = `<h3 style="font-size:17px">二次验证 ${s.enabled ? '<span class="pill ok">已开启</span>' : '<span class="pill">未开启</span>'}</h3>
+    <p class="small muted">${s.required ? '你的账号（平台管理员或校长）必须开启二次验证。' : '开启后，登录时除了密码还要输入手机验证器 App 里的 6 位动态码。'}
+      ${s.enabled ? `剩余恢复码 ${s.recovery_left} 个。` : ''}</p>
+    <div id="mfabody" class="row" style="gap:6px">${s.enabled
+      ? `<button class="btn ghost sm" data-m="rebind">更换手机</button><button class="btn ghost sm" data-m="recovery">重新生成恢复码</button>${s.required ? '' : '<button class="btn ghost sm" data-m="off" style="color:var(--red)">关闭二次验证</button>'}`
+      : '<button class="btn red sm" data-m="on">开启二次验证</button>'}</div>`;
+  const askCode = (title, fn) => modal(`<h2>${title}</h2><label class="f">当前的 6 位动态码</label><input name="code" inputmode="numeric" autocomplete="one-time-code" required>`, v => fn(v.code));
+  $('#mfabody', el).onclick = guard(async ev => {
+    const m = ev.target.dataset.m; if (!m) return;
+    if (m === 'on') return mfaSetupFlow($('#mfabody', el), () => drawMfaCard(el));
+    if (m === 'recovery') return askCode('重新生成恢复码', async code => { const r = await api('/api/account/2fa/recovery', { method: 'POST', json: { code } }); showRecovery(r.recovery_codes, () => drawMfaCard(el)); });
+    if (m === 'off') return askCode('关闭二次验证', async code => { await api('/api/account/2fa/disable', { method: 'POST', json: { code } }); toast('已关闭'); drawMfaCard(el); });
+    if (m === 'rebind') return askCode('更换手机', async code => {
+      const s2 = await api('/api/account/2fa/setup', { method: 'POST', json: { code } }); const box = $('#mfabody', el);
+      box.innerHTML = `<img src="data:image/png;base64,${s2.qr}" style="width:160px"><form id="mfaok" class="row" style="gap:6px"><input name="code" placeholder="新手机上的动态码" required style="width:150px"><button class="btn red sm">确认</button></form>`;
+      $('#mfaok', box).onsubmit = guard(async e => { e.preventDefault(); const r = await api('/api/account/2fa/confirm', { method: 'POST', json: { code: e.target.code.value } }); showRecovery(r.recovery_codes, () => drawMfaCard(el)); });
+    });
+  });
+}
+
+function forceMfaSetup() {
+  if (document.getElementById('forcemfa')) return;
+  const nav = document.getElementById('nav'); if (nav) nav.innerHTML = `<div class="brand"><b>红笔阅卷</b></div>`;
+  main.innerHTML = `<div style="max-width:640px;margin:50px auto"><div class="card" id="forcemfa" style="display:flex;flex-direction:column;gap:12px">
+    <h2 style="margin:0">请先开启二次验证</h2><p class="small muted" style="margin:0">平台管理员和校长账号权限很大，必须开启验证器 App 动态码。之后每次登录除了密码，还要输入手机上的 6 位动态码。</p>
+    <div id="mfabox"></div><a href="javascript:void 0" id="fmlogout" class="small">退出登录</a></div></div>`;
+  $('#fmlogout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
+  mfaSetupFlow($('#mfabox'), async () => { ME = await api('/api/auth/me'); toast('二次验证已开启'); location.hash = '#/' + defaultPage(); route(); }).catch(e => toast(e.message, true));
+}
+
 function forceChangePassword() {
   if (document.getElementById('forcepw')) return;
   const nav = document.getElementById('nav'); if (nav) nav.innerHTML = `<div class="brand"><b>红笔阅卷</b></div>`;
@@ -374,6 +426,7 @@ async function boot() {
   if (ME.role !== 'super') setAct(null);
   if (CFG.site_name) document.title = CFG.site_name;
   if (ME.must_change_password) return forceChangePassword();
+  if (ME.mfa_setup_required) return forceMfaSetup();
   route();
 }
 
@@ -390,7 +443,9 @@ register('account', ['super', 'admin', 'teacher', 'student', 'parent'], async ()
         <div><label class="f">原密码</label><input type="password" name="old" required autocomplete="current-password"></div>
         <div><label class="f">新密码（至少 6 位）</label><input type="password" name="new" required autocomplete="new-password"></div>
         <p class="small muted" style="margin:0">修改后，其他设备上的登录会失效。</p>
-        <button class="btn red" style="align-self:flex-start">修改密码</button></form></div>`;
+        <button class="btn red" style="align-self:flex-start">修改密码</button></form>
+      ${['super', 'admin', 'teacher'].includes(ME.role) ? '<div class="card" id="mfacard"></div>' : ''}</div>`;
+  const mc = $('#mfacard'); if (mc) drawMfaCard(mc);
   $('#logout').onclick = async () => { try { await api('/api/auth/logout', { method: 'POST' }); } catch { } toLogin(); };
   $('#prof').onsubmit = guard(async e => { e.preventDefault(); ME = await api('/api/auth/profile', { method: 'PATCH', json: Object.fromEntries(new FormData(e.target)) }); toast('已保存'); drawNav('account'); });
   $('#pw').onsubmit = guard(async e => {

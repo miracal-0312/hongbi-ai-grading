@@ -190,7 +190,7 @@ async def demo_create(request: Request):
 
 # ---------------------------------------------------------------- 全局用户
 def _user_row_sql(where: str) -> str:
-    return f"""SELECT u.id, u.role, u.login, u.name, u.phone, u.status, u.created_at, u.school_id, sc.name AS school_name,
+    return f"""SELECT u.id, u.role, u.login, u.name, u.phone, u.status, u.created_at, COALESCE(u.totp_enabled,0) AS mfa, u.school_id, sc.name AS school_name,
                (SELECT MAX(created_at) FROM sessions s WHERE s.user_id=u.id) AS last_login,
                (SELECT c.name FROM students st LEFT JOIN classes c ON c.id=st.class_id WHERE st.user_id=u.id) AS class_name,
                (SELECT COUNT(*) FROM parent_links p WHERE p.parent_id=u.id) AS children
@@ -275,6 +275,17 @@ async def users_password(request: Request):
     db.update("users", "id=?", (u["id"],), password_hash=auth.hash_password(b["password"]), token_version=u["token_version"] + 1,
               must_change_password=1)
     sysconf.audit(request, "user_password_reset", f'{u["name"]}（{u["login"]}，{auth.ROLES[u["role"]]}）', school_id=u["school_id"])
+    return ok()
+
+
+@auth.require("super")
+async def users_mfa_reset(request: Request):
+    """平台管理员为他人重置二次验证（v1.1 T17）：对方下次登录后需要重新绑定。"""
+    from .. import mfa
+    u = _target_user(pint(request))
+    mfa.reset(u["id"])
+    db.update("users", "id=?", (u["id"],), token_version=u["token_version"] + 1)
+    sysconf.audit(request, "mfa_reset", f'{u["name"]}（{u["login"]}，{auth.ROLES[u["role"]]}）', school_id=u["school_id"])
     return ok()
 
 
@@ -634,6 +645,7 @@ routes = [
     Route("/api/platform/users", users_list),
     Route("/api/platform/users/{id:int}", users_patch, methods=["PATCH"]),
     Route("/api/platform/users/{id:int}/password", users_password, methods=["POST"]),
+    Route("/api/platform/users/{id:int}/2fa/reset", users_mfa_reset, methods=["POST"]),
     Route("/api/platform/supers", supers_create, methods=["POST"]),
     Route("/api/platform/providers", providers),
     Route("/api/platform/system", system_get), Route("/api/platform/system", system_put, methods=["PUT"]),

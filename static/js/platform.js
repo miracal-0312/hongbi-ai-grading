@@ -110,7 +110,7 @@ async function renderUsers() {
         <td class="small">${esc(u.school_name || (u.role === 'parent' ? `绑定 ${u.children} 个孩子` : '—'))}${u.class_name ? ' · ' + esc(u.class_name) : ''}</td>
         <td class="small muted">${fmtTime(u.last_login)}</td>
         <td>${u.status === 'active' ? '<span class="pill ok">正常</span>' : '<span class="pill red">已停用</span>'}</td>
-        <td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-edit="${u.id}">编辑</button> <button class="btn ghost sm" data-pw="${u.id}">重置密码</button> <button class="btn ghost sm" data-out="${u.id}">强制下线</button>
+        <td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-edit="${u.id}">编辑</button> <button class="btn ghost sm" data-pw="${u.id}">重置密码</button> <button class="btn ghost sm" data-out="${u.id}">强制下线</button>${u.mfa ? ` <button class="btn ghost sm" data-mfa="${u.id}" title="手机丢失时使用，对方下次登录要重新绑定">重置二次验证</button>` : ''}
           ${u.id === ME.id ? '' : `<button class="btn ghost sm" data-st="${u.id}">${u.status === 'active' ? '停用' : '启用'}</button>`}</td></tr>`).join('')}</table>` : '<div class="empty">没有符合条件的账号</div>'}</div>
     <div class="row" style="justify-content:space-between;margin-top:10px"><span class="small muted">共 ${d.total} 个账号</span>
       <span class="row"><button class="btn ghost sm" id="prev" ${UQ.page <= 1 ? 'disabled' : ''}>上一页</button><span class="small">${UQ.page} / ${pages}</span><button class="btn ghost sm" id="next" ${UQ.page >= pages ? 'disabled' : ''}>下一页</button></span></div>`;
@@ -122,7 +122,8 @@ async function renderUsers() {
     <div><label class="f">初始密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div><div><label class="f">手机号（选填）</label><input type="text" name="phone"></div></div>`,
     async v => { await api('/api/platform/supers', { method: 'POST', json: v }); toast('已创建'); renderUsers(); });
   main.onclick = guard(async ev => {
-    const t = ev.target, u = d.rows.find(x => x.id === +(t.dataset.edit || t.dataset.pw || t.dataset.out || t.dataset.st)); if (!u) return;
+    const t = ev.target, u = d.rows.find(x => x.id === +(t.dataset.edit || t.dataset.pw || t.dataset.out || t.dataset.st || t.dataset.mfa)); if (!u) return;
+    if (t.dataset.mfa && confirm(`重置 ${u.name}（${u.login}）的二次验证？对方会被强制下线，下次登录后需要重新绑定验证器。此操作会记入操作日志。`)) { await api(`/api/platform/users/${u.id}/2fa/reset`, { method: 'POST' }); toast('已重置'); renderUsers(); }
     if (t.dataset.st && confirm(`${u.status === 'active' ? '停用' : '启用'} ${u.name}（${u.login}）？${u.status === 'active' ? '停用后立即下线且无法登录。' : ''}`)) { await api(`/api/platform/users/${u.id}`, { method: 'PATCH', json: { status: u.status === 'active' ? 'disabled' : 'active' } }); renderUsers(); }
     if (t.dataset.out && confirm(`让 ${u.name} 在所有设备上退出登录？`)) { await api(`/api/platform/users/${u.id}`, { method: 'PATCH', json: { logout: true } }); toast('已强制下线'); }
     if (t.dataset.pw) modal(`<h2>重置 ${esc(u.name)} 的密码</h2><div><label class="f">新密码（至少 6 位）</label><input type="text" name="password" required minlength="6"></div><p class="small muted" style="margin:0">重置后对方在所有设备上需要重新登录。</p>`,

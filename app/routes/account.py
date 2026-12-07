@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, campus, db, ratelimit, sysconf, worker
+from .. import auth, campus, db, mfa, ratelimit, sysconf, worker
 from ..ai import gateway as gw
 from .common import body, me, ok
 
@@ -36,7 +36,13 @@ async def login(request: Request):
         return auth.err(429, blocked)
     try:
         remember = b.get("remember") in (True, 1, "1", "on", "true")
-        tok, user = auth.login(name, b.get("password", ""), remember)
+        tok, user = auth.login(name, b.get("password", ""), remember, otp=b.get("otp"))
+    except mfa.MfaRequired as e:                 # v1.1 T17：密码正确，还需要动态码；动态码输错计入登录限流
+        if e.wrong:
+            ratelimit.record_failure(ip, name)
+            u = db.one("SELECT * FROM users WHERE login=?", name)
+            sysconf.audit(_with_user(request, u), "login_failed", name, "动态码错误", ok=False)
+        return auth.err(401, str(e), code="mfa_required")
     except PermissionError as e:
         ratelimit.record_failure(ip, name)
         u = db.one("SELECT * FROM users WHERE login=?", name)
@@ -237,8 +243,75 @@ async def update_profile(request: Request):
     return ok(auth.public_user(db.one("SELECT * FROM users WHERE id=?", u["id"])))
 
 
+# ---------------------------------------------------------------- 二次验证（v1.1 T17）
+@auth.require()
+async def mfa_status(request: Request):
+    u = me(request)
+    if u.get("acting_super"):
+        u = request.state.real_user
+    return ok(mfa.status(u))
+
+
+def _self(request: Request) -> dict:
+    u = request.state.real_user
+    if not mfa.can_use(u):
+        raise PermissionError("学生和家长账号不需要二次验证")
+    return db.one("SELECT * FROM users WHERE id=?", u["id"])
+
+
+@auth.require()
+async def mfa_setup(request: Request):
+    """生成新的密钥和二维码（已开启时须先输入当前动态码，相当于更换手机）。"""
+    u = _self(request)
+    b = await body(request)
+    if u.get("totp_enabled") and not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        raise ValueError("更换绑定前请输入当前的动态码")
+    return ok(mfa.start_setup(u))
+
+
+@auth.require()
+async def mfa_confirm(request: Request):
+    u = _self(request)
+    b = await body(request)
+    codes = mfa.finish_setup(u, b.get("code"))
+    sysconf.audit(request, "mfa_enable", u["login"], "绑定验证器 App")
+    return ok({"recovery_codes": codes})
+
+
+@auth.require()
+async def mfa_recovery(request: Request):
+    """重新生成 10 个恢复码（旧的全部作废），须输入当前动态码。"""
+    u = _self(request)
+    b = await body(request)
+    if not u.get("totp_enabled") or not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        raise ValueError("动态码不正确")
+    import json as _json
+    plain, hashed = mfa.new_recovery()
+    db.update("users", "id=?", (u["id"],), totp_recovery=_json.dumps(hashed))
+    sysconf.audit(request, "mfa_recovery_reset", u["login"], "重新生成恢复码")
+    return ok({"recovery_codes": plain})
+
+
+@auth.require()
+async def mfa_disable(request: Request):
+    u = _self(request)
+    b = await body(request)
+    if mfa.required(u):
+        raise PermissionError("平台管理员和校长必须开启二次验证")
+    if not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        raise ValueError("动态码不正确")
+    mfa.reset(u["id"])
+    sysconf.audit(request, "mfa_disable", u["login"], "关闭二次验证")
+    return ok()
+
+
 routes = [
     Route("/api/config", config),
+    Route("/api/account/2fa", mfa_status),
+    Route("/api/account/2fa/setup", mfa_setup, methods=["POST"]),
+    Route("/api/account/2fa/confirm", mfa_confirm, methods=["POST"]),
+    Route("/api/account/2fa/recovery", mfa_recovery, methods=["POST"]),
+    Route("/api/account/2fa/disable", mfa_disable, methods=["POST"]),
     Route("/api/auth/login", login, methods=["POST"]),
     Route("/api/auth/register", register, methods=["POST"]),
     Route("/api/auth/me", whoami),
