@@ -4,7 +4,7 @@ from __future__ import annotations
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import auth, campus, db, stats, sysconf
+from .. import auth, campus, db, people, stats, sysconf
 from .common import body, me, ok, pint
 
 MAX_PARENTS_PER_STUDENT = 6
@@ -70,7 +70,7 @@ async def student_wrong_mastery(request: Request):
 
 @auth.require("parent")
 async def children(request: Request):
-    rows = db.q("""SELECT s.id, s.name, s.student_no, c.name AS class_name, sc.name AS school_name, p.relation, p.created_at
+    rows = db.q("""SELECT s.id, s.name, s.student_no, c.name AS class_name, sc.name AS school_name, p.relation, p.created_at, p.is_primary
                    FROM parent_links p
                    JOIN students s ON s.id=p.student_id
                    LEFT JOIN classes c ON c.id=s.class_id
@@ -107,7 +107,7 @@ async def bind_child(request: Request):
         raise ValueError("一个家长账号最多绑定 10 个孩子")
     if db.one("SELECT COUNT(*) AS n FROM parent_links WHERE student_id=?", st["id"])["n"] >= MAX_PARENTS_PER_STUDENT:
         raise ValueError(f"该学生已达到最大绑定家长数上限（{MAX_PARENTS_PER_STUDENT}人），请联系班主任")
-    db.insert("parent_links", parent_id=u["id"], student_id=st["id"], relation=str(b.get("relation") or "家长")[:10], created_at=db.now())
+    people.link_parent(u["id"], st["id"], str(b.get("relation") or "家长"), "code")
     # 绑定码用后即换：同一个码不能再被别人使用；孩子和班主任能在系统里看到新码和已绑定的家长
     db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
     sysconf.audit(request, "parent_bind", f'{st["name"]} ↔ {u["name"]}', st.get("class_name") or "", school_id=st["school_id"])
@@ -122,6 +122,10 @@ async def update_child_relation(request: Request):
     auth.check_student(u, sid)
     b = await body(request)
     rel = str(b.get("relation") or "").strip()[:10]
+    if b.get("is_primary"):              # 家长可以把自己设为主联系人
+        people.set_primary(sid, u["id"])
+        if not rel:
+            return ok({"student_id": sid, "is_primary": True})
     if not rel:
         raise ValueError("请填写与孩子的关系")
     db.run("UPDATE parent_links SET relation=? WHERE parent_id=? AND student_id=?", rel, u["id"], sid)
@@ -130,7 +134,7 @@ async def update_child_relation(request: Request):
 
 @auth.require("parent")
 async def unbind_child(request: Request):
-    db.run("DELETE FROM parent_links WHERE parent_id=? AND student_id=?", me(request)["id"], pint(request))
+    people.unlink_parent(me(request)["id"], pint(request))
     return ok()
 
 

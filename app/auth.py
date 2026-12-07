@@ -77,6 +77,8 @@ def create_user(role: str, login: str, password: str, name: str, school_id: int 
     if role == "admin" and school_id and auto_principal:
         db.insert("staff_roles", school_id=school_id, user_id=uid, role_type="principal",
                   division="", grade="", subject="", created_at=db.now())
+        from . import people
+        people.record_roles(school_id, uid, set(), None)   # 职务任期履历：开通学校时的校长
     return uid
 
 

@@ -20,6 +20,32 @@ async function loadOrg(force) {
   }
   return ORG;
 }
+/* 学生档案字段（v1.1 T4 / T16）：证件号只给班主任及以上显示后 4 位，完整号码需点“查看”并写操作日志 */
+const ID_TYPE_TXT = { id_card: '居民身份证', passport: '护照', hk_mo_tw: '港澳台居民证件', other: '其他证件' };
+const CATEGORY_TXT = { regular: '普通', guest: '借读', repeat: '复读', art_sport: '艺体' };
+const BIND_TXT = { code: '绑定码', register: '注册时绑定', staff: '老师代绑' };
+function studentProfileFields(st = {}, opts = {}) {
+  const has = !!st.id_masked;
+  return `<div class="grid2"><div><label class="f">证件类型</label><select name="id_type">${Object.entries(ID_TYPE_TXT).map(([k, v]) => `<option value="${k}" ${(st.id_type || 'id_card') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+    <div><label class="f">证件号${has ? `（当前 ${esc(st.id_masked)}，不修改请留空）` : '（选填）'}</label><input type="text" name="id_no" maxlength="30" autocomplete="off" placeholder="${has ? '输入新号码以更换' : '用于识别同一学生，系统加密保存'}"></div></div>
+    ${has ? '<label class="small"><input type="checkbox" name="clear_id_no"> 清空已登记的证件号</label>' : ''}
+    <div class="grid2"><div><label class="f">学生类别</label><select name="category">${Object.entries(CATEGORY_TXT).map(([k, v]) => `<option value="${k}" ${(st.category || 'regular') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+    <div><label class="f">届别（预计毕业年份${opts.isNew ? '，留空按年级推算' : '，留级 / 复读时调整'}）</label><input type="number" name="cohort" min="2000" max="2100" value="${st.cohort || ''}"></div></div>`;
+}
+function profileJson(v, f) {   // 只提交真正填写 / 变化的档案字段
+  const out = { category: v.category, cohort: v.cohort ? +v.cohort : 0 };
+  if ((v.id_no || '').trim()) { out.id_no = v.id_no.trim(); out.id_type = v.id_type; }
+  if (f && f.elements.clear_id_no?.checked) out.clear_id_no = true;
+  return out;
+}
+async function revealIdNo(url) {
+  if (!confirm('查看完整证件号会记入操作日志。继续？')) return;
+  const r = await api(url);
+  const mm = modal(`<h2>完整证件号</h2><p class="small muted" style="margin:0">${esc(r.id_type_name)}。请勿截图外传，查看记录已写入操作日志。</p>
+    <div class="code" style="font-size:20px;letter-spacing:1px;margin:10px 0">${esc(r.id_no)}</div>`, async () => { });
+  $('.modal button.red', mm).remove(); $('.modal [data-x]', mm).textContent = '关闭';
+}
+
 /* 单学部学校不显示学部筛选、学部标签和学部负责人岗位（v1.1 T3） */
 const MULTI_DIV = () => !ORG || !ORG.capabilities || ORG.capabilities.multi_division;
 const divPill = d => d && MULTI_DIV() ? `<span class="pill">${esc(d)}</span> ` : '';

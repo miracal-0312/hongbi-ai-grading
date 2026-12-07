@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, staffing, subjects, sysconf
+from .. import auth, campus, db, org, people, staffing, subjects, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -520,8 +520,11 @@ async def classes_create(request: Request):
         dd = org.division_by_name(sid, division)
         gf["division_id"] = dd["id"] if dd else None
     strict = 1 if b.get("strict_roster") else 0
+    import re as _re
+    m = _re.search(r"[（(]?(\d{1,2})[）)]?\s*班", name)
     cid = db.insert("classes", school_id=sid, name=name, invite_code=auth.new_code(6, "classes", "invite_code"),
-                    strict_roster=strict, archived=0, created_at=db.now(), **gf)
+                    strict_roster=strict, archived=0, created_at=db.now(), class_no=int(m.group(1)) if m else 0,
+                    cohort=people.cohort_of_class({"school_id": sid, **gf}), **gf)
     sysconf.audit(request, "class_create", name, f"{division} {gf['grade']}".strip())
     return ok({"id": cid})
 
@@ -541,6 +544,8 @@ async def classes_patch(request: Request):
         if gf.get("division") and gf["division"] != (c.get("division") or ""):
             _check_division_value(gf["division"], cap, c["school_id"])
         fields.update(gf)
+        if gf.get("grade_no"):
+            fields["cohort"] = people.cohort_of_class({"school_id": c["school_id"], **gf})
         notes.append(f"grade={fields['grade']}")
     if "division" in b and "division" not in fields:
         fields["division"] = _check_division_value(b.get("division", ""), cap, c["school_id"])
@@ -681,7 +686,7 @@ async def classes_promote(request: Request):
         now = db.now()
         before = {c["id"]: {"name": c["name"], "grade": c.get("grade") or "", "archived": int(c.get("archived") or 0),
                             "grade_no": int(c.get("grade_no") or 0), "division": c.get("division") or "",
-                            "division_id": c.get("division_id")} for c in rows}
+                            "division_id": c.get("division_id"), "cohort": int(c.get("cohort") or 0)} for c in rows}
         with db.tx():
             dd = org.division_by_name(sid, div_filter) if div_filter else None
             pid = db.insert("promotions", school_id=sid, division=div_filter, division_id=dd["id"] if dd else None,
@@ -700,13 +705,19 @@ async def classes_promote(request: Request):
                 if item["action"] == "archive":
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"], archived=1)
                     grads = db.q("SELECT id, student_no FROM students WHERE class_id=? AND COALESCE(enroll_status,'active')='active'", item["id"])
-                    db.run("UPDATE students SET enroll_status='graduated' WHERE class_id=? AND COALESCE(enroll_status,'active')='active'", item["id"])
+                    db.run("UPDATE students SET enroll_status='graduated', graduated_at=? WHERE class_id=? AND COALESCE(enroll_status,'active')='active'",
+                           now, item["id"])
                     item["graduated_ids"] = [g["id"] for g in grads]
                     item["history_ids"] = [campus.record_class_history(g["id"], sid, item["id"], g["student_no"], "毕业") for g in grads]
                     archived += 1
                 else:
                     db.update("classes", "id=?", (item["id"],), name=target_name, grade=item["new_grade"],
                               grade_no=item["new_grade_no"], division=item["new_division"], division_id=item["new_division_id"])
+                    if item["action"] == "advance":   # 直升下一学部：届别改为新学部的毕业年份，学生届别同步
+                        old_coh = before[item["id"]]["cohort"]
+                        new_coh = people.cohort_of_class({"school_id": sid, "grade_no": item["new_grade_no"]})
+                        db.run("UPDATE classes SET cohort=? WHERE id=?", new_coh, item["id"])
+                        db.run("UPDATE students SET cohort=? WHERE class_id=? AND COALESCE(cohort,0) IN (0, ?)", new_coh, item["id"], old_coh)
                     item["history_ids"] = [campus.record_class_history(st_row["id"], sid, item["id"], st_row["student_no"], f"升学至 {target_name}")
                                            for st_row in db.q("SELECT id, student_no FROM students WHERE class_id=?", item["id"])]
                     promoted += 1
@@ -764,11 +775,13 @@ async def classes_promote_undo(request: Request):
             name = bf["name"]
             if db.one("SELECT id FROM classes WHERE school_id=? AND lower(trim(name))=lower(?) AND id!=?", sid, name, c["id"]):
                 name = f"{name[:26]}-恢复"
-            extra = {k: bf[k] for k in ("grade_no", "division", "division_id") if k in bf}
+            extra = {k: bf[k] for k in ("grade_no", "division", "division_id", "cohort") if k in bf}
+            if "cohort" in bf and int(c.get("cohort") or 0) != bf["cohort"]:   # 撤销直升：学生届别同步恢复
+                db.run("UPDATE students SET cohort=? WHERE class_id=? AND cohort=?", bf["cohort"], c["id"], int(c.get("cohort") or 0))
             db.update("classes", "id=?", (c["id"],), name=name, grade=bf["grade"], archived=bf["archived"], **extra)
             # 学籍同步撤回：结转时被设为毕业、之后没被手动改过的学生恢复为在读；删除这次结转写入的学籍履历
             for gid in st.get("graduated_ids") or []:
-                db.run("UPDATE students SET enroll_status='active' WHERE id=? AND enroll_status='graduated'", gid)
+                db.run("UPDATE students SET enroll_status='active', graduated_at=0 WHERE id=? AND enroll_status='graduated'", gid)
             for hid in st.get("history_ids") or []:
                 db.run("DELETE FROM student_class_history WHERE id=?", hid)
             restored += 1
@@ -790,11 +803,13 @@ async def class_students_list(request: Request):
     c = _own_class(request, pint(request), manage=False)
     can_mgr = auth.is_class_manager(me(request), c["id"])
     rows = class_students(c["id"])
+    see = people.can_see_sensitive(me(request), c["id"])
     for r in rows:
+        people.apply_student_view(r, see)
         if not can_mgr:
             r["bind_code"] = ""
-        plist = db.q("""SELECT u.id, u.name, u.phone, p.relation FROM parent_links p JOIN users u ON u.id=p.parent_id
-                        WHERE p.student_id=?""", r["id"])
+        plist = db.q("""SELECT u.id, u.name, u.phone, p.relation, p.is_primary, p.bind_method FROM parent_links p JOIN users u ON u.id=p.parent_id
+                        WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"])
         for p in plist:
             p["phone"] = _mask_phone(p.get("phone"))
         r["parent_list"] = plist
@@ -848,7 +863,8 @@ async def students_list(request: Request):
     total = db.one(f"SELECT COUNT(*) AS n FROM students s LEFT JOIN users u ON u.id=s.user_id WHERE {where}", *args)["n"]
     rows = db.q(f"""SELECT s.id, s.student_no, s.name, s.class_id, c.name AS class_name, c.division, c.strict_roster, s.bind_code,
                    CASE WHEN s.user_id IS NULL THEN s.activation_code ELSE '' END AS activation_code, s.user_id,
-                   COALESCE(s.enroll_status,'active') AS enroll_status,
+                   COALESCE(s.enroll_status,'active') AS enroll_status, s.id_type, s.id_no_last4, s.cohort, s.category,
+                   s.entry_year, s.withdrawn_at, s.graduated_at, s.former_nos,
                    u.login, u.status AS account_status,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=s.user_id) AS last_login,
                    (SELECT COUNT(*) FROM submissions x WHERE x.student_id=s.id) AS exams
@@ -856,11 +872,12 @@ async def students_list(request: Request):
                    WHERE {where} ORDER BY c.name IS NULL DESC, c.division, c.grade, c.name, s.student_no LIMIT ? OFFSET ?""",
                 *args, size, (page - 1) * size)
     for r in rows:
+        people.apply_student_view(r, people.can_see_sensitive(u, r["class_id"]))
         if not cap["can_manage_classes"]:
             r["bind_code"] = ""
             r["activation_code"] = ""
-        plist = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at FROM parent_links p
-                        JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", r["id"])
+        plist = db.q("""SELECT u.id, u.name, u.phone, u.status, p.relation, p.created_at, p.is_primary, p.bind_method FROM parent_links p
+                        JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"])
         for pr in plist:
             pr["phone"] = _mask_phone(pr.get("phone"))
         r["parents"] = plist
@@ -878,11 +895,12 @@ async def students_create(request: Request):
     if not no or not name:
         raise ValueError("请填写学号和姓名")
     if db.one("SELECT id FROM students WHERE school_id=? AND student_no=?", c["school_id"], no):
-        raise ValueError(f"学号 {no} 已经存在")
+        raise ValueError(f"学号 {no} 已经存在（学号永不复用，毕业、退学学生的学号也不能再分配）")
+    extra = people.new_student_fields(c["school_id"], c, b)
     stid = db.insert("students", school_id=c["school_id"], class_id=c["id"], student_no=no, name=name,
                      bind_code=auth.new_code(8, "students", "bind_code"),
                      activation_code=auth.new_code(6, "students", "activation_code"),
-                     enroll_status="active")
+                     enroll_status="active", **extra)
     campus.record_class_history(stid, c["school_id"], c["id"], no, "入学建档")
     sysconf.audit(request, "student_create", f"{name}（{no}）", c["name"])
     return ok({"id": stid})
@@ -906,6 +924,7 @@ async def student_patch(request: Request):
         raise ValueError("学籍状态只能是 在读、退学、毕业")
     if b.get("enroll_status") in campus.ENROLL_STATUSES and b["enroll_status"] != (st.get("enroll_status") or "active"):
         fields["enroll_status"] = b["enroll_status"]
+        fields.update(people.status_time_fields(st.get("enroll_status") or "active", b["enroll_status"]))
         status_changed = campus.ENROLL_STATUSES[b["enroll_status"]]
         notes.append(f"学籍状态改为 {status_changed}")
     if str(b.get("name", "")).strip() and str(b["name"]).strip() != st["name"]:
@@ -915,11 +934,20 @@ async def student_patch(request: Request):
         no = str(b["student_no"]).strip()[:30]
         if db.one("SELECT id FROM students WHERE school_id=? AND student_no=? AND id!=?", st["school_id"], no, st["id"]):
             raise ValueError(f"学号 {no} 已经存在")
+        if any(no in (r.get("former_nos") or []) for r in db.q("SELECT former_nos FROM students WHERE school_id=? AND id!=?", st["school_id"], st["id"])):
+            raise ValueError(f"学号 {no} 曾经被其他学生使用过，学号不能复用")
         fields["student_no"] = no
-        notes.append(f"学号改为 {no}")
+        fields["former_nos"] = [*(st.get("former_nos") or []), st["student_no"]][-10:]   # 曾用学号
+        notes.append(f"学号改为 {no}（原学号 {st['student_no']} 保留为曾用学号）")
     if b.get("reset_bind_code"):
         fields["bind_code"] = auth.new_code(8, "students", "bind_code")
         notes.append("重置家长绑定码")
+    if any(k in b for k in ("id_no", "clear_id_no", "cohort", "category")):
+        if not people.can_see_sensitive(me(request), st["class_id"]):
+            raise PermissionError("证件号、届别、类别只有班主任及以上可以修改")
+        pf, pn = people.profile_changes(st, b)
+        fields.update(pf)
+        notes += pn
     if b.get("reset_activation_code") and not st["user_id"]:
         fields["activation_code"] = auth.new_code(6, "students", "activation_code")
         notes.append("重置注册激活码")
@@ -987,8 +1015,80 @@ async def unlink_parent(request: Request):
     b = await body(request)
     st = _own_student(request, b.get("student_id"), manage=True)
     parent = db.one("SELECT name FROM users WHERE id=?", int(b.get("parent_id", 0))) or {"name": "?"}
-    db.run("DELETE FROM parent_links WHERE student_id=? AND parent_id=?", st["id"], int(b.get("parent_id", 0)))
+    people.unlink_parent(int(b.get("parent_id", 0)), st["id"])
     sysconf.audit(request, "parent_unlink", f'{st["name"]} ↔ {parent["name"]}')
+    return ok()
+
+
+@auth.require("admin")
+async def student_id_reveal(request: Request):
+    """查看学生完整证件号（班主任及以上，写操作日志）。"""
+    u = me(request)
+    st = _own_student(request, pint(request), manage=False)
+    if not people.can_see_sensitive(u, st["class_id"]):
+        raise PermissionError("只有班主任及以上可以查看完整证件号")
+    if not st.get("id_no_last4"):
+        raise LookupError("这位学生还没有登记证件号")
+    sysconf.audit(request, "student_id_view", f"{st['name']}（{st['student_no']}）", "查看完整证件号")
+    return ok({"id_type": st["id_type"], "id_type_name": people.ID_TYPES.get(st["id_type"], ""), "id_no": people.reveal(st)})
+
+
+@auth.require("admin")
+async def students_csv(request: Request):
+    """导出学生名单。默认只含证件号后 4 位（仅有权限时）；include_id=1 导出完整证件号，只导出自己能查看敏感信息的班级，并写操作日志。"""
+    u = me(request)
+    sid, p = _sid(request), request.query_params
+    panel = auth.school_panel_class_ids(u)
+    conds, args = ["s.school_id=?"], [sid]
+    if panel is not None:
+        conds.append(f"s.class_id IN ({','.join('?' * len(panel)) or 'NULL'})")
+        args += list(panel)
+    if p.get("class_id"):
+        conds.append("s.class_id=?")
+        args.append(int(p["class_id"]))
+    if p.get("enroll_status") in campus.ENROLL_STATUSES:
+        conds.append("COALESCE(s.enroll_status,'active')=?")
+        args.append(p["enroll_status"])
+    full = p.get("include_id") == "1"
+    rows = db.q(f"""SELECT s.*, c.name AS class_name, c.division, c.grade FROM students s LEFT JOIN classes c ON c.id=s.class_id
+                    WHERE {' AND '.join(conds)} ORDER BY c.grade_no, c.name, s.student_no""", *args)
+    see_cache: dict = {}
+
+    def see(cid):
+        if cid not in see_cache:
+            see_cache[cid] = people.can_see_sensitive(u, cid)
+        return see_cache[cid]
+
+    if full:
+        if not any(see(r["class_id"]) for r in rows):
+            raise PermissionError("只有班主任及以上可以导出完整证件号")
+        rows = [r for r in rows if see(r["class_id"])]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["学部", "年级", "班级", "学号", "姓名", "学籍状态", "届别", "类别", "证件类型", "证件号"])
+    for r in rows:
+        idv = ""
+        if see(r["class_id"]) and r.get("id_no_last4"):
+            idv = people.reveal(r) if full else people.masked(r)
+        w.writerow([csv_cell(r["division"]), csv_cell(r["grade"]), csv_cell(r["class_name"]), csv_cell(r["student_no"]), csv_cell(r["name"]),
+                    campus.ENROLL_STATUSES.get(r.get("enroll_status") or "active", ""), r.get("cohort") or "",
+                    people.CATEGORIES.get(r.get("category") or "regular", ""),
+                    people.ID_TYPES.get(r.get("id_type") or "id_card", "") if idv else "", csv_cell(idv)])
+    sysconf.audit(request, "student_export", f"{len(rows)} 名学生", "含完整证件号" if full else "证件号仅后 4 位")
+    return Response(buf.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="students.csv"'})
+
+
+@auth.require("admin")
+async def parent_set_primary(request: Request):
+    """设置学生的主联系人（重要通知优先发给他）。"""
+    _require_manage(request)
+    b = await body(request)
+    st = _own_student(request, b.get("student_id"), manage=True)
+    pid = int(b.get("parent_id") or 0)
+    people.set_primary(st["id"], pid)
+    parent = db.one("SELECT name FROM users WHERE id=?", pid) or {"name": "?"}
+    sysconf.audit(request, "parent_primary", f'{st["name"]}', f"主联系人改为 {parent['name']}")
     return ok()
 
 
@@ -999,7 +1099,7 @@ async def teachers_list(request: Request):
     sid = _sid(request)
     cap = _cap(request)
     panel_cids = auth.school_panel_class_ids(u)
-    rows = db.q("""SELECT id, role, login, name, phone, status, can_teach, created_at,
+    rows = db.q("""SELECT id, role, login, name, phone, status, can_teach, created_at, employee_no, email, left_at, left_reason,
                    (SELECT MAX(created_at) FROM sessions x WHERE x.user_id=users.id) AS last_login
                    FROM users WHERE school_id=? AND role IN ('teacher','admin') ORDER BY role, status, id""", sid)
     out = []
@@ -1069,8 +1169,11 @@ async def teachers_create(request: Request):
     """校长或学部负责人直接创建教师账号（不必等教师用邀请码注册）。"""
     _require_manage(request)
     b = await body(request)
+    extra = people.staff_fields(_sid(request), b)
     with db.tx():
         uid = auth.create_user("teacher", b.get("login"), b.get("password"), str(b.get("name", "")).strip(), _sid(request), b.get("phone", ""))
+        if extra:
+            db.update("users", "id=?", (uid,), **extra)
         if isinstance(b.get("classes"), list):
             _set_classes(request, uid, b["classes"])
     sysconf.audit(request, "teacher_create", f'{b.get("name")}（{b.get("login")}）')
@@ -1079,7 +1182,7 @@ async def teachers_create(request: Request):
 
 @auth.require("admin")
 async def teachers_import(request: Request):
-    """批量导入教职工账号：每行「登录名,姓名[,初始密码[,手机号]]」。"""
+    """批量导入教职工账号：每行「登录名,姓名[,初始密码[,手机号[,工号[,邮箱]]]]」。"""
     _require_manage(request)
     sid = _sid(request)
     b = await body(request)
@@ -1102,12 +1205,18 @@ async def teachers_import(request: Request):
                 continue
             pw = parts[2] if len(parts) >= 3 and parts[2] else (def_pw or auth.random_password())
             phone = parts[3][:20] if len(parts) >= 4 else ""
+            try:
+                extra = people.staff_fields(sid, {"employee_no": parts[4] if len(parts) >= 5 else "",
+                                                  "email": parts[5] if len(parts) >= 6 else ""})
+            except ValueError as e:
+                bad.append({"line": idx, "text": line, "reason": str(e)})
+                continue
             if db.one("SELECT id FROM users WHERE login=?", login_name):
                 skipped.append({"line": idx, "login": login_name, "name": name, "reason": "登录名已存在"})
                 continue
             try:
                 uid = auth.create_user("teacher", login_name, pw, name, sid, phone)
-                db.update("users", "id=?", (uid,), must_change_password=1)     # 首次登录必须改密码
+                db.update("users", "id=?", (uid,), must_change_password=1, **extra)     # 首次登录必须改密码
                 accounts.append({"login": login_name, "name": name, "password": pw})
                 added += 1
             except ValueError as e:
@@ -1123,7 +1232,7 @@ async def teachers_patch(request: Request):
     cap = _require_manage(request)
     b = await body(request)
     account_change = (b.get("status") in ("active", "disabled") or str(b.get("name", "")).strip() or "phone" in b
-                      or ("can_teach" in b and cap["is_principal"]))
+                      or "employee_no" in b or "email" in b or ("can_teach" in b and cap["is_principal"]))
     t = _own_staff(request, pint(request), manage=True, need="full" if account_change else "partial")
     notes = []
     with db.tx():
@@ -1141,7 +1250,7 @@ async def teachers_patch(request: Request):
             if b["status"] == "disabled":
                 notes += _offboard(request, t, b.get("successors") or {}, str(b.get("reason") or "离职"))
             else:
-                db.update("users", "id=?", (t["id"],), status="active")
+                db.update("users", "id=?", (t["id"],), status="active", left_at=0, left_reason="")
                 notes.append("复职（恢复在职）")
         if str(b.get("name", "")).strip() and str(b["name"]).strip() != t["name"]:
             db.update("users", "id=?", (t["id"],), name=str(b["name"]).strip()[:40])
@@ -1149,6 +1258,10 @@ async def teachers_patch(request: Request):
         if "phone" in b and str(b["phone"] or "").strip() != (t["phone"] or ""):
             db.update("users", "id=?", (t["id"],), phone=str(b["phone"] or "").strip()[:20])
             notes.append("修改手机号")
+        sf = {k: v for k, v in people.staff_fields(_sid(request), b, t["id"]).items() if v != (t.get(k) or "")}
+        if sf:
+            db.update("users", "id=?", (t["id"],), **sf)
+            notes += [("工号改为 " + (sf["employee_no"] or "（空）")) if k == "employee_no" else "修改邮箱" for k in sf]
         if "can_teach" in b and cap["is_principal"]:
             ct_val = 1 if b["can_teach"] else 0
             if t["role"] == "teacher":
@@ -1210,13 +1323,15 @@ def _offboard(request: Request, t: dict, successors: dict, reason: str) -> list[
             db.run("UPDATE users SET can_teach=1 WHERE id=?", to)
         db.run("DELETE FROM class_teachers WHERE user_id=?", t["id"])
     db.run("DELETE FROM exam_graders WHERE user_id=?", t["id"])
+    before_roles = people.roles_snapshot(t["school_id"], t["id"])
     db.run("DELETE FROM staff_roles WHERE user_id=?", t["id"])
+    people.record_roles(t["school_id"], t["id"], before_roles, me(request)["id"], f"离职：{reason}" if reason else "离职")
     # 他名下其余考试（不涉及任何班级岗位的，如班级已删除）也变为待接手，由学校管理员指定
     left = db.q("SELECT id FROM exams WHERE owner_id=?", t["id"])
     if left:
         db.run("UPDATE exams SET owner_id=NULL, owner_exclude='[]' WHERE owner_id=?", t["id"])
         notes.append(f"其余 {len(left)} 场考试待接手")
-    db.update("users", "id=?", (t["id"],), status="disabled")
+    db.update("users", "id=?", (t["id"],), status="disabled", left_at=db.now(), left_reason=(reason or "离职")[:60])
     db.run("DELETE FROM sessions WHERE user_id=?", t["id"])
     return ["办理离职" + (f"：{reason}" if reason and reason != "离职" else "")] + notes
 
@@ -1248,6 +1363,7 @@ async def teacher_positions(request: Request):
         for s in sorted(auth.parse_subjects(r["subject"])):
             positions.append({"key": f"{r['class_id']}:{s}", "class_id": r["class_id"], "class_name": r["class_name"], "role": f"{s}任课"})
     return ok({"positions": positions, "history": staffing.history(_sid(request), user_id=t["id"]),
+               "role_history": people.role_history(_sid(request), user_id=t["id"]),
                "exams": db.one("SELECT COUNT(*) AS n FROM exams WHERE owner_id=?", t["id"])["n"]})
 
 
@@ -1326,7 +1442,10 @@ async def staff_roles_put(request: Request):
                 raise ValueError("备课组长必须填写学科（如 数学）")
             subj = subjects.require(sid, subj)["name"]
             if not gr and not div:
-                raise ValueError("备课组长至少需指定学部或年级")
+                only = org.capabilities(sid)["single_division"]
+                if not only:
+                    raise ValueError("备课组长至少需指定学部或年级")
+                div = only              # 单学部学校：界面不显示学部，默认本校唯一学部
             div = div or org.ids_for_name(sid, gr) or db.infer_division(gr)
             if div and div not in org.division_names(sid):
                 raise ValueError(f"本校开设的学部只有：{' / '.join(org.division_names(sid))}")
@@ -1343,6 +1462,7 @@ async def staff_roles_put(request: Request):
             cleaned.append(key)
 
     with db.tx():
+        before_roles = people.roles_snapshot(sid, target["id"])
         if cap["is_principal"]:
             # 保护：学校至少保留 1 名启用的校长
             had_p = any(r["role_type"] == "principal" for r in auth.user_staff_roles(target))
@@ -1372,6 +1492,7 @@ async def staff_roles_put(request: Request):
         if "can_teach" in b and cap["is_principal"]:
             ct_val = 1 if (b["can_teach"] or target["role"] == "teacher") else 0
             db.update("users", "id=?", (target["id"],), can_teach=ct_val)
+        people.record_roles(sid, target["id"], before_roles, me(request)["id"], str(b.get("reason") or "")[:60])
 
     desc = "、".join(
         f"{auth.STAFF_ROLES[rt]}" + (f"({''.join([div, gr, subj])})" if (div or gr or subj) else "")
@@ -1516,6 +1637,9 @@ routes = [
     Route("/api/school/students/{id:int}", student_patch, methods=["PATCH"]),
     Route("/api/school/students/{id:int}", student_delete, methods=["DELETE"]),
     Route("/api/school/parent-links/delete", unlink_parent, methods=["POST"]),
+    Route("/api/school/parent-links/primary", parent_set_primary, methods=["POST"]),
+    Route("/api/school/students/{id:int}/id-no", student_id_reveal),
+    Route("/api/school/students.csv", students_csv),
     Route("/api/school/teachers", teachers_list), Route("/api/school/teachers", teachers_create, methods=["POST"]),
     Route("/api/school/teachers/import", teachers_import, methods=["POST"]),
     Route("/api/school/teachers/{id:int}", teachers_patch, methods=["PATCH"]),

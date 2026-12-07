@@ -77,7 +77,7 @@ def create_demo() -> dict:
     pw = DEMO_PASSWORD
     with db.tx():
         school = db.insert("schools", name="【演示】红笔实验中学", teacher_code=auth.new_code(6, "schools", "teacher_code"), created_at=db.now())
-        from . import org, subjects
+        from . import org, people, subjects
         org.configure(school, list(org.STAGES), "63")   # 演示学校按十二年一贯制开通全部学部
         auth.create_user("admin", "demo_admin", pw, "教务处 周主任", school)
         t1 = auth.create_user("teacher", "demo_teacher", pw, "王老师", school)
@@ -88,14 +88,16 @@ def create_demo() -> dict:
             db.insert("class_teachers", class_id=cls, user_id=t1, subject="数学", is_head=1)
             db.insert("class_teachers", class_id=cls, user_id=t2, subject="物理", is_head=0)
         stu = {}
+        coh = people.cohort_of_class(db.one("SELECT * FROM classes WHERE id=?", cls))
+        db.run("UPDATE classes SET cohort=?, class_no=1 WHERE id=?", coh, cls)
         for no, name in STUDENTS:
             uid = auth.create_user("student", f"s{no}", pw, name, school)
             stu[name] = db.insert("students", school_id=school, class_id=cls, user_id=uid, student_no=no, name=name,
-                                  bind_code=auth.new_code(8, "students", "bind_code"))
+                                  bind_code=auth.new_code(8, "students", "bind_code"), cohort=coh)
         p1 = auth.create_user("parent", "demo_parent", pw, "李女士", None, "138****0001")
         p2 = auth.create_user("parent", "demo_parent2", pw, "张先生", None, "138****0002")
         for pid, name, rel in ((p1, "李明", "母亲"), (p1, "王芳", "母亲"), (p2, "张伟", "父亲")):
-            db.insert("parent_links", parent_id=pid, student_id=stu[name], relation=rel, created_at=db.now())
+            people.link_parent(pid, stu[name], rel, "code")
     sids = []
 
     # ---- A 类：标准答题卡

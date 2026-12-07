@@ -328,11 +328,23 @@ CREATE TABLE IF NOT EXISTS policy_configs (
   updated_by INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_scope ON policy_configs(school_id, division_id, grade_no);
+-- 职务任期履历（v1.1 T16）：任命、撤销职务、办理离职时写入
+CREATE TABLE IF NOT EXISTS staff_role_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  role_type TEXT NOT NULL,
+  division TEXT DEFAULT '', grade TEXT DEFAULT '', subject TEXT DEFAULT '',
+  start_ts REAL, end_ts REAL DEFAULT 0,
+  appointed_by INTEGER, ended_by INTEGER, end_reason TEXT DEFAULT '',
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_role_history ON staff_role_history(school_id, user_id);
 """
 
 JSON_FIELDS = {
     "class_ids", "layout", "extra", "bbox", "rubric", "solution", "pages",
-    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config", "owner_exclude",
+    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config", "owner_exclude", "former_nos",
 }
 
 _lock = threading.RLock()
@@ -531,6 +543,8 @@ def conn() -> sqlite3.Connection:
             subjects.migrate(_conn)
             from . import policy     # v1.1 T2：策略逐级继承
             policy.migrate(_conn)
+            from . import people     # v1.1 T4 / T16：学生证件与各角色字段
+            people.migrate(_conn)
         return _conn
 
 

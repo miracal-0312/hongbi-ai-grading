@@ -308,10 +308,13 @@ async function renderBindKid() {
       <div><label class="f">家长绑定码</label><input type="text" name="code" required style="text-transform:uppercase;letter-spacing:.1em"></div>
       <div><label class="f">与孩子的关系</label><select name="relation"><option>母亲</option><option>父亲</option><option>其他监护人</option></select></div>
       <button class="btn red" style="align-self:flex-start">绑定</button></form>
-    <div class="card"><h3 style="font-size:17px;margin-bottom:8px">已绑定的孩子</h3>${kids.length ? `<div class="tbl-wrap"><table>${kids.map(k => `<tr><td><b>${esc(k.name)}</b><div class="small muted">${esc(k.school_name || '')} ${esc(k.class_name || '')}</div></td><td>${esc(k.relation)}</td>
-      <td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/kids/${k.id}">查看</a> <button type="button" class="btn ghost sm" data-rel="${k.id}" data-cur="${esc(k.relation)}">改关系</button> <button type="button" class="btn ghost sm" data-unbind="${k.id}">解除</button></td></tr>`).join('')}</table></div>` : '<div class="muted">还没有</div>'}</div></div>`;
+    <div class="card"><h3 style="font-size:17px;margin-bottom:8px">已绑定的孩子</h3>${kids.length ? `<div class="tbl-wrap"><table>${kids.map(k => `<tr><td><b>${esc(k.name)}</b><div class="small muted">${esc(k.school_name || '')} ${esc(k.class_name || '')}</div></td><td>${esc(k.relation)}${k.is_primary ? ' <span class="pill ok" title="班主任的重要通知优先发给主联系人">主联系人</span>' : ''}</td>
+      <td class="n" style="white-space:nowrap"><a class="btn ghost sm" href="#/kids/${k.id}">查看</a>${k.is_primary ? '' : ` <button type="button" class="btn ghost sm" data-prim="${k.id}">设为主联系人</button>`} <button type="button" class="btn ghost sm" data-rel="${k.id}" data-cur="${esc(k.relation)}">改关系</button> <button type="button" class="btn ghost sm" data-unbind="${k.id}">解除</button></td></tr>`).join('')}</table></div>` : '<div class="muted">还没有</div>'}</div></div>`;
   $('#bf').onsubmit = guard(async e => { e.preventDefault(); const r = await api('/api/parent/bind', { method: 'POST', json: Object.fromEntries(new FormData(e.target)) }); toast(`已绑定 ${r.student.name}`); location.hash = `#/kids/${r.student.id}`; });
   main.onclick = guard(async ev => {
+    if (ev.target.dataset.prim) {
+      await api(`/api/parent/children/${ev.target.dataset.prim}`, { method: 'PATCH', json: { is_primary: true } }); toast('您已是这个孩子的主联系人'); return renderBindKid();
+    }
     const rid = ev.target.dataset.rel;
     if (rid) {
       const cur = ev.target.dataset.cur || '家长';

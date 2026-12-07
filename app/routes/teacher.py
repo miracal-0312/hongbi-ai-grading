@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, pipeline, stats, subjects, sysconf, worker
+from .. import auth, campus, db, people, pipeline, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -57,9 +57,13 @@ async def class_student_patch(request: Request):
     if not st:
         raise LookupError("学生不在这个班级")
     b = await body(request)
-    if "name" not in b and "enroll_status" not in b:
+    if not any(k in b for k in ("name", "enroll_status", "id_no", "clear_id_no", "cohort", "category")):
         raise ValueError("没有要修改的内容")
     notes = []
+    pf, pn = people.profile_changes(st, b)        # 证件号、届别、类别（本接口只有班主任及以上能调用）
+    if pf:
+        db.update("students", "id=?", (st["id"],), **pf)
+        notes += pn
     if "name" in b:
         name = str(b.get("name", "")).strip()[:30]
         if not name:
@@ -79,7 +83,7 @@ async def class_student_patch(request: Request):
                 raise ValueError("班级已归档，不能把学生恢复为在读，请先由学校管理员把学生转到在读班级")
             remark = str(b.get("remark") or "").strip()[:60]
             label = campus.ENROLL_STATUSES[new]
-            db.update("students", "id=?", (st["id"],), enroll_status=new)
+            db.update("students", "id=?", (st["id"],), enroll_status=new, **people.status_time_fields(old, new))
             campus.record_class_history(st["id"], st["school_id"], c["id"], st["student_no"],
                                         f"学籍改为{label}" + (f"：{remark}" if remark else ""))
             notes.append(f"学籍 {campus.ENROLL_STATUSES.get(old, old)} → {label}")
@@ -102,7 +106,8 @@ async def class_student_create(request: Request):
     kind = "插班" if b.get("kind") == "transfer" else "新生入学"
     remark = str(b.get("remark") or "").strip()[:60]
     if db.one("SELECT id FROM students WHERE school_id=? AND student_no=?", c["school_id"], no):
-        raise ValueError(f"学号 {no} 在本校已经存在。如果是转班，请联系学校管理员在“学生与家长”中转班")
+        raise ValueError(f"学号 {no} 在本校已经存在（学号永不复用）。如果是转班，请联系学校管理员在“学生与家长”中转班")
+    extra = people.new_student_fields(c["school_id"], c, b)
     account = None
     with db.tx():
         uid = None
@@ -115,7 +120,7 @@ async def class_student_create(request: Request):
         stid = db.insert("students", school_id=c["school_id"], class_id=c["id"], user_id=uid, student_no=no, name=name,
                          bind_code=auth.new_code(8, "students", "bind_code"),
                          activation_code="" if uid else auth.new_code(6, "students", "activation_code"),
-                         enroll_status="active")
+                         enroll_status="active", **extra)
         campus.record_class_history(stid, c["school_id"], c["id"], no, kind + (f"：{remark}" if remark else ""))
     sysconf.audit(request, "student_create", f"{name}（{no}）", f"{c['name']} · {kind}" + ("，已开通账号" if account else ""))
     return ok({"id": stid, "account": account})
@@ -149,7 +154,9 @@ async def class_detail(request: Request):
     can_manage = auth.is_class_manager(u, c["id"])
     ct = db.one("SELECT subject, is_head FROM class_teachers WHERE class_id=? AND user_id=?", c["id"], u["id"]) if (not u.get("acting_super") and u["role"] in ("teacher", "admin")) else None
     students = class_students(c["id"])
+    see = people.can_see_sensitive(u, c["id"])
     for s in students:
+        people.apply_student_view(s, see)
         if s["registered"]:
             s["activation_code"] = ""
         if not can_manage:
@@ -157,9 +164,9 @@ async def class_detail(request: Request):
             s["activation_code"] = ""
         else:   # 班级管理者（校长、本学部负责人、班主任）可以看到并解除家长绑定
             s["parent_list"] = [{**p, "phone": (p["phone"][:3] + "****" + p["phone"][-4:]) if len(p.get("phone") or "") >= 7 else (p.get("phone") or "")}
-                                for p in db.q("""SELECT u.id, u.name, u.phone, p.relation, p.created_at FROM parent_links p
-                                                 JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.created_at""", s["id"])]
-    return ok({"class": c, "students": students, "can_manage": can_manage,
+                                for p in db.q("""SELECT u.id, u.name, u.phone, p.relation, p.created_at, p.is_primary, p.bind_method FROM parent_links p
+                                                 JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", s["id"])]
+    return ok({"class": c, "students": students, "can_manage": can_manage, "can_see_sensitive": see,
                "is_head": bool(ct and ct.get("is_head")), "subject": (ct["subject"] if ct else "")})
 
 
@@ -198,6 +205,38 @@ async def reset_activation_code(request: Request):
 
 
 @auth.require("teacher", "admin")
+async def student_id_reveal(request: Request):
+    """查看学生完整证件号：班主任及以上（校长、本学部负责人、本年级负责人、本班班主任）；每次查看写操作日志。"""
+    u = me(request)
+    c = auth.check_class(u, pint(request))
+    st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", pint(request, "sid"), c["id"])
+    if not st:
+        raise LookupError("学生不在这个班级")
+    if not people.can_see_sensitive(u, c["id"]):
+        raise PermissionError("只有班主任及以上可以查看完整证件号")
+    if not st.get("id_no_last4"):
+        raise LookupError("这位学生还没有登记证件号")
+    sysconf.audit(request, "student_id_view", f"{st['name']}（{st['student_no']}）", f"{c['name']}，查看完整证件号", school_id=c["school_id"])
+    return ok({"id_type": st["id_type"], "id_type_name": people.ID_TYPES.get(st["id_type"], ""), "id_no": people.reveal(st)})
+
+
+@auth.require("teacher", "admin")
+async def class_parent_primary(request: Request):
+    """班主任（及校长、本学部负责人）设置本班学生的主联系人。"""
+    u = me(request)
+    c = auth.check_class(u, pint(request), manage=True)
+    b = await body(request)
+    st = db.one("SELECT * FROM students WHERE id=? AND class_id=?", int(b.get("student_id") or 0), c["id"])
+    if not st:
+        raise LookupError("学生不在这个班级")
+    pid = int(b.get("parent_id") or 0)
+    people.set_primary(st["id"], pid)
+    parent = db.one("SELECT name FROM users WHERE id=?", pid) or {"name": "?"}
+    sysconf.audit(request, "parent_primary", st["name"], f"{c['name']}：主联系人改为 {parent['name']}", school_id=c["school_id"])
+    return ok()
+
+
+@auth.require("teacher", "admin")
 async def class_unlink_parent(request: Request):
     """班级管理者（校长、本学部负责人、班主任）解除本班学生与家长的绑定（绑定码泄露、陌生人冒绑时使用）。"""
     u = me(request)
@@ -207,7 +246,7 @@ async def class_unlink_parent(request: Request):
     if not st:
         raise LookupError("学生不在这个班级")
     parent = db.one("SELECT name FROM users WHERE id=?", int(b.get("parent_id") or 0)) or {"name": "?"}
-    db.run("DELETE FROM parent_links WHERE student_id=? AND parent_id=?", st["id"], int(b.get("parent_id") or 0))
+    people.unlink_parent(int(b.get("parent_id") or 0), st["id"])
     # 解绑后顺便更换绑定码，避免泄露的旧码被再次使用
     db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))
     sysconf.audit(request, "parent_unlink", f'{st["name"]} ↔ {parent["name"]}', f"{c['name']}，已同时更换绑定码", school_id=c["school_id"])
@@ -840,6 +879,8 @@ routes = [
     Route("/api/students/{id:int}/bind-code/reset", reset_bind_code, methods=["POST"]),
     Route("/api/students/{id:int}/activation-code/reset", reset_activation_code, methods=["POST"]),
     Route("/api/classes/{id:int}/parent-links/delete", class_unlink_parent, methods=["POST"]),
+    Route("/api/classes/{id:int}/parent-links/primary", class_parent_primary, methods=["POST"]),
+    Route("/api/classes/{id:int}/students/{sid:int}/id-no", student_id_reveal),
     Route("/api/students/{id:int}/profile", student_profile),
     Route("/api/exams", exams_list), Route("/api/exams", exams_create, methods=["POST"]),
     Route("/api/exams/{id:int}", exam_get), Route("/api/exams/{id:int}", exam_patch, methods=["PATCH"]),

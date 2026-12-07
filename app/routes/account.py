@@ -121,8 +121,10 @@ async def register(request: Request):
                 if st:
                     db.update("students", "id=?", (st["id"],), user_id=uid, class_id=st["class_id"] or cls["id"], activation_code="")
                 else:
+                    from .. import people
                     new_st = db.insert("students", school_id=cls["school_id"], class_id=cls["id"], user_id=uid, student_no=no, name=name,
-                                       bind_code=auth.new_code(8, "students", "bind_code"), enroll_status="active")
+                                       bind_code=auth.new_code(8, "students", "bind_code"), enroll_status="active",
+                                       cohort=people.cohort_of_class(cls))
                     campus.record_class_history(new_st, cls["school_id"], cls["id"], no, "自助注册建档")
         elif role == "parent":
             st = None
@@ -137,7 +139,8 @@ async def register(request: Request):
             with db.tx():
                 uid = auth.create_user("parent", b.get("login"), b.get("password"), name, None, b.get("phone", ""))
                 if st:
-                    db.insert("parent_links", parent_id=uid, student_id=st["id"], relation=str(b.get("relation") or "家长")[:10], created_at=db.now())
+                    from .. import people
+                    people.link_parent(uid, st["id"], str(b.get("relation") or "家长"), "register")
                     db.update("students", "id=?", (st["id"],), bind_code=auth.new_code(8, "students", "bind_code"))   # 绑定码用后即换
         else:
             raise ValueError("请选择注册身份")
