@@ -344,7 +344,7 @@ CREATE INDEX IF NOT EXISTS idx_role_history ON staff_role_history(school_id, use
 
 JSON_FIELDS = {
     "class_ids", "layout", "extra", "bbox", "rubric", "solution", "pages",
-    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config", "owner_exclude", "former_nos",
+    "step_scores", "step_comments", "marks", "raw", "issues", "scope_values", "config", "owner_exclude", "former_nos", "ai_ref_steps", "pending_marks",
 }
 
 _lock = threading.RLock()
@@ -551,6 +551,8 @@ def conn() -> sqlite3.Connection:
             candidates.migrate(_conn)
             from . import assigned     # v1.1 T7：原始分与赋分
             assigned.migrate(_conn)
+            from . import scoring      # v1.1 T9：AI 参考分 + 老师打分
+            scoring.migrate(_conn)
         return _conn
 
 

@@ -58,7 +58,8 @@ def exam_stats(exam_id: int, class_id: int | None = None, allowed_class_ids: lis
     totals = [float(s["total"] or 0) for s in subs]
     mx = float(subs[0]["max_total"] or sum(float(q["score"] or 0) for q in qs) or 1)
     ids = [s["id"] for s in subs]
-    items = db.q(f"SELECT submission_id, qno, score, max_score, correct, error_type FROM items WHERE submission_id IN ({','.join('?' * len(ids))})", *ids)
+    # 主观题还没有老师打分（score 为空）的不计入题目统计（v1.1 T9）
+    items = db.q(f"SELECT submission_id, qno, score, max_score, correct, error_type FROM items WHERE score IS NOT NULL AND submission_id IN ({','.join('?' * len(ids))})", *ids)
     by_q: dict[str, list] = defaultdict(list)
     for it in items:
         by_q[it["qno"]].append(it)
@@ -135,7 +136,7 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
     sub_weak_kps: dict[int, list[str]] = {}
     for s in subs:
         items = db.q("""SELECT i.id, i.qno, i.score, i.max_score, i.correct, i.error_type, q.knowledge, q.stem FROM items i
-                        LEFT JOIN questions q ON q.exam_id=? AND q.qno=i.qno WHERE i.submission_id=? ORDER BY i.id""", s["exam_id"], s["id"])
+                        LEFT JOIN questions q ON q.exam_id=? AND q.qno=i.qno WHERE i.submission_id=? AND i.score IS NOT NULL ORDER BY i.id""", s["exam_id"], s["id"])
         sub_kp_loss: dict[str, float] = defaultdict(float)
         for it in items:
             ok = _is_correct(it)

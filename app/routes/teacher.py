@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import assigned, auth, campus, candidates, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
+from .. import assigned, auth, campus, candidates, db, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -355,6 +355,10 @@ async def exams_create(request: Request):
         _check_group(u["school_id"], group_id, cids)
     subj = _subject_fields(u["school_id"], b.get("subject") or "数学")
     mode = assigned.mode_fields({"school_id": u["school_id"], **subj}, b)      # v1.1 T7：原始分 / 赋分
+    gm = b.get("grading_mode") or "teacher_only"                                # v1.1 T9：是否双评
+    if gm not in scoring.GRADING_MODES:
+        raise ValueError("阅卷方式只能是老师打分或双评")
+    mode["grading_mode"] = gm
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
                     term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
                     title=str(b.get("title") or "").strip() or "未命名考试", kind=kind,
@@ -375,6 +379,7 @@ async def exam_get(request: Request):
     out["can_grade"] = out["can_edit"] or out["is_grader"]
     # 只因盲评协批身份进入的老师：只能用“按题复核”，答卷列表和成绩分析不开放
     out["blind_grader_only"] = bool(out["is_grader"] and not out["can_edit"] and auth.exam_visible_class_ids(u, e) == [])
+    out["grading_mode"] = e.get("grading_mode") or "teacher_only"
     out["score_mode"] = e.get("score_mode") or "raw"
     out["score_rule_id"], out["score_rule_version"], out["assigned_at"] = e.get("score_rule_id"), e.get("score_rule_version"), e.get("assigned_at") or 0
     if out["score_mode"] == "assigned":
@@ -396,6 +401,12 @@ async def exam_patch(request: Request):
         fields["rule"] = b["rule"]
     if "blind_review" in b:
         fields["blind_review"] = 1 if b["blind_review"] else 0
+    if "grading_mode" in b:
+        if b["grading_mode"] not in scoring.GRADING_MODES:
+            raise ValueError("阅卷方式只能是老师打分或双评")
+        if b["grading_mode"] != (e.get("grading_mode") or "teacher_only"):
+            fields["grading_mode"] = b["grading_mode"]
+            sysconf.audit(request, "exam_score_mode", e["title"], "阅卷方式改为" + scoring.GRADING_MODES[b["grading_mode"]] + "（已批改的答卷不变，重新批改后生效）")
     if "term_id" in b:
         tid = int(b["term_id"]) if b["term_id"] else None
         if tid and not db.one("SELECT id FROM terms WHERE id=? AND school_id=?", tid, u["school_id"]):
@@ -659,7 +670,9 @@ async def submissions_list(request: Request):
         if r["student_id"]:
             counts[r["student_id"]] = counts.get(r["student_id"], 0) + 1
     asg = assigned.ensure(e)          # v1.1 T7：赋分考试附上赋分（只对已发布答卷计算）
+    pend = scoring.pending_by_submission(e["id"])   # v1.1 T9：待老师打分的主观题数
     for r in rows:
+        r["ungraded"] = pend.get(r["id"], 0)
         r["dup"] = counts.get(r["student_id"], 0) > 1
         r["dup_old"] = r["dup"] and latest[r["student_id"]] != r["id"]      # 重复答卷中较早的一份（统计不计入）
         a = asg.get(r["student_id"]) if r["student_id"] and r["published"] and not r["dup_old"] else None
@@ -698,11 +711,15 @@ def submission_payload(sid: int, for_family: bool = False) -> dict:
     rgs = db.q("SELECT page_no, qno, kind, bbox FROM regions WHERE exam_id=? AND COALESCE(qno,'')!=''", sub["exam_id"])
     st = db.one("""SELECT s.id, s.name, s.student_no, c.name AS class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id
                    WHERE s.id=?""", sub["student_id"]) if sub["student_id"] else None
+    for it in items:
+        it["ungraded"] = scoring.official_score(it) is None
+        it["score_source_label"] = scoring.SOURCE_LABELS.get(it.get("score_source") or "", "")
     if for_family:
         for k in ("raw", "issues", "source_name"):
             sub.pop(k, None)
         for it in items:
-            it.pop("crop", None)
+            for k in ("crop", "ai_ref_score", "ai_ref_steps", "ai_ref_comment", "pending_marks", "graded_by", "score_source", "score_source_label"):
+                it.pop(k, None)
     return {"submission": sub, "exam": exam, "items": items, "questions": qs, "regions": rgs, "student": st}
 
 
@@ -762,20 +779,27 @@ async def submission_patch(request: Request):
             sc = max(0.0, min(mx, float(it["score"])))
             if steps is None and row["step_scores"] and abs(sc - float(row["score"] or 0)) > 1e-9:
                 fields["step_scores"] = []                        # 只改了总分：旧的分步得分已不再成立
-            fields.update(score=sc, correct=int(mx > 0 and sc >= mx),
-                          marks=pipeline.retick_marks(row["marks"], sc, mx, steps, qrub.get(row["qno"])))
+            fields.update(score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(u["id"]),   # 老师打分（v1.1 T9）
+                          marks=pipeline.retick_marks(row["marks"] or row.get("pending_marks") or [], sc, mx, steps, qrub.get(row["qno"])))
+        elif row.get("subjective") and it.get("confirm"):
+            # 单纯“确认”主观题：只有已经有分数（升级前 AI 给分待确认）时，才算老师确认了这个分数
+            if row["score"] is None:
+                raise ValueError(f"第 {row['qno']} 题还没有打分：请输入分数，或点“采用参考分”后再确认")
+            fields.update(**scoring.teacher_fields(u["id"]))
         if "feedback" in it:
             fields["feedback"] = str(it["feedback"])[:2000]
         db.update("items", "id=?", (row["id"],), **fields)
         if "score" in fields and sub.get("published"):   # 已发布答卷的改分留痕并通知学生家长（H3）
             from .campus import _log_grade_change
             _log_grade_change(request, e, sub, row, float(row["score"] or 0), float(fields["score"]), "答卷复核页")
-    if b.get("review_all"):
+    if b.get("review_all"):            # “全部确认”只确认客观题；主观题必须逐题打分（v1.1 T9）
         db.run("UPDATE items SET reviewed=1 WHERE submission_id=?", sid)
     pipeline.recompute_total(sid)
     if "published" in b:
         if b["published"] and not db.one("SELECT student_id FROM submissions WHERE id=?", sid)["student_id"]:
             raise ValueError("请先为这份答卷选择学生，再发布")
+        if b["published"]:
+            scoring.check_publishable(sid)
         was_pub = bool(sub.get("published"))
         now_pub = int(bool(b["published"]))
         db.update("submissions", "id=?", (sid,), published=now_pub)
@@ -863,16 +887,20 @@ async def exam_publish(request: Request):
             db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks})", *valid_ids)
             for i in valid_ids:
                 pipeline.recompute_total(i)
-    newly_pub = [
-        r["id"] for r in db.q(
-            f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
-            e["id"], *idargs,
-        )
-    ]
-    db.run(f"UPDATE submissions SET published=1 WHERE exam_id=? AND status='done' AND student_id IS NOT NULL{cond}{idcond}", e["id"], *idargs)
+    # v1.1 T9：还有主观题没有老师打分的答卷不发布
+    pend = scoring.pending_by_submission(e["id"])
+    cand = [r["id"] for r in db.q(
+        f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
+        e["id"], *idargs)]
+    newly_pub = [i for i in cand if not pend.get(i)]
+    # 提示：有多少份因为主观题待老师打分而没有发布（包括“发布全部已复核”时被跳过的）
+    skipped = sum(1 for r in db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{idcond}",
+                                  e["id"], *idargs) if pend.get(r["id"]))
     if newly_pub:
+        db.run(f"UPDATE submissions SET published=1 WHERE id IN ({','.join('?' * len(newly_pub))})", *newly_pub)
         _notify_published(e, newly_pub)
-    return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
+    return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"],
+               "skipped_ungraded": skipped})
 
 
 @auth.require("teacher")
@@ -912,6 +940,13 @@ async def exam_stats(request: Request):
     allowed = auth.exam_visible_class_ids(u, e)
     cid = request.query_params.get("class_id")
     return ok(stats.exam_stats(e["id"], int(cid) if cid else None, allowed_class_ids=allowed))
+
+
+@auth.require("teacher", "admin")
+async def exam_ai_deviation(request: Request):
+    """本场考试 AI 参考分与老师打分的偏差（逐题）。"""
+    e = auth.check_exam(me(request), pint(request))
+    return ok({"grading_mode": e.get("grading_mode") or "teacher_only", **scoring.deviation(exam_id=e["id"])})
 
 
 @auth.require("teacher", "admin")
@@ -971,7 +1006,7 @@ routes = [
     Route("/api/exams/{id:int}/publish", exam_publish, methods=["POST"]),
     Route("/api/exams/{id:int}/regrade", exam_regrade, methods=["POST"]),
     Route("/api/exams/{id:int}/coverage", exam_coverage),
-    Route("/api/exams/{id:int}/stats", exam_stats), Route("/api/exams/{id:int}/scores.csv", exam_csv),
+    Route("/api/exams/{id:int}/stats", exam_stats), Route("/api/exams/{id:int}/ai-deviation", exam_ai_deviation), Route("/api/exams/{id:int}/scores.csv", exam_csv),
     Route("/api/submissions/{id:int}", submission_get), Route("/api/submissions/{id:int}", submission_patch, methods=["PATCH"]),
     Route("/api/submissions/{id:int}", submission_delete, methods=["DELETE"]),
     Route("/api/submissions/{id:int}/regrade", submission_regrade, methods=["POST"]),

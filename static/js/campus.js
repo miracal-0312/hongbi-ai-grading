@@ -246,12 +246,13 @@ async function renderExamGroupDetail(id) {
 }
 
 /* ---------------------------------------------------------------- 3. 按题流水复核 & 协同阅卷（Gradescope 模式） */
-let QG_STATE = { qno: '', onlyReview: false, reveal: false };
+let QG_STATE = { qno: '', onlyReview: false, onlyUngraded: false, reveal: false };
 window.tabByQuestion = async function tabByQuestion(e) {
   const T = $('#tab');
   const params = new URLSearchParams();
   if (QG_STATE.qno) params.set('qno', QG_STATE.qno);
   if (QG_STATE.onlyReview) params.set('only_review', '1');
+  if (QG_STATE.onlyUngraded) params.set('only_ungraded', '1');
   if (QG_STATE.reveal) params.set('reveal', '1');
   const d = await api(`/api/exams/${e.id}/by-question?${params}`);
   const curQ = d.question;
@@ -264,28 +265,33 @@ window.tabByQuestion = async function tabByQuestion(e) {
         <b>按题流水复核</b>
         ${d.exam.blind_review ? `<span class="pill ink">${d.blind ? '匿名盲评中' : '已临时显名'}</span>` : ''}
         <label class="small" style="cursor:pointer"><input type="checkbox" id="qg_only" ${QG_STATE.onlyReview ? 'checked' : ''}> 仅看待复核</label>
+        <label class="small" style="cursor:pointer"><input type="checkbox" id="qg_ung" ${QG_STATE.onlyUngraded ? 'checked' : ''}> 仅看待老师打分</label>
+        <span class="small muted">主观题的正式分数由老师打，AI 参考分不计入成绩</span>
         ${d.exam.blind_review && d.is_owner ? `<label class="small" style="cursor:pointer"><input type="checkbox" id="qg_rev" ${QG_STATE.reveal ? 'checked' : ''}> 显示学生姓名</label>` : ''}
         ${d.is_owner ? '<button class="btn alt sm" id="qg_graders" style="margin-left:auto">分配协同阅卷 / 盲评设置</button>' : ''}
       </div>
-      <div class="row" id="qg_qs" style="gap:6px">${d.questions.map(q => `<button type="button" class="btn ${String(q.qno) === String(curQ?.qno) ? '' : 'ghost'} sm" data-q="${esc(q.qno)}">第 ${esc(q.qno)} 题${q.pending ? ` <span class="pill warn">${q.pending}</span>` : ''}</button>`).join('') || '<span class="muted small">还没有可复核的题目</span>'}</div>
+      <div class="row" id="qg_qs" style="gap:6px">${d.questions.map(q => `<button type="button" class="btn ${String(q.qno) === String(curQ?.qno) ? '' : 'ghost'} sm" data-q="${esc(q.qno)}">第 ${esc(q.qno)} 题${q.ungraded ? ` <span class="pill red" title="待老师打分">${q.ungraded}</span>` : q.pending ? ` <span class="pill warn">${q.pending}</span>` : ''}</button>`).join('') || '<span class="muted small">还没有可复核的题目</span>'}</div>
       ${curQ ? `<div class="small" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
         <b>第 ${esc(curQ.qno)} 题</b>（${QTYPE[curQ.qtype] || ''} · 满分 ${fmt(curQ.score)} 分）　<b>标准答案：</b>${esc(curQ.answer || '—')}
         ${curQ.stem ? `<div class="muted" style="margin-top:4px">${esc(curQ.stem)}</div>` : ''}
       </div>` : ''}
     </div>
-    <div id="qg_list">${d.items.length ? d.items.map((it, idx) => `<div class="card" data-item="${it.id}" style="margin-bottom:10px;border-left:4px solid ${it.needs_review && !it.reviewed ? 'var(--warn)' : it.correct ? 'var(--ok)' : 'var(--line)'}">
+    <div id="qg_list">${d.items.length ? d.items.map((it, idx) => `<div class="card" data-item="${it.id}" style="margin-bottom:10px;border-left:4px solid ${it.ungraded ? 'var(--red)' : it.needs_review && !it.reviewed ? 'var(--warn)' : it.correct ? 'var(--ok)' : 'var(--line)'}">
       <div class="row" style="margin-bottom:8px">
         <b>#${idx + 1} · ${esc(it.student_label)}</b>
         ${it.class_name ? `<span class="pill">${esc(it.class_name)}</span>` : ''}
-        ${it.needs_review && !it.reviewed ? '<span class="pill warn">待复核</span>' : it.reviewed ? '<span class="pill ok">已复核</span>' : ''}
+        ${it.ungraded ? '<span class="pill red">待老师打分</span>' : it.needs_review && !it.reviewed ? '<span class="pill warn">待复核</span>' : it.reviewed ? '<span class="pill ok">已复核</span>' : ''}
+        ${it.score_source === 'teacher' ? '<span class="pill ok">老师打分</span>' : ''}
         <span class="small muted" style="margin-left:auto">AI 识别答案：<b>${esc(it.student_answer || '（空）')}</b></span>
       </div>
       <div class="grid2" style="grid-template-columns:minmax(0,1.2fr) minmax(260px,1fr);gap:12px;align-items:start">
         <div>${it.crop ? `<img src="/${esc(it.crop)}" alt="作答切图" style="max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff">` : `<div class="paper small" style="padding:10px">${esc(it.recognized || it.student_answer || '（客观题或无切图）')}</div>`}</div>
         <div style="display:flex;flex-direction:column;gap:8px">
           ${rub.length && curQ.qtype === 'solve' ? rub.map((r, j) => `<div class="row" style="flex-wrap:nowrap;gap:6px"><span class="small" style="flex:1">${esc(r.point || `步骤 ${j + 1}`)}</span>
-            <input type="number" class="qg-step" data-j="${j}" step="0.5" min="0" max="${r.score}" value="${(it.step_scores || [])[j] ?? 0}" ${canGrade ? '' : 'disabled'} style="width:72px;min-height:30px;padding:2px 6px"><span class="small muted">/ ${fmt(r.score)}</span></div>`).join('')
-          : `<div class="row"><label class="small">本题得分</label><input type="number" class="qg-score" step="0.5" min="0" max="${it.max_score}" value="${it.score}" ${canGrade ? '' : 'disabled'} style="width:90px;min-height:32px;padding:2px 8px"><span class="small muted">/ ${fmt(it.max_score)}</span></div>`}
+            <input type="number" class="qg-step" data-j="${j}" step="0.5" min="0" max="${r.score}" value="${it.ungraded ? '' : (it.step_scores || [])[j] ?? 0}" placeholder="${it.ungraded ? '打分' : ''}" ${canGrade ? '' : 'disabled'} style="width:72px;min-height:30px;padding:2px 6px"><span class="small muted">/ ${fmt(r.score)}</span></div>`).join('')
+          : `<div class="row"><label class="small">本题得分</label><input type="number" class="qg-score" step="0.5" min="0" max="${it.max_score}" value="${it.score ?? ''}" placeholder="${it.ungraded ? '打分' : ''}" ${canGrade ? '' : 'disabled'} style="width:90px;min-height:32px;padding:2px 8px"><span class="small muted">/ ${fmt(it.max_score)}</span></div>`}
+          ${it.ai_ref_score != null ? `<div class="small" style="background:#eef2fb;border-radius:8px;padding:6px 10px"><b>AI 参考分 ${fmt(it.ai_ref_score)}</b> / ${fmt(it.max_score)}${(it.ai_ref_steps || []).length ? `<span class="muted">（分步 ${it.ai_ref_steps.map(fmt).join(' + ')}）</span>` : ''}<span class="muted"> · 仅供参考</span>
+            ${it.ai_ref_comment ? `<div class="muted">${esc(it.ai_ref_comment)}</div>` : ''}${canGrade && it.ungraded ? `<button type="button" class="btn ghost sm" style="margin-top:4px" data-qadopt="${it.id}">填入参考分</button>` : ''}</div>` : ''}
           <div><input type="text" class="qg-fb" value="${esc(it.feedback || '')}" placeholder="评语（选填，回车保存）" ${canGrade ? '' : 'disabled'}></div>
           ${canGrade && it.published && !d.is_owner ? '<div class="small muted">成绩已发布，只有出卷老师可以修改</div>'
             : canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button></div>` : ''}
@@ -294,6 +300,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
     </div>`).join('') : '<div class="card empty">当前筛选条件下没有答卷记录</div>'}</div>`;
 
   $('#qg_only').onchange = ev => { QG_STATE.onlyReview = ev.target.checked; tabByQuestion(e); };
+  $('#qg_ung').onchange = ev => { QG_STATE.onlyUngraded = ev.target.checked; tabByQuestion(e); };
   const rev = $('#qg_rev'); if (rev) rev.onchange = ev => { QG_STATE.reveal = ev.target.checked; tabByQuestion(e); };
   $('#qg_qs').onclick = ev => {
     const b = ev.target.closest('[data-q]'); if (!b) return;
@@ -313,8 +320,10 @@ window.tabByQuestion = async function tabByQuestion(e) {
         payload.score = overrideScore === 'full' ? +$('.qg-score', card).max : 0;
       }
     } else if (stepIns.length) {
+      if (stepIns.some(inp => inp.value === '')) throw new Error('请给每个得分点打分（没有得分填 0）');
       payload.step_scores = stepIns.map(inp => +inp.value || 0);
     } else {
+      if ($('.qg-score', card).value === '') throw new Error('请先输入本题得分');
       payload.score = +$('.qg-score', card).value || 0;
     }
     await api(`/api/exams/${e.id}/items/${iid}`, { method: 'PATCH', json: payload });
@@ -327,6 +336,13 @@ window.tabByQuestion = async function tabByQuestion(e) {
     if (t.dataset.qsave) return saveCard(card, null);
     if (t.dataset.qfull) return saveCard(card, 'full');
     if (t.dataset.qzero) return saveCard(card, 'zero');
+    if (t.dataset.qadopt) {          // 只是把参考分填进输入框，老师确认后点“保存并确认”才算打分
+      const it = d.items.find(x => x.id === +t.dataset.qadopt), stepIns = $$('.qg-step', card), rs = it.ai_ref_steps || [];
+      if (stepIns.length && rs.length === stepIns.length) stepIns.forEach((inp, j) => inp.value = rs[j]);
+      else if ($('.qg-score', card)) $('.qg-score', card).value = it.ai_ref_score;
+      else return toast('参考分没有分步得分，请按得分点手动打分', true);
+      toast('已填入参考分，核对后点“保存并确认”');
+    }
   });
   $('#qg_list').onkeydown = guard(async ev => {
     if (ev.key !== 'Enter') return;

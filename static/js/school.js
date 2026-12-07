@@ -12,6 +12,26 @@ function formatStaffRoles(roles) {
   }).join(' ');
 }
 
+/* 阅卷改造（v1.1 T9）：升级前 AI 主观题分数的处理 + AI 参考分偏差，校长可见 */
+const QTYPE_S = { choice: '单选', multi: '多选', fill: '填空', solve: '解答' };
+async function renderScoringCard() {
+  const el = $('#scoringcard'); if (!el) return;
+  const r = await api('/api/school/scoring'), L = r.legacy, D = r.deviation;
+  if (!L.ai_legacy && !L.ai_pending && !D.overall.n) return;
+  el.innerHTML = `<div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">主观题阅卷</h3>
+    <div class="small muted" style="margin-bottom:8px">本校规则：AI 不给主观题打分，正式分数由老师打；开启双评的考试，AI 只给参考分。</div>
+    ${L.ai_legacy || L.ai_pending ? `<div class="paper small" style="padding:10px 12px;margin-bottom:10px">
+      <b>升级前的 AI 主观题分数</b>：已发布的 ${L.ai_legacy} 道题保持原样（标记为“升级前分数”）；未发布、未复核的 ${L.ai_pending} 道题等待老师确认。
+      ${L.ai_pending ? `<div class="row" style="margin-top:6px">老师可以在复核页逐题“确认这个分数”，也可以全部清空，让老师重新打分（AI 分数保留为参考分）。<button class="btn ghost sm" id="clearpend" style="color:var(--red)">清空 ${L.ai_pending} 道待确认的 AI 分数</button></div>` : ''}</div>` : ''}
+    ${D.overall.n ? `<b class="small">AI 参考分偏差（老师已打分的 ${D.overall.n} 道主观题）</b>
+      <div class="tbl-wrap"><table class="small"><tr><th>学科</th><th>题型</th><th class="n">题数</th><th class="n">完全一致</th><th class="n">±1 分以内</th><th class="n">平均绝对偏差</th><th class="n">平均偏差（AI−老师）</th></tr>
+      ${D.by_subject_type.map(x => `<tr><td>${esc(x.subject)}</td><td>${QTYPE_S[x.qtype] || esc(x.qtype)}</td><td class="n">${x.n}</td><td class="n">${pct(x.agree_rate)}</td><td class="n">${pct(x.within_1)}</td><td class="n">${fmt(x.mean_abs)}</td><td class="n">${x.bias > 0 ? '+' : ''}${fmt(x.bias)}</td></tr>`).join('')}</table></div>` : ''}</div>`;
+  const b = $('#clearpend'); if (b) b.onclick = guard(async () => {
+    if (!confirm(`清空 ${L.ai_pending} 道未发布主观题的升级前 AI 分数？这些题会变成“待老师打分”，AI 分数保留为参考分。`)) return;
+    const x = await api('/api/school/scoring/clear-pending', { method: 'POST' }); toast(`已清空 ${x.cleared} 道题，等待老师打分`); renderScoringCard();
+  });
+}
+
 /* ---------------------------------------------------------------- 学校概览 */
 let OVF = { term_id: '', days: '', division: '', grade: '', subject: '' };
 async function renderSchool() {
@@ -48,6 +68,7 @@ async function renderSchool() {
       <div class="tbl-wrap"><table><tr><th>学部 / 年级</th><th class="n">班级数</th><th class="n">学生数</th><th class="n">答卷数</th><th style="width:28%">平均得分率</th><th class="n">及格率</th><th class="n">优秀率</th></tr>
       ${d.by_grade.map(g => `<tr><td>${g.division ? `<span class="pill">${esc(g.division)}</span> ` : ''}<b>${esc(g.grade)}</b></td><td class="n">${g.classes}</td><td class="n">${g.students}</td><td class="n">${g.graded}</td>
         <td>${rateBar(g.rate)}</td><td class="n">${pct(g.pass_rate)}</td><td class="n">${pct(g.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
+    <div id="scoringcard"></div>
     <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr))">
       <div class="card"><div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">各班成绩</h3>${d.archived_classes ? `<a class="small muted" href="#/classes">含 ${d.archived_classes} 个已归档/毕业班 →</a>` : ''}</div>
         ${d.snapshot_uncertain ? `<div class="small muted" style="margin:-4px 0 8px">说明：升级前的 ${d.snapshot_uncertain} 份答卷查不到学生当时所在的班级（没有学籍履历），按学生现在的班级统计。</div>` : ''}${d.classes.length ? `<div class="tbl-wrap"><table><tr><th>班级</th><th class="n">学生</th><th class="n">答卷</th><th style="width:38%">平均得分率</th><th></th></tr>
@@ -56,6 +77,7 @@ async function renderSchool() {
       <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<div class="tbl-wrap"><table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">待复核</th><th class="n">得分率</th></tr>
         ${d.recent_exams.map(e => `<tr><td><a href="#/exam/${e.id}/stats">${esc(e.title)}</a><div class="small muted">${esc(e.subject || '')} · ${fmtDate(e.created_at)}</div></td>
           <td>${esc(e.teacher || '')}${e.teacher_status && e.teacher_status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}</td><td class="n">${e.graded}</td><td class="n">${e.review || ''}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table></div>` : '<div class="muted">暂无</div>'}</div></div>`;
+  if (d.is_principal) renderScoringCard();
   const rst = $('#reset'); if (rst) rst.onclick = guard(async () => { if (!confirm('重置教师邀请码？旧码立即失效，已注册的教师不受影响。')) return; await api('/api/school/teacher-code/reset', { method: 'POST' }); toast('已重置'); renderSchool(); });
   $('#ovf').onchange = e => { OVF = { term_id: '', days: '', division: '', grade: '', subject: '', ...Object.fromEntries(new FormData(e.currentTarget)) }; renderSchool(); };
   $('#expcsv').onclick = () => download('/api/school/scores.csv?' + new URLSearchParams(OVF), `${d.school.name}_成绩汇总.csv`);

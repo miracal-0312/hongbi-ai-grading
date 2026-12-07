@@ -81,6 +81,7 @@ async function newExamModal() {
       <label><input type="radio" name="kind" value="B"><b>在试卷上作答</b><div class="small muted">上传原卷作为模板，学生直接在试卷上写。适合日常作业和周测。</div></label></div></div>
     <div><label class="f">评分规则</label><select name="rule"><option value="answer_first">答案优先：最终答案错误，本题记 0 分</option><option value="steps">按步骤给分：每个得分点独立判分</option></select></div>
     ${scoreModeField({}, rules)}
+    ${gradingModeField({})}
     <fieldset id="lay" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px"><legend class="small muted">答题卡版式（之后可以修改）</legend>
       <div class="grid2"><div><label class="f">单选题数</label><input type="number" name="choice" value="8" min="0" max="40"></div>
       <div><label class="f">多选题数</label><input type="number" name="multi" value="3" min="0" max="20"></div>
@@ -95,7 +96,7 @@ async function newExamModal() {
   f.onsubmit = guard(async e => {
     e.preventDefault();
     const body = {
-      title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value,
+      title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value, grading_mode: f.grading_mode.value,
       class_ids: $$('input[name=cls]:checked', m).map(x => +x.value),
       term_id: f.term_id?.value ? +f.term_id.value : undefined,
       group_id: f.group_id?.value ? +f.group_id.value : undefined,
@@ -105,6 +106,16 @@ async function newExamModal() {
     const r = await api('/api/exams', { method: 'POST', json: body });
     m.remove(); location.hash = `#/exam/${r.id}/${body.kind === 'A' ? 'key' : 'tpl'}`;
   });
+}
+
+/* 阅卷方式（v1.1 T9）：任何场景 AI 都不给主观题正式分 */
+const GRADING_MODE = { teacher_only: '老师打分', ai_assist: '双评：AI 参考 + 老师打分' };
+function gradingModeField(e) {
+  const v = e.grading_mode || 'teacher_only';
+  return `<div><label class="f">主观题阅卷方式</label><select name="grading_mode">
+    <option value="teacher_only" ${v === 'teacher_only' ? 'selected' : ''}>老师打分（主观题不调用 AI）</option>
+    <option value="ai_assist" ${v === 'ai_assist' ? 'selected' : ''}>双评：AI 给参考分，老师打正式分</option></select>
+    <div class="small muted" style="margin-top:4px">客观题（选择、填空）由系统自动判分。解答题的正式分数只能由老师打，AI 参考分不会计入成绩。</div></div>`;
 }
 
 /* ---------------------------------------------------------------- 考试详情 */
@@ -121,6 +132,7 @@ async function renderExam(id, tab) {
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
     <span class="small muted">${esc(e.subject || '')}</span>
     ${e.score_mode === 'assigned' ? `<span class="pill ink" title="${esc(e.score_rule_name || '')}（第 ${e.score_rule_version} 版）">赋分</span>` : ''}
+    <span class="pill ${e.grading_mode === 'ai_assist' ? 'ink' : ''}" title="主观题正式分数由老师打">${GRADING_MODE[e.grading_mode] || GRADING_MODE.teacher_only}</span>
     ${e.can_edit ? `<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>
       <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="candlist">考号名单</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span> <button class="btn ghost sm" id="candlist">考号名单</button>'}</div>
     ${e.score_mode === 'assigned' && e.score_rule_outdated && e.can_edit ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;background:var(--warnsoft)">学校修改了赋分规则“${esc(e.score_rule_name)}”。本场考试仍按选定时的第 ${e.score_rule_version} 版计算。<button class="btn sm" id="rulenew">改用最新版本</button></div>` : ''}
@@ -168,6 +180,8 @@ async function editExamModal() {
     ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${e.term_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
     ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
     ${scoreModeField(e, rules)}
+    ${gradingModeField(e)}
+    <div class="small muted" style="margin-top:-6px">修改阅卷方式只影响之后批改（或重新批改）的答卷。</div>
     <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评<span class="muted">（阅卷界面不显示姓名，减少打分时受学生身份影响；同年级老师在其他页面仍能看到学生）</span></label>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
     <div class="small muted" style="margin-top:4px">去掉某个班级后，该班学生的答卷仍然保留，但不再计入名单对照。</div></div>`,
@@ -180,7 +194,7 @@ async function editExamModal() {
           title: d.title, subject: d.subject, class_ids,
           term_id: d.term_id ? +d.term_id : null,
           group_id: d.group_id ? +d.group_id : null,
-          blind_review: !!form.elements.blind_review?.checked,
+          blind_review: !!form.elements.blind_review?.checked, grading_mode: d.grading_mode,
           ...(form.elements.score_mode ? { score_mode: d.score_mode, score_rule_id: +d.score_rule_id } : {}),
         },
       }); toast('已保存'); route();
@@ -418,7 +432,7 @@ async function tabSubs(e) {
           ${s.dup ? `<span class="pill warn" title="${s.dup_old ? '同一学生有更新的答卷，这份不计入统计' : '同一学生有多份答卷，统计只计这份最新的'}">${s.dup_old ? '重复（旧）' : '重复（最新）'}</span>` : ''}</td>
         <td>${statusRow(s)}</td>
         <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}${s.assigned != null ? `<div class="small" title="赋分（${esc(s.assigned_level)} 等）">赋分 <b>${fmt(s.assigned)}</b> · ${esc(s.assigned_level)}</div>` : ''}` : ''}</td>
-        <td>${s.status === 'done' ? (s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
+        <td>${s.status === 'done' ? (s.ungraded ? `<span class="pill red" title="主观题必须由老师打分后才能发布">${s.ungraded} 题待打分</span>` : s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
         <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}${s.parent_ack_at ? ` <span class="pill ok" title="${esc(s.parent_ack_by)} ${fmtDate(s.parent_ack_at)} ${esc(s.parent_ack_note || '')}">家长已阅</span>` : ''}</td>
         <td class="n" style="white-space:nowrap">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">${s.needs_review && !ro ? '复核' : '查看'}</a>` : ''}
           ${!ro && s.status === 'error' ? `<button class="btn sm" data-retry="${s.id}">重试</button>` : ''} ${ro ? '' : `<button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td></tr>`).join('')}</table>`
@@ -447,16 +461,16 @@ async function tabSubs(e) {
   if (!ro) {
     $('#selall').onchange = ev => { $$('[data-sel]', T).forEach(x => x.checked = ev.target.checked); upd(); };
     $$('[data-sel]', T).forEach(x => x.onchange = upd);
-    $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看。待复核的答卷请复核后再发布`); rerender(); });
+    $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看。${r.skipped_ungraded ? `${r.skipped_ungraded} 份还有主观题没有老师打分，未发布。` : '待复核的答卷请复核后再发布'}`, !!r.skipped_ungraded); rerender(); });
     $('#bulk').onclick = guard(async ev => {
       const a = ev.target.dataset.bulk; if (!a) return;
       const ids = sel();
       if (['publish', 'unpublish', 'regrade', 'delete'].includes(a) && !ids.length) return toast('请先勾选答卷', true);
-      if (a === 'publish') { if (!confirm(`发布选中的 ${ids.length} 份答卷？待复核的会一并视为已复核。没有关联学生的不会发布。`)) return; const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: { ids } }); toast(`当前共发布 ${r.published} 份`); }
+      if (a === 'publish') { if (!confirm(`发布选中的 ${ids.length} 份答卷？客观题的待复核会一并视为已复核；主观题没有老师打分的、没有关联学生的不会发布。`)) return; const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: { ids } }); toast(`当前共发布 ${r.published} 份${r.skipped_ungraded ? `；${r.skipped_ungraded} 份有主观题待老师打分，未发布` : ''}`, !!r.skipped_ungraded); }
       if (a === 'unpublish') { if (!confirm(`撤回选中的 ${ids.length} 份答卷？学生和家长将暂时看不到。`)) return; const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: { ids, unpublish: true } }); toast(`已撤回 ${r.unpublished} 份`); }
-      if (a === 'regrade') { if (!confirm(`重新批改选中的 ${ids.length} 份？老师改过的分数会被覆盖，已发布的会先撤回。`)) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { ids } }); toast(`已加入队列 ${r.queued} 份`); }
+      if (a === 'regrade') { if (!confirm(`重新批改选中的 ${ids.length} 份？老师改过的分数会被覆盖（主观题需要老师重新打分），已发布的会先撤回。`)) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { ids } }); toast(`已加入队列 ${r.queued} 份`); }
       if (a === 'retryfail') { const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { scope: 'failed' } }); toast(`已重新加入队列 ${r.queued} 份`); }
-      if (a === 'regradeall') { if (!confirm('全部重新批改？适用于修改了标准答案或评分规则之后。老师改过的分数会被覆盖，已发布的会先撤回。')) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { scope: 'all' } }); toast(`已加入队列 ${r.queued} 份`); }
+      if (a === 'regradeall') { if (!confirm('全部重新批改？适用于修改了标准答案或评分规则之后。老师改过的分数会被覆盖（主观题需要老师重新打分），已发布的会先撤回。')) return; const r = await api(`/api/exams/${e.id}/regrade`, { method: 'POST', json: { scope: 'all' } }); toast(`已加入队列 ${r.queued} 份`); }
       if (a === 'delete') { if (!confirm(`删除选中的 ${ids.length} 份答卷？无法恢复。`)) return; for (const i of ids) await api(`/api/submissions/${i}`, { method: 'DELETE' }); toast(`已删除 ${ids.length} 份`); }
       rerender();
     });
@@ -508,7 +522,16 @@ async function tabStats(e) {
       ${s.warnings.declining?.length ? `<div style="margin-bottom:10px"><b class="small" style="color:var(--red)">较上次同科明显下滑（≥10%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.declining.map(w => `<a class="pill red" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)}（降 ${fmt(w.drop_pct)}%）</a>`).join('')}</div></div>` : ''}
       ${s.warnings.borderline_pass?.length ? `<div style="margin-bottom:10px"><b class="small">及格线临界生（55%–65%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.borderline_pass.map(w => `<a class="pill warn" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)} ${fmt(w.total)}分</a>`).join('')}</div></div>` : ''}
       ${s.warnings.borderline_excellent?.length ? `<div><b class="small">优秀线临界生（80%–88%）</b><div class="row" style="margin-top:4px;gap:6px">${s.warnings.borderline_excellent.map(w => `<a class="pill ok" style="text-decoration:none" href="#/sub/${w.submission_id}">${esc(w.name)} ${fmt(w.total)}分</a>`).join('')}</div></div>` : ''}
-    </div>` : ''}`;
+    </div>` : ''}
+    <div id="aidev"></div>`;
+  if (e.grading_mode === 'ai_assist' || e.can_edit) api(`/api/exams/${e.id}/ai-deviation`).then(d => {
+    const el = $('#aidev'); if (!el || !d.overall.n) return;
+    const row = (k, x) => `<tr><td>${k}</td><td class="n">${x.n}</td><td class="n">${pct(x.agree_rate)}</td><td class="n">${pct(x.within_1)}</td><td class="n">${fmt(x.mean_abs)}</td><td class="n" style="color:${x.bias > 0 ? 'var(--red)' : 'inherit'}">${x.bias > 0 ? '+' : ''}${fmt(x.bias)}</td></tr>`;
+    el.innerHTML = `<div class="card" style="margin-top:14px"><h3 style="font-size:16px;margin-bottom:4px">AI 参考分偏差（双评）</h3>
+      <div class="small muted" style="margin-bottom:8px">比较老师打的正式分和 AI 参考分，只统计老师已打分的主观题。偏差 = AI − 老师，正数表示 AI 偏高。AI 参考分不计入任何成绩。</div>
+      <table class="small"><tr><th>题号</th><th class="n">题数</th><th class="n">完全一致</th><th class="n">±1 分以内</th><th class="n">平均绝对偏差</th><th class="n">平均偏差</th></tr>
+      ${row('<b>全部</b>', d.overall)}${d.by_question.map(q => row('第 ' + esc(q.qno) + ' 题', q)).join('')}</table></div>`;
+  }).catch(() => {});
   bindBar();
 }
 
@@ -531,7 +554,8 @@ async function renderReview(sid, opt = {}) {
   const prev = done[idx - 1], next = done[idx + 1];
   const nextRev = [...done.slice(idx + 1), ...done.slice(0, Math.max(idx, 0))].find(x => x.needs_review && !x.published && x.id !== sid);
   const marks = p.items.flatMap(i => i.marks || []);
-  const pending = p.items.filter(it => it.needs_review && !it.reviewed).length;
+  const pending = p.items.filter(it => it.needs_review && !it.reviewed && !it.ungraded).length;
+  const ungraded = p.items.filter(it => it.ungraded).length;
   const sideY = $('.split>.side')?.scrollTop || 0, winY = scrollY, selQ = $('.item.sel')?.dataset.i;
   main.innerHTML = `<div class="head"><a href="#/exam/${p.exam.id}/subs" class="btn ghost sm">← ${esc(p.exam.title)}</a>
       <h1>${p.student ? esc(p.student.name) : '未识别学生'} 的答卷</h1>
@@ -545,25 +569,31 @@ async function renderReview(sid, opt = {}) {
           <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + esc({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
         ${(s.issues || []).length ? `<div style="margin-top:10px;background:var(--warnsoft);border-radius:8px;padding:8px 10px" class="small">${s.issues.map(esc).join('<br>')}</div>` : ''}
         ${s.parent_ack_at ? `<div style="margin-top:8px;background:var(--oksoft);border-radius:8px;padding:6px 10px" class="small"><b>家长已阅签字</b>：${esc(s.parent_ack_by)}（${fmtDate(s.parent_ack_at)}）${s.parent_ack_note ? ' · ' + esc(s.parent_ack_note) : ''}</div>` : ''}
-        ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（视为全部已复核）。</div>` : ''}
+        ${ungraded && !ro ? `<div class="small" style="margin-top:8px;color:var(--red)">还有 ${ungraded} 道主观题待老师打分：输入分数或点“采用参考分”。主观题全部打分后才能发布。</div>` : ''}
+        ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（客观题视为已复核）。</div>` : ''}
         <div class="row" style="margin-top:12px">
           ${ro ? `<span class="pill ${s.published ? 'ok' : ''}">${s.published ? '已发布' : '未发布'}</span>` : `<button class="btn ${s.published ? 'alt' : 'red'}" id="pubone">${s.published ? '取消发布' : '确认并发布'}</button>`}
           <button class="btn alt" id="pdf">下载批红 PDF</button>${ro ? '' : '<button class="btn ghost" id="regrade">重新批改</button>'}</div></div>
       <div id="items">${p.items.map((it, i) => {
-        const q = qmap[it.qno] || {}; const rv = it.needs_review && !it.reviewed;
-        const rub = q.rubric || [], steps = it.step_scores || [];
+        const q = qmap[it.qno] || {}; const ug = !!it.ungraded; const rv = it.needs_review && !it.reviewed && !ug;
+        const rub = q.rubric || [], steps = it.step_scores || [], refSteps = it.ai_ref_steps || [];
+        const hasRef = it.ai_ref_score != null;
         const canSteps = !ro && q.qtype === 'solve' && rub.length;
-        return `<div class="item ${rv ? 'rev' : ''}" data-i="${i}">
+        return `<div class="item ${rv || ug ? 'rev' : ''}" data-i="${i}">
           <div class="row" style="flex-wrap:nowrap"><b style="font-size:16px">第 ${esc(it.qno)} 题</b><span class="pill">${QTYPE[q.qtype] || ''}</span>
-            ${it.correct ? '<span class="pill ok">正确</span>' : it.score > 0 ? '<span class="pill warn">部分</span>' : '<span class="pill red">错误</span>'}
+            ${ug ? '<span class="pill red">待老师打分</span>' : it.correct ? '<span class="pill ok">正确</span>' : it.score > 0 ? '<span class="pill warn">部分</span>' : '<span class="pill red">错误</span>'}
+            ${it.score_source === 'teacher' ? '<span class="pill ok" title="正式分数由老师给出">老师打分</span>' : it.score_source === 'ai_legacy' ? '<span class="pill" title="升级前已发布的 AI 分数，保持原样">升级前分数</span>' : ''}
             ${rv ? '<span class="pill warn">待复核</span>' : it.reviewed && it.needs_review ? '<span class="pill ok">已复核</span>' : ''}${it.confidence === 'low' ? '<span class="pill red">置信度低</span>' : ''}
-            <span style="margin-left:auto" class="row"><input type="number" class="scorein" step="0.5" min="0" max="${it.max_score}" value="${it.score}" data-id="${it.id}" ${ro || canSteps ? 'disabled' : ''} title="${canSteps ? '解答题按下方得分点给分，总分自动相加' : ''}"> <span class="small muted">/ ${fmt(it.max_score)}</span></span></div>
+            <span style="margin-left:auto" class="row"><input type="number" class="scorein" step="0.5" min="0" max="${it.max_score}" value="${it.score ?? ''}" placeholder="${ug ? '打分' : ''}" data-id="${it.id}" ${ro || canSteps ? 'disabled' : ''} title="${canSteps ? '解答题按下方得分点给分，总分自动相加' : ''}"> <span class="small muted">/ ${fmt(it.max_score)}</span></span></div>
           ${q.qtype !== 'solve' || it.student_answer ? `<div class="cmp"><div><b>正确答案</b>${esc(q.answer || '—')}</div><div class="${it.correct ? '' : 'bad'}"><b>学生答案</b>${esc(it.student_answer || '（空）')}</div></div>` : ''}
           ${rub.length ? `<div class="steps small">${rub.map((r, j) => `<div class="row" style="flex-wrap:nowrap;gap:6px;margin-top:4px"><span style="flex:1">${esc(r.point || `得分点 ${j + 1}`)}</span>
-              ${canSteps ? `<input type="number" class="stepin" step="0.5" min="0" max="${r.score}" value="${steps[j] ?? ''}" data-id="${it.id}" data-j="${j}" style="width:70px;min-height:30px;padding:2px 6px">` : `<b>${fmt(steps[j])}</b>`}<span class="muted">/ ${fmt(r.score)}</span></div>`).join('')}</div>` : ''}
+              ${canSteps ? `<input type="number" class="stepin" step="0.5" min="0" max="${r.score}" value="${ug ? '' : steps[j] ?? ''}" data-id="${it.id}" data-j="${j}" style="width:70px;min-height:30px;padding:2px 6px">` : `<b>${ug ? '—' : fmt(steps[j])}</b>`}<span class="muted">/ ${fmt(r.score)}</span>${hasRef && refSteps[j] != null ? `<span class="muted" title="AI 参考">（参考 ${fmt(refSteps[j])}）</span>` : ''}</div>`).join('')}</div>` : ''}
+          ${hasRef && !ro ? `<div class="small" style="margin-top:6px;background:var(--inksoft, #eef2fb);border-radius:8px;padding:6px 10px">
+              <b>AI 参考分 ${fmt(it.ai_ref_score)}</b> / ${fmt(it.max_score)}<span class="muted"> · 仅供参考，不计入成绩</span>${it.ai_ref_comment ? `<div class="muted">${esc(it.ai_ref_comment)}</div>` : ''}
+              ${ug ? `<button class="btn ghost sm" style="margin-top:4px" data-adopt="${it.id}">采用参考分</button>` : ''}</div>` : ''}
           <div class="fb" data-id="${it.id}">${it.feedback ? `<div class="small" style="margin-top:4px">${esc(it.feedback)}</div>` : ''}</div>
           ${it.error_location ? `<div class="small muted">出错位置：${esc(it.error_location)}</div>` : ''}
-          ${ro ? '' : `<div class="row small" style="margin-top:6px;gap:6px">${rv ? `<button class="btn sm" data-ok="${it.id}">确认</button>` : ''}<button class="btn ghost sm" data-fb="${it.id}">${it.feedback ? '改评语' : '写评语'}</button></div>`}
+          ${ro ? '' : `<div class="row small" style="margin-top:6px;gap:6px">${rv ? `<button class="btn sm" data-ok="${it.id}">确认</button>` : ''}${it.score_source === 'ai_pending' ? `<button class="btn sm" data-okt="${it.id}" title="确认升级前 AI 给出的分数，记为老师打分">确认这个分数</button>` : ''}<button class="btn ghost sm" data-fb="${it.id}">${it.feedback ? '改评语' : '写评语'}</button></div>`}
           ${it.recognized ? `<details class="small" style="margin-top:4px"><summary class="muted">识别到的作答</summary><pre style="white-space:pre-wrap;margin:4px 0;font:inherit">${esc(it.recognized)}</pre></details>` : ''}
         </div>`;
       }).join('')}</div></div></div>`;
@@ -574,6 +604,12 @@ async function renderReview(sid, opt = {}) {
   $('#items').onclick = guard(async ev => {
     const t = ev.target;
     if (t.dataset.ok) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.ok }] } }); toast('已确认'); return renderReview(sid, { keep: true }); }
+    if (t.dataset.okt) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.okt, confirm: true }] } }); toast('已确认，记为老师打分'); return renderReview(sid, { keep: true }); }
+    if (t.dataset.adopt) {
+      const it = p.items.find(x => x.id === +t.dataset.adopt), q = qmap[it.qno] || {};
+      const rs = it.ai_ref_steps || [], body = rs.length && rs.length === (q.rubric || []).length ? { step_scores: rs } : { score: it.ai_ref_score };
+      await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: it.id, ...body }] } }); toast('已采用参考分，记为你的打分'); return renderReview(sid, { keep: true });
+    }
     if (t.dataset.fb) {
       const it = p.items.find(x => x.id === +t.dataset.fb);
       return modal(`<h2>第 ${esc(it.qno)} 题评语</h2><textarea name="feedback" rows="4" placeholder="学生和家长在试卷解析里能看到">${esc(it.feedback || '')}</textarea>`,
@@ -608,6 +644,7 @@ async function renderReview(sid, opt = {}) {
     renderReview(sid, { keep: true, fresh: true });
   });
   $('#pubone').onclick = guard(async () => {
+    if (!s.published && ungraded) return toast(`还有 ${ungraded} 道主观题没有老师打分，不能发布`, true);
     await api(`/api/submissions/${sid}`, { method: 'PATCH', json: s.published ? { published: false } : { review_all: true, published: true } });
     toast(s.published ? '已取消发布' : '已确认并发布，学生端可以查看');
     if (!s.published && nextRev) { RV_CACHE.at = 0; location.hash = `#/sub/${nextRev.id}`; } else renderReview(sid, { keep: true, fresh: true });

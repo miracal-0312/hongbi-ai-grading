@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, db, org, people, snapshot, staffing, subjects, sysconf
+from .. import auth, campus, db, org, people, scoring, snapshot, staffing, subjects, sysconf
 from .common import body, class_students, csv_cell, import_students, me, ok, pint
 
 
@@ -316,7 +316,7 @@ async def overview(request: Request):
     return ok({
         "school": {"id": school["id"], "name": school["name"], "teacher_code": school["teacher_code"] if cap["is_principal"] else ""},
         "scope_level": cap["admin_level"],
-        "can_manage_school": cap["can_manage_school"],
+        "can_manage_school": cap["can_manage_school"], "is_principal": cap["is_principal"],
         "can_manage_classes": cap["can_manage_classes"],
         "teachers": teacher_cnt, "admins": admin_cnt,
         "students": student_cnt, "student_accounts": stu_acc_cnt, "parents": parents,
@@ -1635,8 +1635,27 @@ async def audit_list(request: Request):
                "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in _PLATFORM_ONLY_AUDIT}})
 
 
+@auth.require("admin")
+async def scoring_report(request: Request):
+    """阅卷改造（v1.1 T9）：升级前 AI 给分的处理统计 + 全校 AI 参考分偏差（按学科、题型）。校长可见。"""
+    _require_principal(request)
+    sid = _sid(request)
+    return ok({"legacy": scoring.legacy_report(sid), "deviation": scoring.deviation(school_id=sid)})
+
+
+@auth.require("admin")
+async def scoring_clear_pending(request: Request):
+    """把升级前 AI 给分、未复核、未发布的主观题分数清空，等老师重新打分（AI 分数保留为参考分）。"""
+    _require_principal(request)
+    n = scoring.clear_legacy_pending(_sid(request))
+    sysconf.audit(request, "scoring_clear_pending", "", f"清空 {n} 道题的升级前 AI 分数")
+    return ok({"cleared": n})
+
+
 routes = [
     Route("/api/school/overview", overview),
+    Route("/api/school/scoring", scoring_report),
+    Route("/api/school/scoring/clear-pending", scoring_clear_pending, methods=["POST"]),
     Route("/api/school/org", org_summary),
     Route("/api/school/subjects", subjects_list), Route("/api/school/subjects", subjects_create, methods=["POST"]),
     Route("/api/school/subjects/order", subjects_reorder, methods=["PUT"]),

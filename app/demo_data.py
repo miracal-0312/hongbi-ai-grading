@@ -102,7 +102,7 @@ def create_demo() -> dict:
 
     # ---- A 类：标准答题卡
     ea = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学单元测试（答题卡）", subject="数学", subject_id=subjects.id_of(school, "数学"),
-                   kind="A", rule="answer_first", created_at=db.now())
+                   kind="A", rule="answer_first", grading_mode="ai_assist", created_at=db.now())
     pipeline.setup_sheet(ea, {"choice": 4, "multi": 1, "fill": 2, "solve": [44, 32]})
     for qno, d in A_QUESTIONS.items():
         db.update("questions", "exam_id=? AND qno=?", (ea, qno), **{k: v for k, v in d.items()})
@@ -117,7 +117,7 @@ def create_demo() -> dict:
 
     # ---- B 类：在试卷上作答
     eb = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学周测（试卷作答）", subject="数学", subject_id=subjects.id_of(school, "数学"),
-                   kind="B", rule="answer_first", created_at=db.now())
+                   kind="B", rule="answer_first", grading_mode="ai_assist", created_at=db.now())
     tmpl = cv2.cvtColor(np.asarray(render_b_paper()), cv2.COLOR_RGB2BGR)
     pipeline.build_from_original(eb, [_save_raw(tmpl)])
     for q in B_PAPER["questions"]:
@@ -138,6 +138,26 @@ def create_demo() -> dict:
             "accounts": [{"who": w, "login": l} for w, l in DEMO_ACCOUNTS]}
 
 
+def _demo_teacher_grades(sid: int) -> None:
+    """演示数据：模拟出卷老师逐题确认主观题分数（采用 AI 参考分；没有参考分的按 0 分），记为老师打分。
+
+    只用于生成演示数据；真实考试的主观题必须由老师在复核页或按题复核页打分（v1.1 T9）。
+    """
+    from . import scoring
+    sub = db.one("SELECT s.id, e.owner_id, e.id AS exam_id FROM submissions s JOIN exams e ON e.id=s.exam_id WHERE s.id=?", sid)
+    rub = {q["qno"]: q.get("rubric") or [] for q in db.q("SELECT qno, rubric FROM questions WHERE exam_id=?", sub["exam_id"])}
+    for it in db.q("SELECT * FROM items WHERE submission_id=? AND subjective=1 AND score IS NULL", sid):
+        sc = float(it["ai_ref_score"] or 0)
+        mx = float(it["max_score"] or 0)
+        steps = it.get("ai_ref_steps") or None
+        if steps and len(steps) != len(rub.get(it["qno"]) or []):
+            steps = None
+        db.update("items", "id=?", (it["id"],), score=sc, correct=int(mx > 0 and sc >= mx), step_scores=steps or [],
+                  feedback=it.get("ai_ref_comment") or "", reviewed=1, **scoring.teacher_fields(sub["owner_id"]),
+                  marks=pipeline.retick_marks(it.get("pending_marks") or [], sc, mx, steps, rub.get(it["qno"])))
+    pipeline.recompute_total(sid)
+
+
 def _publish_when_done(sids: list[int], timeout: float = 600) -> None:
     """演示数据批改完成后自动发布，方便直接体验学生端。"""
     t0 = time.time()
@@ -146,6 +166,7 @@ def _publish_when_done(sids: list[int], timeout: float = 600) -> None:
         if all(r["status"] in ("done", "error") for r in rows):
             for r in rows:
                 if r["status"] == "done":
+                    _demo_teacher_grades(r["id"])
                     db.update("submissions", "id=? AND student_id IS NOT NULL", (r["id"],), published=1)
             return
         time.sleep(1)

@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import assigned, auth, campus, candidates, db, org, pipeline, policy, render, stats, subjects, sysconf
+from .. import assigned, auth, campus, candidates, db, org, pipeline, policy, render, scoring, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -629,19 +629,23 @@ async def exam_by_question(request: Request):
 
     sub_map = {s["id"]: s for s in subs}
     sub_ids = list(sub_map)
-    q_counts: dict[str, dict] = {str(q["qno"]): {"qno": str(q["qno"]), "qtype": q["qtype"], "score": q["score"], "total": 0, "pending": 0} for q in qs}
+    q_counts: dict[str, dict] = {str(q["qno"]): {"qno": str(q["qno"]), "qtype": q["qtype"], "score": q["score"], "total": 0, "pending": 0,
+                                                 "ungraded": 0, "subjective": scoring.is_subjective(q["qtype"])} for q in qs}
     if sub_ids:
         marks = ",".join("?" * len(sub_ids))
-        for r in db.q(f"SELECT qno, needs_review, reviewed FROM items WHERE submission_id IN ({marks})", *sub_ids):
+        for r in db.q(f"SELECT qno, needs_review, reviewed, subjective, score, score_source FROM items WHERE submission_id IN ({marks})", *sub_ids):
             qn = str(r["qno"])
             if qn in q_counts:
                 q_counts[qn]["total"] += 1
                 if r["needs_review"] and not r["reviewed"]:
                     q_counts[qn]["pending"] += 1
+                if scoring.official_score(r) is None:
+                    q_counts[qn]["ungraded"] += 1        # v1.1 T9：待老师打分
 
     target_qno = request.query_params.get("qno") or (str(qs[0]["qno"]) if qs else "")
     cur_q = next((q for q in qs if str(q["qno"]) == str(target_qno)), None)
     only_review = request.query_params.get("only_review") == "1"
+    only_ungraded = request.query_params.get("only_ungraded") == "1"
     # 盲评：协批老师始终匿名（也不返回答卷编号以外的身份信息）；出卷人可选择显示姓名
     blind = bool(e.get("blind_review")) and not (is_owner and request.query_params.get("reveal") == "1")
 
@@ -655,13 +659,18 @@ async def exam_by_question(request: Request):
         for idx, it in enumerate(rows, start=1):
             if only_review and not (it["needs_review"] and not it["reviewed"]):
                 continue
+            if only_ungraded and scoring.official_score(it) is not None:
+                continue
             s = sub_map[it["submission_id"]]
             items_out.append({
                 "id": it["id"], "submission_id": it["submission_id"], "qno": it["qno"],
                 "crop": it.get("crop") or "",
                 "recognized": it.get("recognized") or "",
                 "student_answer": it.get("student_answer") or "",
-                "score": it.get("score") or 0, "max_score": it.get("max_score") or 0,
+                "score": scoring.official_score(it), "max_score": it.get("max_score") or 0,
+                "ungraded": scoring.official_score(it) is None, "subjective": bool(it.get("subjective")),
+                "ai_ref_score": it.get("ai_ref_score"), "ai_ref_steps": it.get("ai_ref_steps") or [], "ai_ref_comment": it.get("ai_ref_comment") or "",
+                "score_source": it.get("score_source") or "", "score_source_label": scoring.SOURCE_LABELS.get(it.get("score_source") or "", ""),
                 "correct": bool(it.get("correct")),
                 "step_scores": it.get("step_scores") or [],
                 "feedback": it.get("feedback") or "",
@@ -701,8 +710,8 @@ def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> tuple[flo
         if steps is None and row.get("step_scores") and abs(sc - float(row.get("score") or 0)) > 1e-9:
             fields["step_scores"] = []
         fields.update(
-            score=sc, correct=int(mx > 0 and sc >= mx),
-            marks=pipeline.retick_marks(row.get("marks"), sc, mx, steps, rub),
+            score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(grader_uid),   # 老师打分（v1.1 T9）
+            marks=pipeline.retick_marks(row.get("marks") or row.get("pending_marks") or [], sc, mx, steps, rub),
         )
     if "feedback" in b and b["feedback"] is not None:
         fields["feedback"] = str(b["feedback"])[:2000]

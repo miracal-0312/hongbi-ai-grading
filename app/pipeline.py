@@ -8,7 +8,7 @@ import traceback
 import cv2
 import numpy as np
 
-from . import candidates, db, snapshot
+from . import candidates, db, scoring, snapshot
 from .ai import prompts
 from .ai.gateway import LLMError
 from .ai import gateway as gw
@@ -329,8 +329,10 @@ def process_submission(sid: int) -> None:
             max_total += float(q["score"] or 0)
             r = regions_by_q.get(q["qno"])
             base = dict(submission_id=sid, qno=q["qno"], max_score=float(q["score"] or 0))
+            # 缺页、缺答案时：主观题同样等老师打分（正式分留空）
+            miss = {"subjective": 1, "score": None} if scoring.is_subjective(q.get("qtype")) else {"subjective": 0, "score": 0}
             if not r or r["page_no"] not in page_imgs:
-                db.insert("items", **base, needs_review=1, confidence="low",
+                db.insert("items", **base, **miss, needs_review=1, confidence="low",
                           feedback="缺少这道题所在的页面或作答区域", error_type="")
                 review = True
                 continue
@@ -339,8 +341,11 @@ def process_submission(sid: int) -> None:
             lines: list = []
             unanswered = False
             crop_rel = ""
+            # v1.1 T9：主观题只有双评时才调用 AI，且结果只作参考；不开双评时不调用 AI，等老师打分
+            subj = scoring.is_subjective(q.get("qtype"))
+            use_ai = not subj or (exam.get("grading_mode") or "teacher_only") == "ai_assist"
             if not q.get("answer"):
-                db.insert("items", **base, needs_review=1, confidence="low", feedback="这道题还没有标准答案，无法批改")
+                db.insert("items", **base, **miss, needs_review=1, confidence="low", feedback="这道题还没有标准答案，无法批改")
                 review = True
                 continue
             if exam["kind"] == "A" and r["kind"] == "choice":
@@ -362,6 +367,8 @@ def process_submission(sid: int) -> None:
                     unanswered = True
                     res = {"recognized_lines": [], "student_final_answer": "", "final_correct": False,
                            "error_type": "未作答", "feedback": "这道题没有作答。", "confidence": "high"}
+                elif not use_ai:
+                    res = {"recognized_lines": [], "student_final_answer": "", "confidence": "high"}
                 else:
                     ink_img = vio.crop_norm(paper.ink_only(img, mask), r["bbox"], pad=0.004)
                     try:
@@ -378,15 +385,27 @@ def process_submission(sid: int) -> None:
             if unanswered and r["kind"] == "choice":
                 res.setdefault("error_type", "未作答")
                 res.setdefault("feedback", "这道题没有填涂。")
-            db.insert("items", **base,
-                      recognized="\n".join(str(x) for x in (res.get("recognized_lines") or [])),
-                      student_answer=str(res.get("student_final_answer") or ""),
-                      score=sc["score"], correct=int(sc["correct"]), step_scores=sc["step_scores"], step_comments=comments,
-                      feedback=str(res.get("feedback") or ("回答正确。" if sc["correct"] else "")),
-                      error_type=str(res.get("error_type") or ("无错误" if sc["correct"] else "")),
-                      error_location=str(res.get("error_location") or ""), confidence=conf if conf in ("high", "medium", "low") else "medium",
-                      needs_review=int(needs), marks=marks, crop=crop_rel)
-            total += sc["score"]
+            common = dict(recognized="\n".join(str(x) for x in (res.get("recognized_lines") or [])),
+                          student_answer=str(res.get("student_final_answer") or ""), step_comments=comments,
+                          error_location=str(res.get("error_location") or ""),
+                          confidence=conf if conf in ("high", "medium", "low") else "medium", crop=crop_rel)
+            if subj:
+                # 主观题：正式分留空；双评时 AI 结果只写参考分；批红标注等老师打分后再按老师的分数显示
+                ai_ok = use_ai and (unanswered or bool(res.get("recognized_lines") or res.get("steps") or res.get("feedback")))
+                db.insert("items", **base, **common, score=None, correct=0, step_scores=[], subjective=1, score_source="",
+                          ai_ref_score=sc["score"] if ai_ok else None, ai_ref_steps=sc["step_scores"] if ai_ok else [],
+                          ai_ref_comment=str(res.get("feedback") or "") if ai_ok else ("未检测到作答，请老师确认" if unanswered else ""),
+                          feedback="", error_type=str(res.get("error_type") or "") if ai_ok else ("未作答" if unanswered else ""),
+                          needs_review=1, marks=[], pending_marks=marks)
+                review = True
+            else:
+                db.insert("items", **base, **common,
+                          score=sc["score"], correct=int(sc["correct"]), step_scores=sc["step_scores"], subjective=0,
+                          score_source="omr" if (exam["kind"] == "A" and r["kind"] == "choice") else "ai",
+                          feedback=str(res.get("feedback") or ("回答正确。" if sc["correct"] else "")),
+                          error_type=str(res.get("error_type") or ("无错误" if sc["correct"] else "")),
+                          needs_review=int(needs), marks=marks)
+                total += sc["score"]
         db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
                   max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
                   **snapshot.fields_for(sub, student_id))
@@ -421,7 +440,8 @@ def retick_marks(marks: list, score: float, max_score: float, step_scores: list 
 
 
 def recompute_total(sid: int) -> None:
-    items = db.q("SELECT score, needs_review, reviewed FROM items WHERE submission_id=?", sid)
-    total = sum(float(i["score"] or 0) for i in items)
-    pending = any(i["needs_review"] and not i["reviewed"] for i in items)
+    """总分只计正式分（主观题没有老师分数时不计）；有待复核或待老师打分的题时标记需要复核。"""
+    items = db.q("SELECT score, needs_review, reviewed, subjective, score_source FROM items WHERE submission_id=?", sid)
+    total = sum(scoring.official_score(i) or 0 for i in items)
+    pending = any(i["needs_review"] and not i["reviewed"] for i in items) or any(scoring.official_score(i) is None for i in items)
     db.update("submissions", "id=?", (sid,), total=total, needs_review=int(pending))
