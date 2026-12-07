@@ -80,6 +80,12 @@ def migrate(conn) -> None:
                     (SELECT published FROM submissions s WHERE s.id=items.submission_id)=1""")
     conn.execute("UPDATE items SET score_source='ai_pending' WHERE subjective=1 AND COALESCE(score_source,'')=''")
     conn.execute("UPDATE items SET score_source='ai' WHERE subjective=0 AND COALESCE(score_source,'')=''")
+    # 有待老师确认的主观题的答卷：总分只计正式分，并标记需要复核（迁移演练发现，2026-12-07）
+    conn.execute("UPDATE submissions SET needs_review=1, total=(SELECT COALESCE(SUM(i.score),0) FROM items i "
+                 "WHERE i.submission_id=submissions.id AND i.score IS NOT NULL "
+                 "AND NOT (i.subjective=1 AND COALESCE(i.score_source,'') NOT IN ('teacher','ai_legacy'))) "
+                 "WHERE id IN (SELECT submission_id FROM items WHERE subjective=1 AND score_source IN ('ai_pending','cleared')) "
+                 "AND COALESCE(published,0)=0")
 
 
 def legacy_report(school_id: int) -> dict:
