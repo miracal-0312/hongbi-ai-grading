@@ -757,7 +757,7 @@ async def exam_coverage(request: Request):
 
 def submission_payload(sid: int, for_family: bool = False) -> dict:
     sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
-    exam = db.one("SELECT id, title, subject, kind, rule, owner_id FROM exams WHERE id=?", sub["exam_id"])
+    exam = db.one("SELECT id, title, subject, kind, rule, owner_id, score_step FROM exams WHERE id=?", sub["exam_id"])
     items = db.q("SELECT * FROM items WHERE submission_id=? ORDER BY id", sid)
     qs = db.q("SELECT * FROM questions WHERE exam_id=? ORDER BY sort", sub["exam_id"])
     rgs = db.q("SELECT page_no, qno, kind, bbox FROM regions WHERE exam_id=? AND COALESCE(qno,'')!=''", sub["exam_id"])

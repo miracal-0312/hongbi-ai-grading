@@ -268,7 +268,8 @@ window.tabByQuestion = async function tabByQuestion(e) {
         <label class="small" style="cursor:pointer"><input type="checkbox" id="qg_ung" ${QG_STATE.onlyUngraded ? 'checked' : ''}> 仅看待老师打分</label>
         <span class="small muted">主观题的正式分数由老师打，AI 参考分不计入成绩</span>
         ${d.exam.blind_review && d.is_owner ? `<label class="small" style="cursor:pointer"><input type="checkbox" id="qg_rev" ${QG_STATE.reveal ? 'checked' : ''}> 显示学生姓名</label>` : ''}
-        ${d.is_owner ? '<button class="btn alt sm" id="qg_graders" style="margin-left:auto">分配协同阅卷 / 盲评设置</button>' : ''}
+        ${canGrade && curQ ? `<button class="btn red sm" id="qg_fast" style="margin-left:auto" title="一份一份地打分，支持键盘和手机">快速打分</button>` : ''}
+        ${d.is_owner ? `<button class="btn alt sm" id="qg_graders" ${canGrade && curQ ? '' : 'style="margin-left:auto"'}>分配协同阅卷 / 盲评设置</button>` : ''}
       </div>
       <div class="row" id="qg_qs" style="gap:6px">${d.questions.map(q => `<button type="button" class="btn ${String(q.qno) === String(curQ?.qno) ? '' : 'ghost'} sm" data-q="${esc(q.qno)}">第 ${esc(q.qno)} 题${q.ungraded ? ` <span class="pill red" title="待老师打分">${q.ungraded}</span>` : q.pending ? ` <span class="pill warn">${q.pending}</span>` : ''}</button>`).join('') || '<span class="muted small">还没有可复核的题目</span>'}</div>
       ${curQ ? `<div class="small" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
@@ -307,6 +308,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
     const b = ev.target.closest('[data-q]'); if (!b) return;
     QG_STATE.qno = b.dataset.q; tabByQuestion(e);
   };
+  const fb = $('#qg_fast'); if (fb) fb.onclick = () => fastGrade(e, String(curQ.qno));
   const gbtn = $('#qg_graders');
   if (gbtn) gbtn.onclick = guard(() => openGradersModal(e, d.questions));
 
@@ -355,6 +357,110 @@ window.tabByQuestion = async function tabByQuestion(e) {
     if (card && ev.target.matches('input')) { ev.preventDefault(); await saveCard(card, null); }
   });
 };
+
+/* ---------------------------------------------------------------- 快速打分（v1.1 T18）
+   一份一份地打：分值按钮 / 得分点勾选，数字键输入，回车保存并跳到下一份未打分，退格清空，←→ 翻份；
+   图片可以放大、旋转；手机竖屏图片在上、打分板固定在底部。分数写入与按题复核相同（老师打分、改分留痕）。 */
+let FG = null;
+async function fastGrade(e, qno, keepIdx) {
+  const T = $('#tab');
+  const onlyU = FG?.onlyU ?? true;
+  const d = await api(`/api/exams/${e.id}/by-question?qno=${encodeURIComponent(qno)}${QG_STATE.reveal ? '&reveal=1' : ''}`);
+  const q = d.question, rub = q.qtype === 'solve' ? (q.rubric || []) : [];
+  const step = +q.score_step || d.exam.score_step || 1, max = +q.score || 0;
+  const list = d.items;
+  FG = { e, qno, list, onlyU, idx: 0, zoom: 1, rot: 0, val: '', steps: [] };
+  const firstU = list.findIndex(x => x.ungraded);
+  FG.idx = keepIdx != null ? Math.min(keepIdx, list.length - 1) : (onlyU && firstU >= 0 ? firstU : 0);
+  const vals = []; for (let v = 0; v <= max + 1e-9; v += step) vals.push(+v.toFixed(1));
+  const draw = () => {
+    const it = list[FG.idx];
+    if (!it) { T.innerHTML = '<div class="card empty"><b>这道题没有需要打分的答卷</b></div>'; return; }
+    const left = list.filter(x => x.ungraded).length;
+    FG.val = it.score != null ? String(it.score) : ''; FG.fresh = true; FG.steps = rub.map((r, j) => it.step_scores?.[j] != null && !it.ungraded ? +it.step_scores[j] : null);
+    T.innerHTML = `<div class="card" style="margin-bottom:10px;padding:10px 14px"><div class="row" style="gap:8px">
+        <button class="btn ghost sm" id="fg_back">← 返回列表</button><b>第 ${esc(q.qno)} 题 · 快速打分</b><span class="small muted">满分 ${fmt(max)} · 步长 ${fmt(step)}</span>
+        <span class="pill ${left ? 'red' : 'ok'}">还剩 ${left} 份未打分</span><span class="small muted">第 ${FG.idx + 1} / ${list.length} 份</span>
+        <label class="small" style="margin-left:auto"><input type="checkbox" id="fg_only" ${FG.onlyU ? 'checked' : ''}> 打完自动跳到下一份未打分</label></div>
+        <div class="small muted" style="margin-top:4px">键盘：数字和小数点输入分数，回车保存并到下一份，退格清空，← → 翻份，+ / − 缩放，R 旋转</div></div>
+      <div class="fg"><div><div class="row small" style="margin-bottom:6px;gap:6px"><b>${esc(it.student_label)}</b>${it.class_name ? `<span class="pill">${esc(it.class_name)}</span>` : ''}
+          ${it.ungraded ? '<span class="pill red">未打分</span>' : `<span class="pill ok">已打分 ${fmt(it.score)}</span>`}${it.problem ? `<span class="pill red">问题卷：${esc(it.problem.reason)}</span>` : ''}${it.published ? '<span class="pill">已发布</span>' : ''}
+          <span style="margin-left:auto" class="row" style="gap:4px"><button class="btn ghost sm" data-z="-">−</button><button class="btn ghost sm" data-z="+">＋</button><button class="btn ghost sm" data-z="r">旋转</button></span></div>
+        <div class="fg-img" id="fg_img">${it.crop ? `<img src="/${esc(it.crop)}" alt="作答" style="transform:scale(${FG.zoom}) rotate(${FG.rot}deg);width:100%">` : `<div class="paper small" style="padding:14px;width:100%">${esc(it.recognized || it.student_answer || '（无切图）')}</div>`}</div>
+        ${q.answer ? `<div class="small" style="margin-top:6px"><b>标准答案：</b>${esc(q.answer)}</div>` : ''}</div>
+      <div class="fg-pad card">
+        ${it.ai_ref_score != null ? `<div class="small" style="background:#eef2fb;border-radius:8px;padding:6px 10px"><b>AI 参考 ${fmt(it.ai_ref_score)}</b><span class="muted"> · 仅供参考</span> <button class="btn ghost sm" id="fg_ref">填入参考分</button></div>` : ''}
+        ${rub.length ? `<div style="display:flex;flex-direction:column;gap:6px">${rub.map((r, j) => `<div class="fg-step" data-s="${j}"><span style="flex:1" class="small">${esc(r.point || `得分点 ${j + 1}`)}</span>
+            <input type="number" class="fg-sv" data-j="${j}" step="${step}" min="0" max="${r.score}" value="${FG.steps[j] ?? ''}" style="width:64px;min-height:32px;padding:2px 6px"><span class="small muted">/ ${fmt(r.score)}</span></div>`).join('')}</div>
+          <div class="small muted">点得分点给满该点分，再点一次清零；也可以直接改数字。合计 <b id="fg_sum"></b> 分</div>`
+          : `<input class="fg-in" id="fg_in" inputmode="decimal" value="${esc(FG.val)}" placeholder="分数">
+          <div class="fg-keys">${vals.map(v => `<button type="button" class="btn ghost ${String(v) === FG.val ? 'on' : ''}" data-v="${v}">${fmt(v)}</button>`).join('')}</div>`}
+        <div class="row" style="gap:6px"><button class="btn ghost" id="fg_prev">←</button><button class="btn red" id="fg_save" style="flex:1">保存并下一份（回车）</button><button class="btn ghost" id="fg_next">→</button></div>
+        ${it.published && !d.is_owner ? '<div class="small muted">成绩已发布，只有出卷老师可以修改</div>' : ''}</div></div>`;
+    const sum = () => { const s = FG.steps.reduce((a, v) => a + (+v || 0), 0); const el = $('#fg_sum'); if (el) el.textContent = FG.steps.every(v => v == null) ? '—' : fmt(s); };
+    sum();
+    $('#fg_back').onclick = () => { document.onkeydown = null; FG = null; tabByQuestion(e); };
+    $('#fg_only').onchange = ev => { FG.onlyU = ev.target.checked; };
+    $('#fg_prev').onclick = () => go(-1); $('#fg_next').onclick = () => go(1);
+    $('#fg_save').onclick = guard(save);
+    const ref = $('#fg_ref'); if (ref) ref.onclick = () => {
+      if (rub.length) { if ((it.ai_ref_steps || []).length !== rub.length) return toast('参考分没有分步得分，请按得分点打分', true); FG.steps = it.ai_ref_steps.map(Number); $$('.fg-sv').forEach((x, j) => x.value = FG.steps[j]); sum(); }
+      else setVal(String(it.ai_ref_score));
+      toast('已填入参考分，核对后回车保存');
+    };
+    $$('[data-v]').forEach(b => b.onclick = () => setVal(b.dataset.v));
+    const inp = $('#fg_in'); if (inp) inp.oninput = () => setVal(inp.value, true);
+    $$('.fg-step').forEach(row => row.onclick = ev => {
+      if (ev.target.matches('input')) return; const j = +row.dataset.s;
+      FG.steps[j] = FG.steps[j] === +rub[j].score ? 0 : +rub[j].score; $(`.fg-sv[data-j="${j}"]`).value = FG.steps[j]; row.classList.toggle('on', FG.steps[j] > 0); sum();
+    });
+    $$('.fg-sv').forEach(x => x.oninput = () => { FG.steps[+x.dataset.j] = x.value === '' ? null : +x.value; sum(); });
+    $$('[data-z]').forEach(b => b.onclick = () => zoom(b.dataset.z));
+  };
+  const setVal = (v, typing) => {
+    FG.val = v; const inp = $('#fg_in'); if (inp && !typing) inp.value = v;
+    $$('[data-v]').forEach(b => b.classList.toggle('on', b.dataset.v === String(+v) && v !== ''));
+  };
+  const zoom = z => {
+    if (z === '+') FG.zoom = Math.min(4, FG.zoom + .25); if (z === '-') FG.zoom = Math.max(.5, FG.zoom - .25); if (z === 'r') FG.rot = (FG.rot + 90) % 360;
+    const im = $('#fg_img img'); if (im) im.style.transform = `scale(${FG.zoom}) rotate(${FG.rot}deg)`;
+  };
+  const go = dlt => { const n = FG.idx + dlt; if (n < 0 || n >= list.length) return; FG.idx = n; draw(); };
+  const save = async () => {
+    const it = list[FG.idx]; const payload = {};
+    if (rub.length) {
+      if (FG.steps.some(v => v == null)) throw new Error('请给每个得分点打分（没有得分填 0）');
+      payload.step_scores = FG.steps.map(v => +v || 0);
+    } else {
+      if (FG.val === '' || isNaN(+FG.val)) throw new Error('请先输入分数');
+      const v = +FG.val; if (v < 0 || v > max) throw new Error(`分数应在 0～${fmt(max)} 之间`);
+      if (Math.abs(v / step - Math.round(v / step)) > 1e-6) throw new Error(`本题按 ${fmt(step)} 分给分`);
+      payload.score = v;
+    }
+    const r = await api(`/api/exams/${e.id}/items/${it.id}`, { method: 'PATCH', json: payload });
+    Object.assign(it, { score: r.score, step_scores: r.step_scores, ungraded: false, reviewed: true });
+    let n = -1;
+    if (FG.onlyU) { n = list.findIndex((x, i) => i > FG.idx && x.ungraded); if (n < 0) n = list.findIndex(x => x.ungraded); }
+    else n = FG.idx + 1 < list.length ? FG.idx + 1 : -1;
+    if (n < 0) { toast('这道题已经全部打完'); draw(); return; }
+    FG.idx = n; draw();
+  };
+  draw();
+  document.onkeydown = guard(async ev => {
+    if (!FG || !$('#fg_save')) { document.onkeydown = null; return; }
+    if ($('.modal')) return;
+    const inStep = ev.target.matches('.fg-sv'), inMain = ev.target.id === 'fg_in';
+    if (ev.key === 'Enter') { ev.preventDefault(); return save(); }
+    if (inStep) return;
+    if (ev.key === 'ArrowLeft') { ev.preventDefault(); return go(-1); }
+    if (ev.key === 'ArrowRight') { ev.preventDefault(); return go(1); }
+    if (inMain || ev.target.matches('input,textarea,select')) return;
+    if (/^[0-9.]$/.test(ev.key) && !rub.length) { ev.preventDefault(); setVal((FG.fresh ? '' : FG.val || '') + ev.key); FG.fresh = false; return; }
+    if (ev.key === 'Backspace' && !rub.length) { ev.preventDefault(); setVal(''); FG.fresh = false; return; }
+    if (ev.key === '+' || ev.key === '=') zoom('+'); else if (ev.key === '-') zoom('-'); else if (ev.key === 'r' || ev.key === 'R') zoom('r');
+  });
+}
+window.fastGrade = fastGrade;
 
 /* ---------------------------------------------------------------- 问题卷（v1.1 T20）、阅卷进度与按份数分配（v1.1 T19） */
 const PROBLEM_REASONS = { blurry: '看不清', misaligned: '扫描错位', similar: '疑似雷同', other: '其他' };

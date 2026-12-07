@@ -66,3 +66,20 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{padding:40px 16px;text-align:center;color:var(--mute)}
 .empty b{display:block;color:var(--ink);font-size:17px;margin-bottom:6px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* v1.1 T18 快速打分 */
+.fg{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
+.fg-img{background:#fff;border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:72vh;min-height:220px;display:flex;align-items:flex-start;justify-content:center}
+.fg-img img{transform-origin:center center;transition:transform .15s;max-width:none}
+.fg-pad{position:sticky;top:12px;display:flex;flex-direction:column;gap:10px}
+.fg-keys{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.fg-keys button{min-height:44px;font-size:17px;font-weight:600}
+.fg-keys button.on{background:var(--red);color:#fff;border-color:var(--red)}
+.fg-in{font-size:28px;font-weight:700;text-align:center;min-height:52px}
+.fg-step{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+.fg-step.on{background:var(--oksoft);border-color:var(--ok)}
+@media(max-width:760px){
+  .fg{grid-template-columns:1fr;padding-bottom:300px}
+  .fg-img{max-height:none}
+  .fg-pad{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:30;background:var(--paper,#fff);border-top:1px solid var(--line);padding:10px 12px calc(10px + env(safe-area-inset-bottom));max-height:56vh;overflow:auto;box-shadow:0 -6px 20px rgba(0,0,0,.08)}
+  .fg-keys button{min-height:42px}
+}

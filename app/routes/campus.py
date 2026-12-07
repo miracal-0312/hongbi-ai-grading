@@ -692,7 +692,8 @@ async def exam_by_question(request: Request):
             })
 
     return ok({
-        "exam": {"id": e["id"], "title": e["title"], "subject": e["subject"], "blind_review": bool(e.get("blind_review"))},
+        "exam": {"id": e["id"], "title": e["title"], "subject": e["subject"], "blind_review": bool(e.get("blind_review")),
+                 "score_step": float(e.get("score_step") or 1)},
         "blind": blind,
         "can_grade": is_owner or is_grader,
         "is_owner": is_owner,

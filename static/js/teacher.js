@@ -109,6 +109,10 @@ async function newExamModal() {
   });
 }
 
+/* 打分板（v1.1 T18）：按满分和给分步长生成分值按钮 */
+const EXAM_STEP = ex => +(ex && ex.score_step) || 1;
+function padVals(max, step) { const out = []; for (let v = 0; v <= +max + 1e-9; v += step) out.push(+v.toFixed(1)); return out; }
+
 /* 多选题少选规则（v1.1 T21） */
 const MULTI_RULE = { ratio: '按比例给分', zero: '少选不给分', fixed: '少选固定给分' };
 function multiRuleField(q) {
@@ -626,6 +630,7 @@ async function renderReview(sid, opt = {}) {
           ${hasRef && !ro ? `<div class="small" style="margin-top:6px;background:var(--inksoft, #eef2fb);border-radius:8px;padding:6px 10px">
               <b>AI 参考分 ${fmt(it.ai_ref_score)}</b> / ${fmt(it.max_score)}<span class="muted"> · 仅供参考，不计入成绩</span>${it.ai_ref_comment ? `<div class="muted">${esc(it.ai_ref_comment)}</div>` : ''}
               ${ug ? `<button class="btn ghost sm" style="margin-top:4px" data-adopt="${it.id}">采用参考分</button>` : ''}</div>` : ''}
+          ${!ro && !canSteps && (ug || it.subjective) && it.max_score <= 30 ? `<div class="row" style="gap:4px;margin-top:6px">${padVals(it.max_score, +q.score_step || EXAM_STEP(p.exam)).map(v => `<button class="btn ${it.score === v && !ug ? '' : 'ghost'} sm" style="min-width:36px" data-pv="${it.id}" data-v="${v}">${fmt(v)}</button>`).join('')}</div>` : ''}
           <div class="fb" data-id="${it.id}">${it.feedback ? `<div class="small" style="margin-top:4px">${esc(it.feedback)}</div>` : ''}</div>
           ${it.error_location ? `<div class="small muted">出错位置：${esc(it.error_location)}</div>` : ''}
           ${ro ? '' : `<div class="row small" style="margin-top:6px;gap:6px">${rv ? `<button class="btn sm" data-ok="${it.id}">确认</button>` : ''}${it.score_source === 'ai_pending' ? `<button class="btn sm" data-okt="${it.id}" title="确认升级前 AI 给出的分数，记为老师打分">确认这个分数</button>` : ''}<button class="btn ghost sm" data-fb="${it.id}">${it.feedback ? '改评语' : '写评语'}</button></div>`}
@@ -639,6 +644,7 @@ async function renderReview(sid, opt = {}) {
   $('#items').onclick = guard(async ev => {
     const t = ev.target;
     if (t.dataset.ok) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.ok }] } }); toast('已确认'); return renderReview(sid, { keep: true }); }
+    if (t.dataset.pv) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.pv, score: +t.dataset.v }] } }); toast(`已打分 ${t.dataset.v} 分`); return renderReview(sid, { keep: true }); }
     if (t.dataset.okt) { await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { items: [{ id: +t.dataset.okt, confirm: true }] } }); toast('已确认，记为老师打分'); return renderReview(sid, { keep: true }); }
     if (t.dataset.adopt) {
       const it = p.items.find(x => x.id === +t.dataset.adopt), q = qmap[it.qno] || {};
