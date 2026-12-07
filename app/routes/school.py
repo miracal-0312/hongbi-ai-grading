@@ -321,6 +321,7 @@ async def overview(request: Request):
         "school": {"id": school["id"], "name": school["name"], "teacher_code": school["teacher_code"] if cap["is_principal"] else ""},
         "scope_level": cap["admin_level"],
         "can_manage_school": cap["can_manage_school"], "is_principal": cap["is_principal"],
+        "can_backup": _can_backup(request),
         "can_manage_classes": cap["can_manage_classes"],
         "teachers": teacher_cnt, "admins": admin_cnt,
         "students": student_cnt, "student_accounts": stu_acc_cnt, "parents": parents,
@@ -1649,6 +1650,11 @@ async def audit_list(request: Request):
             r["ip"] = ""
     return ok({"rows": rows, "total": total, "page": page, "size": size, "division_only": divs is not None,
                "actions": {k: v for k, v in sysconf.ACTIONS.items() if k not in _PLATFORM_ONLY_AUDIT}})
+
+
+def _can_backup(request: Request) -> bool:
+    from .backups import can_operate
+    return can_operate(request.state.real_user)
 
 
 # ---------------------------------------------------------------- 归档与删除（v1.1 T10）

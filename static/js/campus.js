@@ -269,7 +269,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
         <span class="small muted">主观题的正式分数由老师打，AI 参考分不计入成绩</span>
         ${d.exam.blind_review && d.is_owner ? `<label class="small" style="cursor:pointer"><input type="checkbox" id="qg_rev" ${QG_STATE.reveal ? 'checked' : ''}> 显示学生姓名</label>` : ''}
         ${canGrade && curQ ? `<button class="btn red sm" id="qg_fast" style="margin-left:auto" title="一份一份地打分，支持键盘和手机">快速打分</button>` : ''}
-        ${d.is_owner ? `<button class="btn alt sm" id="qg_graders" ${canGrade && curQ ? '' : 'style="margin-left:auto"'}>分配协同阅卷 / 盲评设置</button>` : ''}
+        ${d.can_assign ? `<button class="btn alt sm" id="qg_graders" ${canGrade && curQ ? '' : 'style="margin-left:auto"'}>分配协同阅卷 / 盲评设置</button>` : ''}
       </div>
       <div class="row" id="qg_qs" style="gap:6px">${d.questions.map(q => `<button type="button" class="btn ${String(q.qno) === String(curQ?.qno) ? '' : 'ghost'} sm" data-q="${esc(q.qno)}">第 ${esc(q.qno)} 题${q.ungraded ? ` <span class="pill red" title="待老师打分">${q.ungraded}</span>` : q.pending ? ` <span class="pill warn">${q.pending}</span>` : ''}</button>`).join('') || '<span class="muted small">还没有可复核的题目</span>'}</div>
       ${curQ ? `<div class="small" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
@@ -309,6 +309,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
     QG_STATE.qno = b.dataset.q; tabByQuestion(e);
   };
   const fb = $('#qg_fast'); if (fb) fb.onclick = () => fastGrade(e, String(curQ.qno));
+  if (PENDING_FAST && PENDING_FAST.eid === e.id && fb) { const q = PENDING_FAST.qno; PENDING_FAST = null; return fastGrade(e, q); }
   const gbtn = $('#qg_graders');
   if (gbtn) gbtn.onclick = guard(() => openGradersModal(e, d.questions));
 
@@ -361,7 +362,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
 /* ---------------------------------------------------------------- 快速打分（v1.1 T18）
    一份一份地打：分值按钮 / 得分点勾选，数字键输入，回车保存并跳到下一份未打分，退格清空，←→ 翻份；
    图片可以放大、旋转；手机竖屏图片在上、打分板固定在底部。分数写入与按题复核相同（老师打分、改分留痕）。 */
-let FG = null;
+let FG = null, PENDING_FAST = null;     // 从“阅卷任务”页点题号进来时，按题复核页渲染后直接进入快速打分
 async function fastGrade(e, qno, keepIdx) {
   const T = $('#tab');
   const onlyU = FG?.onlyU ?? true;
@@ -480,7 +481,7 @@ window.tabProgress = async function tabProgress(e) {
   const byQ = {}; d.graders.forEach(g => (byQ[g.qno] = byQ[g.qno] || []).push(g));
   const open = pr.problems.filter(x => x.status === 'open');
   T.innerHTML = `<div class="kpis" style="margin-bottom:14px">${[['已打分 / 应打分', `${d.done} / ${d.total}`], ['完成度', pc(d.done, d.total) + '%'], ['待老师打分的主观题', d.ungraded], ['未处理问题卷', d.problems]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
-    <div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">${d.scope === 'mine' ? '我的阅卷任务' : '按题进度'}</h3>
+    <div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">${d.scope === 'mine' ? '我的阅卷任务' : '按题进度'}${d.can_assign ? ' <button class="btn alt sm" id="pg_graders" style="float:right">按题 × 班级分配 / 盲评设置</button>' : ''}</h3>
       <div class="small muted" style="margin-bottom:8px">“已打分”指有正式分数且不在待复核状态；主观题必须老师打分。${d.can_assign ? '“按份数分配”把这道题的答卷平均分给几位老师，每份固定给一位老师；已打分的保持原归属。' : ''}</div>
       <div class="tbl-wrap"><table><tr><th>题号</th><th style="width:34%">进度</th><th class="n">待打分</th><th class="n">问题卷</th><th>阅卷老师</th>${d.can_assign ? '<th></th>' : ''}</tr>
       ${d.questions.map(q => `<tr><td><b>第 ${esc(q.qno)} 题</b> <span class="small muted">${QTYPE[q.qtype] || ''}</span></td><td>${bar(q.done, q.total)}</td>
@@ -493,6 +494,7 @@ window.tabProgress = async function tabProgress(e) {
         <td>${x.status === 'open' ? '<span class="pill red">待处理</span>' : `<span class="pill ok">${esc(x.action_label)}</span>${x.handle_note ? `<div class="muted">${esc(x.handle_note)}</div>` : ''}`}</td>
         <td class="n" style="white-space:nowrap">${x.status === 'open' && pr.can_handle ? `<a class="btn ghost sm" href="#/sub/${x.submission_id}">打开答卷</a> <button class="btn sm" data-resolve="${x.id}">处理</button>` : ''}</td></tr>`).join('')}</table></div>` : '<div class="muted small">没有问题卷</div>'}
       ${open.length && !pr.can_handle ? '' : ''}</div>`;
+  const pgb = $('#pg_graders'); if (pgb) pgb.onclick = guard(() => openGradersModal(e, (typeof QS !== 'undefined' && QS.length ? QS : d.questions).map(q => ({ qno: String(q.qno) }))));
   T.onclick = guard(async ev => {
     const t = ev.target;
     if (t.dataset.resolve) return resolveProblemModal(pr.problems.find(x => x.id === +t.dataset.resolve), () => tabProgress(e));
@@ -621,3 +623,31 @@ register('groups', ['admin', 'teacher'], () => renderExamGroups());
 register('group', ['admin', 'teacher', 'student', 'parent'], p => renderExamGroupDetail(+p[0]), 'groups');
 register('appeals', ['admin', 'teacher', 'student', 'parent'], () => renderAppeals());
 register('notices', ['super', 'admin', 'teacher', 'student', 'parent'], () => renderNotifications());
+
+/* ---------------------------------------------------------------- 阅卷任务 / 阅卷安排（入口页） */
+async function renderGrading() {
+  const d = await api('/api/grading/tasks');
+  const todo = d.mine.filter(x => x.ungraded || x.review), done = d.mine.filter(x => !x.ungraded && !x.review);
+  const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+  const card = x => `<div class="card" style="margin-bottom:10px"><div class="row" style="gap:8px">
+      <b style="font-size:16px">${esc(x.title)}</b>${x.subject ? `<span class="pill">${esc(x.subject)}</span>` : ''}<span class="pill ${x.role === '出卷人' ? 'ink' : ''}">${x.role}</span>
+      <span class="small muted">${x.submissions} 份答卷</span>
+      <span style="margin-left:auto" class="row" style="gap:6px">${x.can_assign ? `<a class="btn ghost sm" href="#/exam/${x.id}/progress">阅卷分配与进度</a>` : ''}
+        ${x.ungraded || x.review ? `<a class="btn red sm" href="#/exam/${x.id}/qgrade" data-fast="${x.id}" data-q="${esc(x.questions[0]?.qno || '')}">开始阅卷</a>` : `<a class="btn ghost sm" href="#/exam/${x.id}/qgrade">查看</a>`}</span></div>
+    ${x.questions.length ? `<div class="row small" style="gap:6px;margin-top:8px">${x.questions.map(q => `<a class="pill ${q.ungraded ? 'red' : 'warn'}" href="#/exam/${x.id}/qgrade" data-fast="${x.id}" data-q="${esc(q.qno)}" title="点击进入快速打分">第 ${esc(q.qno)} 题：${q.ungraded ? `待打分 ${q.ungraded}` : ''}${q.ungraded && q.review ? '，' : ''}${q.review ? `待复核 ${q.review}` : ''}</a>`).join('')}</div>` : '<div class="small muted" style="margin-top:6px">你负责的部分已经全部完成</div>'}</div>`;
+  main.innerHTML = `<div class="head"><h1>${ME.role === 'teacher' && !d.manage.length ? '阅卷任务' : '阅卷任务与安排'}</h1>
+      <span class="small muted">主观题的正式分数由老师打。点题号直接进入快速打分；出卷人和校长、学部负责人、年级主任可以分配阅卷任务。</span></div>
+    ${d.mine.length ? `<h3 style="font-size:16px;margin:4px 0 10px">我的阅卷任务 ${todo.length ? `<span class="pill red">${todo.length} 场待完成</span>` : ''}</h3>${todo.map(card).join('') || '<div class="card small muted" style="margin-bottom:10px">没有待完成的阅卷任务</div>'}
+      ${done.length ? `<details style="margin-bottom:14px"><summary class="small muted">已完成（${done.length}）</summary>${done.map(card).join('')}</details>` : ''}` : (d.manage.length ? '' : '<div class="card empty"><b>还没有阅卷任务</b><div class="small muted">出卷老师或学校安排你参与阅卷后，任务会出现在这里，并有消息通知。</div></div>')}
+    ${d.manage.length ? `<h3 style="font-size:16px;margin:14px 0 10px">可以安排阅卷的考试</h3><div class="card"><table><tr><th>考试</th><th>出卷人</th><th style="width:30%">进度</th><th class="n">待打分</th><th class="n">问题卷</th><th></th></tr>
+      ${d.manage.map(x => `<tr><td><b>${esc(x.title)}</b>${x.subject ? ` <span class="small muted">${esc(x.subject)}</span>` : ''}</td><td>${esc(x.owner)}</td>
+        <td><div class="row" style="flex-wrap:nowrap;gap:6px"><div class="bar ${x.done >= x.total ? 'ok' : ''}" style="flex:1"><i style="width:${pct(x.done, x.total)}%"></i></div><span class="small">${x.done} / ${x.total}</span></div></td>
+        <td class="n">${x.ungraded || ''}</td><td class="n">${x.problems ? `<span class="pill red">${x.problems}</span>` : ''}</td>
+        <td class="n"><a class="btn ghost sm" href="#/exam/${x.id}/progress">分配阅卷</a></td></tr>`).join('')}</table></div>` : ''}`;
+  $$('[data-fast]').forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    if (a.dataset.q) { QG_STATE.qno = a.dataset.q; PENDING_FAST = { eid: +a.dataset.fast, qno: a.dataset.q }; }
+    location.hash = `#/exam/${a.dataset.fast}/qgrade`;
+  });
+}
+register('grading', ['teacher', 'admin'], () => renderGrading());

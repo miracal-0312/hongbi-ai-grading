@@ -162,7 +162,8 @@ async function renderExam(id, tab) {
     ${e.score_mode === 'assigned' ? `<span class="pill ink" title="${esc(e.score_rule_name || '')}（第 ${e.score_rule_version} 版）">赋分</span>` : ''}
     <span class="pill ${e.grading_mode === 'ai_assist' ? 'ink' : ''}" title="主观题正式分数由老师打">${GRADING_MODE[e.grading_mode] || GRADING_MODE.teacher_only}</span>
     ${e.can_edit ? `<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>
-      <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="candlist">考号名单</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span> <button class="btn ghost sm" id="candlist">考号名单</button>'}</div>
+      <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="candlist">考号名单</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span> <button class="btn ghost sm" id="candlist">考号名单</button>'}
+    ${e.can_assign ? '<a class="btn ghost sm" href="#/exam/' + e.id + '/progress">阅卷分配</a>' : ''}</div>
     ${e.score_mode === 'assigned' && e.score_rule_outdated && e.can_edit ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;background:var(--warnsoft)">学校修改了赋分规则“${esc(e.score_rule_name)}”。本场考试仍按选定时的第 ${e.score_rule_version} 版计算。<button class="btn sm" id="rulenew">改用最新版本</button></div>` : ''}
     ${e.status_msg ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;${e.status === 'building' ? 'background:var(--warnsoft)' : ''}">${e.status === 'building' ? '⏳ ' : ''}<span id="bstatus">${esc(e.status_msg)}</span></div>` : ''}
     <nav class="tabs">${tabs.map(([k, t]) => `<a href="#/exam/${id}/${k}" class="${k === tab ? 'on' : ''}">${t}</a>`).join('')}</nav>

@@ -31,18 +31,19 @@ async def progress(request: Request):
     if not whole and not grader:
         raise PermissionError("没有权限查看这场考试的阅卷进度")
     data = gradework.progress(e, None if whole else u["id"])
-    data.update(scope="all" if whole else "mine", can_assign=owner)
-    if owner:
+    can_assign = auth.can_assign_grading(u, e)
+    data.update(scope="all" if whole else "mine", can_assign=can_assign)
+    if can_assign:
         data["teachers"] = db.q("""SELECT id, name FROM users WHERE school_id=? AND status='active' AND (role='teacher' OR can_teach=1)
                                   ORDER BY id=? DESC, name""", e["school_id"], e["owner_id"])
     return ok(data)
 
 
-@auth.require("teacher")
+@auth.require("teacher", "admin")
 async def assign(request: Request):
     """按份数平均分配一道题：{qno, grader_ids}；已打分的答卷保持原归属。"""
     u = me(request)
-    e = auth.check_exam(u, pint(request), write=True)
+    e = auth.check_assign(u, pint(request))
     b = await body(request)
     qno = str(b.get("qno") or "").strip()
     if not db.one("SELECT qno FROM questions WHERE exam_id=? AND qno=?", e["id"], qno):
@@ -61,7 +62,7 @@ async def assign(request: Request):
 async def reclaim(request: Request):
     """收回某位老师没完成的部分，平均分给其他老师：{qno, from_id, to_ids}。"""
     u = me(request)
-    e = auth.check_exam(u, pint(request), write=True)
+    e = auth.check_assign(u, pint(request))
     b = await body(request)
     qno = str(b.get("qno") or "").strip()
     res = gradework.reclaim(e, qno, int(b.get("from_id") or 0), b.get("to_ids") or [], u["id"])
@@ -72,7 +73,7 @@ async def reclaim(request: Request):
 @auth.require("teacher")
 async def unassign(request: Request):
     u = me(request)
-    e = auth.check_exam(u, pint(request), write=True)
+    e = auth.check_assign(u, pint(request))
     qno = request.query_params.get("qno") or ""
     n = gradework.clear(e["id"], qno)
     sysconf.audit(request, "grading_assign", f"{e['title']} 第{qno}题", f"取消按份数分配（{n} 份）")
@@ -149,8 +150,76 @@ async def problem_resolve(request: Request):
     return ok()
 
 
+# ---------------------------------------------------------------- 我的阅卷任务（入口页）
+def _my_pending(u: dict, e: dict) -> dict:
+    """这位老师在这场考试里需要打分 / 复核的题数，按题号汇总。"""
+    owner = _is_owner(u, e)
+    if not owner and not campus.is_exam_grader(u, e):
+        return {}
+    qnos, cids = (None, None) if owner else campus.grader_filter(u, e)
+    rows = db.q("""SELECT i.qno, i.submission_id, i.score, i.subjective, i.score_source, i.needs_review, i.reviewed, st.class_id
+                   FROM items i JOIN submissions s ON s.id=i.submission_id LEFT JOIN students st ON st.id=s.student_id
+                   WHERE s.exam_id=? AND s.status='done'""", e["id"])
+    asg = {(r["qno"], r["submission_id"]): r["grader_id"] for r in db.q(
+        "SELECT qno, submission_id, grader_id FROM grading_assignments WHERE exam_id=?", e["id"])}
+    split = {q for q, _ in asg}
+    out: dict = {}
+    for it in rows:
+        q = str(it["qno"])
+        if qnos is not None and q not in qnos:
+            continue
+        if cids is not None and it["class_id"] not in cids:
+            continue
+        if q in split and not owner and asg.get((q, it["submission_id"])) != u["id"]:
+            continue
+        if gradework.item_done(it):
+            continue
+        x = out.setdefault(q, {"qno": q, "ungraded": 0, "review": 0})
+        if it["subjective"] and it["score_source"] not in ("teacher", "ai_legacy"):
+            x["ungraded"] += 1
+        else:
+            x["review"] += 1
+    return out
+
+
+@auth.require("teacher", "admin")
+async def my_tasks(request: Request):
+    """阅卷任务入口：我要打分的考试（出卷或被分配），以及我可以安排阅卷的考试（校长、学部负责人、年级主任）。"""
+    u = me(request)
+    if u.get("acting_super"):
+        return ok({"mine": [], "manage": []})
+    exams = db.q("""SELECT * FROM exams WHERE school_id=? AND (owner_id=? OR id IN (SELECT exam_id FROM exam_graders WHERE user_id=?))
+                    ORDER BY created_at DESC LIMIT 60""", u["school_id"], u["id"], u["id"])
+    mine = []
+    for e in exams:
+        pend = _my_pending(u, e)
+        n_sub = db.one("SELECT COUNT(*) AS n FROM submissions WHERE exam_id=? AND status='done'", e["id"])["n"]
+        mine.append({"id": e["id"], "title": e["title"], "subject": e.get("subject") or "", "role": "出卷人" if e["owner_id"] == u["id"] else "协批",
+                     "submissions": n_sub, "ungraded": sum(x["ungraded"] for x in pend.values()), "review": sum(x["review"] for x in pend.values()),
+                     "questions": sorted(pend.values(), key=lambda x: (len(x["qno"]), x["qno"])), "created_at": e["created_at"],
+                     "can_assign": auth.can_assign_grading(u, e)})
+    manage = []
+    cap = auth.staff_capabilities(u)
+    if cap["is_principal"] or cap["manage_divisions"] or auth.grade_head_class_ids(u):
+        own = {e["id"] for e in exams}
+        for e in db.q("SELECT * FROM exams WHERE school_id=? ORDER BY created_at DESC LIMIT 200", u["school_id"]):
+            if e["id"] in own or not auth.can_assign_grading(u, e):
+                continue
+            pg = gradework.progress(e)
+            if not pg["total"]:
+                continue
+            owner = db.one("SELECT name FROM users WHERE id=?", e["owner_id"]) or {}
+            manage.append({"id": e["id"], "title": e["title"], "subject": e.get("subject") or "", "owner": owner.get("name", ""),
+                           "total": pg["total"], "done": pg["done"], "ungraded": pg["ungraded"], "problems": pg["problems"],
+                           "created_at": e["created_at"]})
+            if len(manage) >= 30:
+                break
+    return ok({"mine": mine, "manage": manage})
+
+
 routes = [
     Route("/api/exams/{id:int}/progress", progress),
+    Route("/api/grading/tasks", my_tasks),
     Route("/api/exams/{id:int}/assignments", assign, methods=["POST"]),
     Route("/api/exams/{id:int}/assignments", unassign, methods=["DELETE"]),
     Route("/api/exams/{id:int}/assignments/reclaim", reclaim, methods=["POST"]),

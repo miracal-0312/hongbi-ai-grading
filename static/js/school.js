@@ -81,7 +81,8 @@ async function renderSchool() {
       <div class="card"><h3 style="font-size:16px;margin-bottom:8px">近期考试</h3>${d.recent_exams.length ? `<div class="tbl-wrap"><table><tr><th>考试</th><th>教师</th><th class="n">已批改</th><th class="n">待复核</th><th class="n">得分率</th></tr>
         ${d.recent_exams.map(e => `<tr><td><a href="#/exam/${e.id}/stats">${esc(e.title)}</a><div class="small muted">${esc(e.subject || '')} · ${fmtDate(e.created_at)}</div></td>
           <td>${esc(e.teacher || '')}${e.teacher_status && e.teacher_status !== 'active' ? ' <span class="pill red">已停用</span>' : ''}</td><td class="n">${e.graded}</td><td class="n">${e.review || ''}</td><td class="n">${pct(e.rate)}</td></tr>`).join('')}</table></div>` : '<div class="muted">暂无</div>'}</div></div>`;
-  if (d.is_principal) { renderScoringCard(); const bk = document.createElement('div'); bk.className = 'card'; bk.style.marginTop = '14px'; main.appendChild(bk); drawBackupCard(bk, false); }
+  if (d.is_principal) renderScoringCard();
+  if (d.can_backup) { const bk = document.createElement('div'); bk.className = 'card'; bk.style.marginTop = '14px'; main.appendChild(bk); drawBackupCard(bk, false); }
   const rst = $('#reset'); if (rst) rst.onclick = guard(async () => { if (!confirm('重置教师邀请码？旧码立即失效，已注册的教师不受影响。')) return; await api('/api/school/teacher-code/reset', { method: 'POST' }); toast('已重置'); renderSchool(); });
   $('#ovf').onchange = e => { OVF = { term_id: '', days: '', division: '', grade: '', subject: '', ...Object.fromEntries(new FormData(e.currentTarget)) }; renderSchool(); };
   $('#expcsv').onclick = () => download('/api/school/scores.csv?' + new URLSearchParams(OVF), `${d.school.name}_成绩汇总.csv`);

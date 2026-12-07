@@ -87,8 +87,9 @@ def env_world(srv):
         "P": call(srv, "POST", "/api/auth/login", {"login": "demo_parent", "password": "demo123"})[1]["token"],
     }
     for _ in range(120):
-        ex = call(srv, "GET", "/api/exams", None, w["T"])[1]
-        if ex and all(e["ndone"] == e["nsub"] for e in ex) and all(e["npub"] == e["nsub"] for e in ex):
+        allx = call(srv, "GET", "/api/exams", None, w["T"])[1]
+        ex = [e for e in allx if "待阅卷" not in e["title"]]       # 演示的“待阅卷”考试不自动发布
+        if ex and all(e["ndone"] == e["nsub"] for e in allx) and all(e["npub"] == e["nsub"] for e in ex):
             break
         time.sleep(0.5)
     w["exams"] = ex

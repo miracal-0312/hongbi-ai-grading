@@ -66,8 +66,9 @@ def world(srv):
     w = {"S": S, "T": login("demo_teacher"), "T2": login("demo_teacher2"), "A": login("demo_admin"),
          "ST": login("s202602"), "P": login("demo_parent"), "P2": login("demo_parent2")}
     for _ in range(120):
-        ex = call(srv, "GET", "/api/exams", None, w["T"])[1]
-        if ex and all(e["ndone"] == e["nsub"] for e in ex) and all(e["npub"] == e["nsub"] for e in ex):
+        allx = call(srv, "GET", "/api/exams", None, w["T"])[1]
+        ex = [e for e in allx if "待阅卷" not in e["title"]]       # 演示的“待阅卷”考试不自动发布
+        if ex and all(e["ndone"] == e["nsub"] for e in allx) and all(e["npub"] == e["nsub"] for e in ex):
             break
         time.sleep(0.5)
     w["exams"] = ex
@@ -89,7 +90,7 @@ def test_platform_only_for_super(srv, world):
 def test_admin_reads_but_cannot_create_exams(srv, world):
     assert call(srv, "GET", "/api/school/overview", None, world["A"])[0] == 200
     assert call(srv, "POST", "/api/exams", {"kind": "A", "title": "x"}, world["A"])[0] == 403
-    assert len(call(srv, "GET", "/api/exams", None, world["A"])[1]) == 2
+    assert len(call(srv, "GET", "/api/exams", None, world["A"])[1]) == 3
     assert call(srv, "GET", "/api/school/overview", None, world["T"])[0] == 403
 
 
@@ -158,7 +159,7 @@ def test_invite_flows(srv, world):
     assert all(call(srv, "PATCH", f"/api/exams/{x['id']}", {"title": "x"}, NT)[0] == 403 for x in nt_exams)
     assert call(srv, "POST", f"/api/teacher/classes/{cls['id']}/leave", None, NT)[0] == 403
     assert call(srv, "PATCH", f"/api/school/teachers/{nt_id}", {"classes": [{"class_id": cls["id"], "subject": "数学"}]}, A)[0] == 200
-    assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 2          # 同科数学老师可只读看到本班数学考试
+    assert len(call(srv, "GET", "/api/exams", None, NT)[1]) == 3          # 同科数学老师可只读看到本班数学考试（含演示的待阅卷考试）
 
 
 def test_password_change_invalidates_old_token(srv, world):

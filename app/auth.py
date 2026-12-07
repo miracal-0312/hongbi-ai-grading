@@ -578,6 +578,33 @@ def check_exam_for_grading(u: dict, exam_id: int) -> dict:
     return check_exam(u, exam_id)
 
 
+def can_assign_grading(u: dict, e: dict) -> bool:
+    """能否安排这场考试的阅卷任务：出卷人；校长；负责该学部的学部负责人；考试班级都在本年级的年级主任。"""
+    if not u or not e or u.get("acting_super") or u.get("school_id") != e.get("school_id"):
+        return False
+    if e.get("owner_id") == u["id"] and staff_capabilities(u)["can_teach"]:
+        return True
+    if u.get("role") not in ("teacher", "admin"):
+        return False
+    allowed = admin_manage_class_ids(u)
+    if allowed is None:
+        return True
+    cids = {int(c) for c in (e.get("class_ids") or []) if c}
+    if not cids:
+        return False
+    return cids <= (set(allowed) | set(grade_head_class_ids(u)))
+
+
+def check_assign(u: dict, exam_id: int) -> dict:
+    e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
+    if not e:
+        raise LookupError("考试不存在")
+    _tag_exam(e)
+    if not can_assign_grading(u, e):
+        raise PermissionError("只有出卷人、校长、学部负责人或年级主任可以安排阅卷任务")
+    return e
+
+
 def log_division_scope(u: dict) -> list[int] | None:
     """操作日志、模型用量的查看范围（v1.1 T14）：校长 None（全部）；学部负责人为所负责学部的编号；其他人没有权限。"""
     cap = staff_capabilities(u)

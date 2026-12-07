@@ -131,10 +131,26 @@ def create_demo() -> dict:
         raw = _save_raw(photo(render_b_paper(name, ans, seed=i), seed=30 + i))
         sids.append(db.insert("submissions", exam_id=eb, source_name=f"{name}.jpg", raw=[raw], created_at=db.now()))
 
-    for sid in sids:
+    # ---- 待阅卷的考试：主观题等老师打分，第 5、6 题按份数分给王老师和赵老师（体验阅卷任务、快速打分、进度看板）
+    ec = db.insert("exams", school_id=school, owner_id=t1, class_ids=[cls], title="数学月考（待阅卷）", subject="数学", subject_id=subjects.id_of(school, "数学"),
+                   kind="B", rule="steps", grading_mode="ai_assist", created_at=db.now())
+    pipeline.build_from_original(ec, [_save_raw(tmpl)])
+    for q in B_PAPER["questions"]:
+        th, pf = B_EXTRA[q["qno"]]
+        db.update("questions", "exam_id=? AND qno=?", (ec, str(q["qno"])), qtype=q["qtype"], score=q["score"], answer=q["answer"],
+                  rubric=q.get("rubric", []), solution=q.get("solution", [f"答：{q['answer']}"]), knowledge=q["knowledge"],
+                  stem=" ".join(q["lines"]), thinking=th, pitfalls=pf)
+    db.update("exams", "id=?", (ec,), status="ready", status_msg="演示：主观题待老师打分")
+    pending = []
+    for i, (name, ans) in enumerate(B_ANSWERS.items()):
+        raw = _save_raw(photo(render_b_paper(name, ans, seed=i + 5), seed=50 + i))
+        pending.append(db.insert("submissions", exam_id=ec, source_name=f"{name}_月考.jpg", raw=[raw], created_at=db.now()))
+
+    for sid in sids + pending:
         worker.enqueue(pipeline.process_submission, sid)
     threading.Thread(target=_publish_when_done, args=(sids,), daemon=True).start()
-    return {"school_id": school, "exams": [ea, eb], "submissions": len(sids), "password": pw,
+    threading.Thread(target=_assign_when_done, args=(ec, pending, t1, t2), daemon=True).start()
+    return {"school_id": school, "exams": [ea, eb, ec], "submissions": len(sids) + len(pending), "password": pw,
             "accounts": [{"who": w, "login": l} for w, l in DEMO_ACCOUNTS]}
 
 
@@ -156,6 +172,26 @@ def _demo_teacher_grades(sid: int) -> None:
                   feedback=it.get("ai_ref_comment") or "", reviewed=1, **scoring.teacher_fields(sub["owner_id"]),
                   marks=pipeline.retick_marks(it.get("pending_marks") or [], sc, mx, steps, rub.get(it["qno"])))
     pipeline.recompute_total(sid)
+
+
+def _assign_when_done(eid: int, sids: list[int], t1: int, t2: int, timeout: float = 600) -> None:
+    """演示：待阅卷考试批改完成后，把解答题按份数分给两位老师（不发布、不代打分）。"""
+    from . import gradework
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        rows = db.q(f"SELECT status FROM submissions WHERE id IN ({','.join('?' * len(sids))})", *sids)
+        if all(r["status"] in ("done", "error") for r in rows):
+            e = db.one("SELECT * FROM exams WHERE id=?", eid)
+            for q in db.q("SELECT qno FROM questions WHERE exam_id=? AND qtype='solve'", eid):
+                try:
+                    gradework.distribute(e, str(q["qno"]), [t1, t2], t1)
+                except ValueError:
+                    pass
+            from . import campus
+            campus.notify(t2, "grading_task", "阅卷任务：数学月考（待阅卷）", "王老师把解答题的一部分答卷分给了你，请在“阅卷任务”里打分。",
+                          f"#/exam/{eid}/qgrade", e["school_id"])
+            return
+        time.sleep(1)
 
 
 def _publish_when_done(sids: list[int], timeout: float = 600) -> None:

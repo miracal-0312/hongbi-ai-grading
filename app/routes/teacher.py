@@ -385,6 +385,7 @@ async def exam_get(request: Request):
     # 只因盲评协批身份进入的老师：只能用“按题复核”，答卷列表和成绩分析不开放
     out["blind_grader_only"] = bool(out["is_grader"] and not out["can_edit"] and auth.exam_visible_class_ids(u, e) == [])
     out["grading_mode"] = e.get("grading_mode") or "teacher_only"
+    out["can_assign"] = auth.can_assign_grading(u, e)              # 能否安排阅卷任务
     out["multi_partial_rule"] = e.get("multi_partial_rule") or "ratio"
     out["score_step"] = float(e.get("score_step") or 1)
     out["score_mode"] = e.get("score_mode") or "raw"

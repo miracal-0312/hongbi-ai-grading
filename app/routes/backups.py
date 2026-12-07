@@ -10,7 +10,18 @@ from .common import body, me, ok
 
 
 def _can_operate(request: Request) -> None:
-    u = request.state.real_user
+    check_operator(request.state.real_user)
+
+
+def can_operate(u: dict) -> bool:
+    try:
+        check_operator(u)
+        return True
+    except PermissionError:
+        return False
+
+
+def check_operator(u: dict) -> None:
     if u["role"] == "super":
         return
     if u["role"] in ("admin", "teacher") and auth.staff_capabilities(u)["is_principal"]:

@@ -531,10 +531,10 @@ async def exam_graders_get(request: Request):
     return ok({"graders": rows, "candidates": candidates, "blind_review": bool(e.get("blind_review"))})
 
 
-@auth.require("teacher")
+@auth.require("teacher", "admin")
 async def exam_graders_put(request: Request):
     u = me(request)
-    e = auth.check_exam(u, pint(request), write=True)
+    e = auth.check_assign(u, pint(request))      # 出卷人、校长、学部负责人、年级主任都可以安排阅卷
     b = await body(request)
     raw = b.get("graders")
     if not isinstance(raw, list):
@@ -698,6 +698,7 @@ async def exam_by_question(request: Request):
         "blind": blind,
         "can_grade": is_owner or is_grader,
         "is_owner": is_owner,
+        "can_assign": auth.can_assign_grading(u, e),
         "questions": list(q_counts.values()),
         "question": cur_q,
         "items": items_out,
