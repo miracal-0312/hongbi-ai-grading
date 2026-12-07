@@ -30,6 +30,9 @@ def load_exam(exam_id: int) -> dict:
     exam["pages"] = db.q("SELECT * FROM template_pages WHERE exam_id=? ORDER BY page_no", exam_id)
     exam["regions"] = db.q("SELECT * FROM regions WHERE exam_id=?", exam_id)
     exam["questions"] = db.q("SELECT * FROM questions WHERE exam_id=? ORDER BY sort, CAST(qno AS INTEGER)", exam_id)
+    from . import multirule
+    for q in exam["questions"]:
+        q["multi_rule_eff"] = multirule.effective(q, exam)       # v1.1 T21：多选题少选规则
     return exam
 
 
@@ -44,7 +47,8 @@ def save_questions(exam_id: int, qs: list[dict], keep_existing: bool = True) -> 
                       score=float(merged.get("score") or 0), stem=merged.get("stem", ""), answer=merged.get("answer", ""),
                       rubric=merged.get("rubric") or [], solution=merged.get("solution") or [],
                       thinking=merged.get("thinking", ""), pitfalls=merged.get("pitfalls", ""),
-                      knowledge=merged.get("knowledge", ""), ai_generated=int(merged.get("ai_generated") or 0), sort=i)
+                      knowledge=merged.get("knowledge", ""), ai_generated=int(merged.get("ai_generated") or 0), sort=i,
+                      multi_rule=merged.get("multi_rule") or "", score_step=float(merged.get("score_step") or 0))
 
 
 def save_regions(exam_id: int, regions: list[dict]) -> None:

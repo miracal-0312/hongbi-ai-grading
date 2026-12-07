@@ -553,6 +553,8 @@ def conn() -> sqlite3.Connection:
             assigned.migrate(_conn)
             from . import scoring      # v1.1 T9：AI 参考分 + 老师打分
             scoring.migrate(_conn)
+            from . import multirule    # v1.1 T21 / T18：多选题少选规则、给分步长
+            multirule.migrate(_conn)
         return _conn
 
 

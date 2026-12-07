@@ -23,14 +23,15 @@ def letters(s: str) -> str:
 
 
 def score_choice(q: dict, selected: str) -> tuple[float, bool]:
-    """单选：对得满分；多选（新高考）：全对满分，部分选对按正确选项数比例得分，有错选得 0 分。"""
+    """单选：对得满分；多选：全对满分，有错选、不选 0 分，少选按规则给分（v1.1 T21，见 app/multirule.py）。"""
     key, sel, full = letters(q.get("answer", "")), letters(selected), float(q.get("score") or 0)
     if not key or not sel:
         return 0.0, False
     if sel == key:
         return full, True
     if q["qtype"] == "multi" and set(sel) <= set(key):
-        return round(full / len(key) * len(sel) * 2) / 2, False
+        from ..multirule import partial_score
+        return partial_score(full, len(key), len(sel), q.get("multi_rule_eff") or "ratio"), False
     return 0.0, False
 
 

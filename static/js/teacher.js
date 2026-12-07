@@ -82,6 +82,7 @@ async function newExamModal() {
     <div><label class="f">评分规则</label><select name="rule"><option value="answer_first">答案优先：最终答案错误，本题记 0 分</option><option value="steps">按步骤给分：每个得分点独立判分</option></select></div>
     ${scoreModeField({}, rules)}
     ${gradingModeField({})}
+    ${examMultiField({})}
     <fieldset id="lay" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px"><legend class="small muted">答题卡版式（之后可以修改）</legend>
       <div class="grid2"><div><label class="f">单选题数</label><input type="number" name="choice" value="8" min="0" max="40"></div>
       <div><label class="f">多选题数</label><input type="number" name="multi" value="3" min="0" max="20"></div>
@@ -96,7 +97,7 @@ async function newExamModal() {
   f.onsubmit = guard(async e => {
     e.preventDefault();
     const body = {
-      title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value, grading_mode: f.grading_mode.value,
+      title: f.title.value, subject: f.subject.value, kind: f.kind.value, rule: f.rule.value, grading_mode: f.grading_mode.value, multi_partial_rule: multiRuleOf(f), score_step: +f.score_step.value,
       class_ids: $$('input[name=cls]:checked', m).map(x => +x.value),
       term_id: f.term_id?.value ? +f.term_id.value : undefined,
       group_id: f.group_id?.value ? +f.group_id.value : undefined,
@@ -106,6 +107,29 @@ async function newExamModal() {
     const r = await api('/api/exams', { method: 'POST', json: body });
     m.remove(); location.hash = `#/exam/${r.id}/${body.kind === 'A' ? 'key' : 'tpl'}`;
   });
+}
+
+/* 多选题少选规则（v1.1 T21） */
+const MULTI_RULE = { ratio: '按比例给分', zero: '少选不给分', fixed: '少选固定给分' };
+function multiRuleField(q) {
+  const r = q.multi_rule || '', kind = r.startsWith('fixed') ? 'fixed' : r, v = r.startsWith('fixed:') ? r.split(':')[1] : 2;
+  return `<div><label class="f">少选得分</label><div class="row" style="gap:4px;flex-wrap:nowrap"><select data-mr>
+    <option value="" ${!kind ? 'selected' : ''}>按考试设置</option>${Object.entries(MULTI_RULE).map(([k, t]) => `<option value="${k}" ${kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <input type="number" data-mrv step="0.5" min="0" value="${esc(v)}" style="width:64px" ${kind === 'fixed' ? '' : 'hidden'} title="少选给几分"></div></div>`;
+}
+function examMultiField(e) {
+  const r = e.multi_partial_rule || 'ratio', kind = r.startsWith('fixed') ? 'fixed' : r, v = r.startsWith('fixed:') ? r.split(':')[1] : 2;
+  return `<div class="grid2"><div><label class="f">多选题少选</label><div class="row" style="gap:4px;flex-wrap:nowrap"><select name="multi_kind" onchange="this.form.multi_fixed.hidden=this.value!=='fixed'">
+    ${Object.entries(MULTI_RULE).map(([k, t]) => `<option value="${k}" ${kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <input type="number" name="multi_fixed" step="0.5" min="0" value="${esc(v)}" style="width:70px" ${kind === 'fixed' ? '' : 'hidden'} title="少选给几分"></div>
+    <div class="small muted" style="margin-top:4px">全对满分；有错选、不选 0 分。单道题可以在“答案与解析”里单独设置。</div></div>
+    <div><label class="f">打分板给分步长</label><select name="score_step"><option value="1" ${+e.score_step !== .5 ? 'selected' : ''}>1 分</option><option value="0.5" ${+e.score_step === .5 ? 'selected' : ''}>0.5 分</option></select></div></div>`;
+}
+const multiRuleOf = f => f.multi_kind.value === 'fixed' ? `fixed:${+f.multi_fixed.value || 0}` : f.multi_kind.value;
+async function confirmRescorePublished(eid, n) {
+  if (!confirm(`有 ${n} 道已发布的多选题按新规则得分会变化。现在重算吗？每处改分都会留痕，并通知学生和家长。`)) return;
+  const r = await api(`/api/exams/${eid}/rescore-multi`, { method: 'POST', json: { confirm: true } });
+  toast(`已重算 ${r.rescored} 道已发布的题目`);
 }
 
 /* 阅卷方式（v1.1 T9）：任何场景 AI 都不给主观题正式分 */
@@ -181,6 +205,7 @@ async function editExamModal() {
     ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
     ${scoreModeField(e, rules)}
     ${gradingModeField(e)}
+    ${examMultiField(e)}
     <div class="small muted" style="margin-top:-6px">修改阅卷方式只影响之后批改（或重新批改）的答卷。</div>
     <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评<span class="muted">（阅卷界面不显示姓名，减少打分时受学生身份影响；同年级老师在其他页面仍能看到学生）</span></label>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
@@ -188,16 +213,19 @@ async function editExamModal() {
     async (d, form) => {
       const class_ids = classes.filter(c => d['cls' + c.id]).map(c => c.id);
       if (!class_ids.length) throw new Error('请至少选择一个班级');
-      await api(`/api/exams/${e.id}`, {
+      const res = await api(`/api/exams/${e.id}`, {
         method: 'PATCH',
         json: {
           title: d.title, subject: d.subject, class_ids,
           term_id: d.term_id ? +d.term_id : null,
           group_id: d.group_id ? +d.group_id : null,
           blind_review: !!form.elements.blind_review?.checked, grading_mode: d.grading_mode,
+          multi_partial_rule: multiRuleOf(form.elements), score_step: +d.score_step,
           ...(form.elements.score_mode ? { score_mode: d.score_mode, score_rule_id: +d.score_rule_id } : {}),
         },
-      }); toast('已保存'); route();
+      }); toast(res.rescored ? `已保存，${res.rescored} 道未发布的多选题已按新规则重算` : '已保存');
+      if (res.published_pending) await confirmRescorePublished(e.id, res.published_pending);
+      route();
     });
 }
 
@@ -252,6 +280,7 @@ function drawQs() {
       <div><label class="f">题型</label><select data-k="qtype">${Object.entries(QTYPE).map(([k, v]) => `<option value="${k}" ${q.qtype === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div><label class="f">分值</label><input type="number" step="0.5" min="0" data-k="score" value="${esc(q.score)}"></div>
       <div><label class="f">标准答案${q.qtype === 'choice' || q.qtype === 'multi' ? '（选项字母，如 B / ACD）' : '（最终结果）'}</label><input type="text" data-k="answer" value="${esc(q.answer)}" placeholder="${q.qtype === 'solve' ? '如 x = 7；多问用分号分隔' : ''}" style="${q.answer ? '' : 'border-color:var(--red)'}"></div>
+      ${q.qtype === 'multi' ? multiRuleField(q) : ''}${q.qtype === 'solve' ? `<div><label class="f">给分步长</label><select data-k="score_step"><option value="0" ${!+q.score_step ? 'selected' : ''}>按考试设置</option><option value="1" ${+q.score_step === 1 ? 'selected' : ''}>1 分</option><option value="0.5" ${+q.score_step === .5 ? 'selected' : ''}>0.5 分</option></select></div>` : ''}
       <div class="row" style="gap:6px">${q.ai_generated ? '<span class="pill warn" title="由 AI 生成，请核对">AI</span>' : ''}${EXAM.kind === 'B' ? `<button class="btn ghost sm" data-del="${i}">删除</button>` : ''}</div></div>
     <div class="two"><div><label class="f">题干</label><textarea data-k="stem" rows="2" placeholder="可留空">${esc(q.stem)}</textarea></div>
       <div><label class="f">知识点（用“、”分隔）</label><input type="text" data-k="knowledge" list="kplist" value="${esc(q.knowledge)}" placeholder="如 导数的应用"></div></div>
@@ -267,7 +296,11 @@ function drawQs() {
     const q = QS[+card.dataset.i];
     card.addEventListener('input', ev => {
       const t = ev.target;
-      if (t.dataset.k) q[t.dataset.k] = t.dataset.k === 'solution' ? t.value.split('\n') : t.dataset.k === 'score' ? +t.value : t.value;
+      if (t.dataset.k) q[t.dataset.k] = t.dataset.k === 'solution' ? t.value.split('\n') : (t.dataset.k === 'score' || t.dataset.k === 'score_step') ? +t.value : t.value;
+      if (t.dataset.mr != null || t.dataset.mrv != null) {
+        const kind = $('[data-mr]', card).value, v = $('[data-mrv]', card);
+        v.hidden = kind !== 'fixed'; q.multi_rule = kind === 'fixed' ? `fixed:${+v.value || 0}` : kind;
+      }
       if (t.dataset.rk) q.rubric[+t.dataset.j][t.dataset.rk] = t.dataset.rk === 'score' ? +t.value : t.value;
     });
     card.addEventListener('change', ev => { if (ev.target.dataset.k === 'qtype' || ev.target.dataset.k === 'solution') drawQs(); });
@@ -288,8 +321,9 @@ async function saveQs() {
     }
     q.solution = (q.solution || []).filter(l => String(l).trim());
   }
-  await api(`/api/exams/${EXAM.id}/questions`, { method: 'PUT', json: { questions: QS } });
-  toast('已保存'); EXAM = await api(`/api/exams/${EXAM.id}`); QS = JSON.parse(JSON.stringify(EXAM.questions)); QS_SAVED = JSON.stringify(QS); drawQs();
+  const r = await api(`/api/exams/${EXAM.id}/questions`, { method: 'PUT', json: { questions: QS } });
+  toast(r.rescored ? `已保存，${r.rescored} 道未发布的多选题已按新规则重算` : '已保存');
+  if (r.published_pending) await confirmRescorePublished(EXAM.id, r.published_pending); EXAM = await api(`/api/exams/${EXAM.id}`); QS = JSON.parse(JSON.stringify(EXAM.questions)); QS_SAVED = JSON.stringify(QS); drawQs();
 }
 
 /* ---------------------------------------------------------------- 模板 */

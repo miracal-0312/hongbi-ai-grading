@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import assigned, auth, campus, candidates, db, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
+from .. import assigned, auth, campus, candidates, db, multirule, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -359,6 +359,8 @@ async def exams_create(request: Request):
     if gm not in scoring.GRADING_MODES:
         raise ValueError("阅卷方式只能是老师打分或双评")
     mode["grading_mode"] = gm
+    mode["multi_partial_rule"] = multirule.normalize(b.get("multi_partial_rule") or "ratio")   # v1.1 T21
+    mode["score_step"] = _score_step(b.get("score_step", 1))                                    # v1.1 T18
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
                     term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
                     title=str(b.get("title") or "").strip() or "未命名考试", kind=kind,
@@ -380,6 +382,8 @@ async def exam_get(request: Request):
     # 只因盲评协批身份进入的老师：只能用“按题复核”，答卷列表和成绩分析不开放
     out["blind_grader_only"] = bool(out["is_grader"] and not out["can_edit"] and auth.exam_visible_class_ids(u, e) == [])
     out["grading_mode"] = e.get("grading_mode") or "teacher_only"
+    out["multi_partial_rule"] = e.get("multi_partial_rule") or "ratio"
+    out["score_step"] = float(e.get("score_step") or 1)
     out["score_mode"] = e.get("score_mode") or "raw"
     out["score_rule_id"], out["score_rule_version"], out["assigned_at"] = e.get("score_rule_id"), e.get("score_rule_version"), e.get("assigned_at") or 0
     if out["score_mode"] == "assigned":
@@ -425,13 +429,51 @@ async def exam_patch(request: Request):
         if mf.get("score_mode") != (e.get("score_mode") or "raw") or mf.get("score_rule_version"):
             sysconf.audit(request, "exam_score_mode", e["title"], assigned.SCORE_MODES[mf["score_mode"]] + (f"（规则版本 {mf['score_rule_version']}）" if mf.get("score_rule_version") else ""))
         fields.update(mf)
+    if "score_step" in b:
+        fields["score_step"] = _score_step(b["score_step"])
+    multi_changed = False
+    if "multi_partial_rule" in b:
+        mr = multirule.normalize(b["multi_partial_rule"])
+        if mr != (e.get("multi_partial_rule") or "ratio"):
+            fields["multi_partial_rule"] = mr
+            multi_changed = True
+            sysconf.audit(request, "exam_multi_rule", e["title"], "多选题少选规则改为" + multirule.label(mr))
     eff_group = fields.get("group_id", e.get("group_id"))
     if eff_group and ("group_id" in fields or "class_ids" in fields):
         _check_group(u["school_id"], eff_group, fields.get("class_ids", e.get("class_ids") or []))
     db.update("exams", "id=?", (e["id"],), **fields)
     if "layout" in b:
         await run_in_threadpool(pipeline.setup_sheet, e["id"], b["layout"])
+    if multi_changed:     # 未发布的答卷自动重算；已发布的等出卷人确认
+        return ok({"ok": True, **multirule.rescore(e["id"])})
     return ok()
+
+
+def _score_step(v) -> float:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        v = 0
+    if v not in (0.5, 1):
+        raise ValueError("给分步长只能是 1 分或 0.5 分")
+    return v
+
+
+@auth.require("teacher")
+async def exam_rescore_multi(request: Request):
+    """按当前多选题规则重算已发布答卷（出卷人确认后），逐题留痕并通知学生家长。"""
+    e = auth.check_exam(me(request), pint(request), write=True)
+    b = await body(request)
+    if not b.get("confirm"):
+        return ok(multirule.affected(e["id"]))
+    from .campus import _log_grade_change
+    subs = {}
+
+    def log(it, old, new):
+        sub = subs.get(it["submission_id"]) or db.one("SELECT * FROM submissions WHERE id=?", it["submission_id"])
+        subs[it["submission_id"]] = sub
+        _log_grade_change(request, e, sub, it, old, new, "多选题规则重算")
+    return ok(multirule.rescore(e["id"], include_published=True, on_change=log))
 
 
 def _collect_sub_files(sub_ids: list[int]) -> set[str]:
@@ -489,8 +531,16 @@ async def questions_put(request: Request):
         if qtype not in _VALID_QTYPES:
             raise ValueError(f"不支持的题型：{qtype}")
         cleaned.append({**q, "qno": qno, "qtype": qtype})
+    old = {q["qno"]: q for q in db.q("SELECT qno, multi_rule, score_step FROM questions WHERE exam_id=?", e["id"])}
+    for q in cleaned:   # 没有传的“少选规则、给分步长”沿用原值
+        o = old.get(q["qno"]) or {}
+        q["multi_rule"] = multirule.normalize(q["multi_rule"], allow_empty=True) if "multi_rule" in q else (o.get("multi_rule") or "")
+        if q.get("score_step") not in (None, "", 0):
+            q["score_step"] = _score_step(q["score_step"])
+        else:
+            q["score_step"] = 0 if "score_step" in q else (o.get("score_step") or 0)
     pipeline.save_questions(e["id"], cleaned, keep_existing=False)
-    return ok()
+    return ok({"ok": True, **multirule.rescore(e["id"])})
 
 
 @auth.require("teacher")
@@ -1004,6 +1054,7 @@ routes = [
     Route("/api/exams/{id:int}/submissions", submissions_list),
     Route("/api/exams/{id:int}/submissions", submissions_upload, methods=["POST"]),
     Route("/api/exams/{id:int}/publish", exam_publish, methods=["POST"]),
+    Route("/api/exams/{id:int}/rescore-multi", exam_rescore_multi, methods=["POST"]),
     Route("/api/exams/{id:int}/regrade", exam_regrade, methods=["POST"]),
     Route("/api/exams/{id:int}/coverage", exam_coverage),
     Route("/api/exams/{id:int}/stats", exam_stats), Route("/api/exams/{id:int}/ai-deviation", exam_ai_deviation), Route("/api/exams/{id:int}/scores.csv", exam_csv),
