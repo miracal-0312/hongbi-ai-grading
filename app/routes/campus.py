@@ -10,7 +10,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from .. import assigned, auth, campus, candidates, db, gradework, org, pipeline, policy, render, scoring, stats, subjects, sysconf
-from .common import body, csv_cell, me, ok, pint
+from .common import body, csv_cell, internal_csv, me, ok, pint
 
 
 def _require_principal(u: dict) -> None:
@@ -503,8 +503,9 @@ async def exam_group_scores_csv(request: Request):
              s["total"], s["max_total"], f"{round(s['rate'] * 100, 1)}%", s["grade_level"],
              csv_cell("、".join(s["weak_subjects"]))] + cells
         )
+    sysconf.audit(request, "score_export", f"统考汇总 #{gid}", "含年级、班级排名")       # v1.1 T22
     return Response(
-        buf.getvalue().encode("utf-8"),
+        internal_csv(buf.getvalue(), me(request)).encode("utf-8"),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="exam_group_{gid}.csv"'},
     )

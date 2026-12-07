@@ -23,7 +23,7 @@ from starlette.staticfiles import StaticFiles
 from . import auth, db, worker
 from .ai import gateway as gw
 from .config import ROOT, settings
-from .routes import account, campus as campus_routes, family, gradework as gradework_routes, platform, school, teacher
+from .routes import account, campus as campus_routes, family, gradework as gradework_routes, platform, school, teacher, views as views_routes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("hongbi")
@@ -76,7 +76,7 @@ async def serve_file(request: Request):
 routes = [
     Route("/", root), Route("/login", page_login), Route("/app", page_app), Route("/healthz", healthz),
     Route("/student", root), Route("/parent", root),
-    *account.routes, *platform.routes, *school.routes, *teacher.routes, *family.routes, *campus_routes.routes, *gradework_routes.routes,
+    *account.routes, *platform.routes, *school.routes, *teacher.routes, *family.routes, *campus_routes.routes, *gradework_routes.routes, *views_routes.routes,
     Route("/files/{path:path}", serve_file),
     Mount("/static", app=StaticFiles(directory=str(ROOT / "static")), name="static"),
 ]

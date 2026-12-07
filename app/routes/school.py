@@ -13,7 +13,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from .. import auth, campus, db, org, people, scoring, snapshot, staffing, subjects, sysconf
-from .common import body, class_students, csv_cell, import_students, me, ok, pint
+from .common import body, class_students, csv_cell, import_students, internal_csv, me, ok, pint
 
 
 def _sid(request: Request) -> int:
@@ -391,7 +391,8 @@ async def scores_csv(request: Request):
             last["total"] if last else "",
             last["max_total"] if last else "",
         ])
-    return Response(buf.getvalue().encode("utf-8"), media_type="text/csv; charset=utf-8",
+    sysconf.audit(request, "score_export", "全校成绩汇总", f"{len(rows)} 行")       # v1.1 T22
+    return Response(internal_csv(buf.getvalue(), me(request)).encode("utf-8"), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="school_scores.csv"'})
 
 

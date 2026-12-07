@@ -723,7 +723,7 @@ async function renderClass(id, refresh) {
   main.innerHTML = `<div class="head"><a href="#/${isAdminView ? 'classes' : 'myclasses'}" class="btn ghost sm">← 班级</a><h1>${esc(c.name)}</h1>
     ${divPill(c.division)}
     ${CAN_TEACH() ? (d.is_head ? '<span class="pill red">班主任</span>' : (d.subject ? `<span class="pill">科任老师 · ${esc(d.subject)}</span>` : '')) : ''}
-    ${canMgr ? `<span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}` : ''}
+    ${canMgr ? `<span class="small muted">班级邀请码</span><span class="code sm">${esc(c.invite_code)}</span>${copyBtn(c.invite_code)}<a class="btn ghost sm" href="#/views/${c.id}">成绩查看情况</a>` : ''}
     ${isT ? '<span class="small muted" style="margin-left:auto">调整任教班级请联系学校管理员</span>' : ''}</div>
     <div class="split narrow"><div class="card" style="padding:6px 12px">
       ${canMgr && c.strict_roster ? `<div class="small" style="background:var(--warnsoft);border-radius:8px;padding:8px 10px;margin:6px 0">本班开启了“仅限名单内学生注册”：学生注册时除了学号和姓名，还要输入下表里<b>每人不同的注册激活码</b>。请单独发给每个学生（不要发到群里），这样同学之间无法冒用别人的学号注册。</div>` : ''}
@@ -857,4 +857,25 @@ register('exam', ['teacher', 'admin'], p => renderExam(+p[0], p[1] || 'key'), 'e
 register('sub', ['teacher', 'admin'], p => renderReview(+p[0]), 'exams');
 register('myclasses', ['teacher'], () => renderMyClasses());
 register('class', ['teacher', 'admin'], p => renderClass(+p[0]), r => r === 'teacher' ? 'myclasses' : 'classes');
+
+/* ---------------------------------------------------------------- 成绩查看情况（v1.1 T22） */
+async function renderScoreViews(cid, eid) {
+  const d = await api(`/api/classes/${cid}/score-views${eid ? '?exam_id=' + eid : ''}`), s = d.summary;
+  const tick = (t, label) => t ? `<span class="pill ok" title="${fmtDate(t)}">${label}</span>` : '<span class="pill red">未查看</span>';
+  const pub = d.rows.filter(r => r.published), un = pub.filter(r => !r.student_read_at || !r.parent_read_at).length;
+  main.innerHTML = `<div class="head"><a href="#/class/${cid}" class="btn ghost sm">← ${esc(d.class.name)}</a><h1>成绩查看情况</h1>
+      ${d.exams.length ? `<select id="vex" style="width:auto">${d.exams.map(e => `<option value="${e.id}" ${e.id === d.exam_id ? 'selected' : ''}>${esc(e.title)}${e.subject ? ' · ' + esc(e.subject) : ''}</option>`).join('')}</select>` : ''}</div>
+    ${d.exams.length ? `<div class="kpis" style="margin-bottom:14px">${[['已发布', s.published], ['学生已读', s.student_read], ['家长已读', s.parent_read], ['家长签字', s.parent_ack]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+    <div class="card" style="padding:6px 12px"><div class="row" style="padding:8px 0"><span class="small muted">家长打开孩子的批改试卷后记为“家长已读”，刷新页面可以看到最新状态。</span>
+      <button class="btn sm" id="remind" style="margin-left:auto" ${un && !d.reminded_today ? '' : 'disabled'}>${d.reminded_today ? `今天已提醒（${d.reminded_today.n} 人）` : `提醒未查看的学生和家长（${un}）`}</button></div>
+      <table><tr><th>学号</th><th>姓名</th><th>学生</th><th>家长</th><th>家长签字</th></tr>
+      ${d.rows.map(r => `<tr><td class="small">${esc(r.student_no)}</td><td>${esc(r.name)}</td>${r.published ? `<td>${tick(r.student_read_at, '已读')}</td><td>${r.parents ? tick(r.parent_read_at, '已读') : '<span class="small muted">未绑定家长</span>'}</td><td>${r.parent_ack_at ? `<span class="pill ok" title="${esc(r.parent_ack_by || '')}">已签字</span>` : '<span class="small muted">—</span>'}</td>` : '<td colspan="3" class="small muted">没有已发布的答卷</td>'}</tr>`).join('')}</table></div>`
+      : '<div class="card empty"><b>本班还没有已发布的考试成绩</b></div>'}`;
+  const sel = $('#vex'); if (sel) sel.onchange = () => renderScoreViews(cid, +sel.value);
+  const b = $('#remind'); if (b) b.onclick = guard(async () => {
+    if (!confirm('给还没查看这场考试成绩的学生和家长发站内提醒？同一场考试每天只能提醒一次。')) return;
+    const r = await api(`/api/classes/${cid}/score-views/remind`, { method: 'POST', json: { exam_id: d.exam_id } }); toast(`已提醒 ${r.sent} 人`); renderScoreViews(cid, d.exam_id);
+  });
+}
+register('views', ['teacher', 'admin'], p => renderScoreViews(+p[0]), r => r === 'teacher' ? 'myclasses' : 'classes');
 register('student', ['teacher', 'admin'], p => renderStudent(+p[0]), r => r === 'teacher' ? 'myclasses' : 'students');

@@ -262,7 +262,18 @@ function defaultPage() {
   return DEFAULT[ME?.role] || 'account';
 }
 
+/* 查看人水印（v1.1 T22）：学生、家长端页面半透明平铺姓名与日期 */
+function applyWatermark() {
+  let el = document.getElementById('wm');
+  if (!ME || !['student', 'parent'].includes(ME.role)) { if (el) el.remove(); return; }
+  const d = new Date(), txt = `${ME.name || ME.login || ''} ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="260" height="150"><text x="130" y="80" text-anchor="middle" transform="rotate(-24 130 75)" font-size="15" font-family="sans-serif" fill="rgba(90,90,90,.13)">${txt.replace(/[<&>]/g, '')}</text></svg>`;
+  if (!el) { el = document.createElement('div'); el.id = 'wm'; document.body.appendChild(el); }
+  el.style.cssText = `position:fixed;inset:0;pointer-events:none;z-index:9999;background-image:url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}")`;
+}
+
 function drawNav(active) {
+  applyWatermark();
   let links = '';
   if (ME.role === 'super') {
     links = `<div class="sect">${ROLE_NAME.super}</div>${NAV.super.map(([k, t]) => `<a href="#/${k}" class="${k === active ? 'on' : ''}">${t}</a>`).join('')}`;

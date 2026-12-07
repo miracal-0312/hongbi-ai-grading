@@ -47,7 +47,23 @@ def draw_marks(img: Image.Image, marks: list[dict], header: str = "") -> Image.I
     return im
 
 
-def submission_pdf(sid: int) -> bytes:
+def watermark(im: Image.Image, text: str) -> Image.Image:
+    """查看人水印（v1.1 T22）：姓名与日期，半透明斜向平铺。"""
+    if not text:
+        return im
+    W, H = im.size
+    f = _font(max(18, int(W / 28)))
+    tile = Image.new("RGBA", (int(W / 2.6), int(W / 5.2)), (0, 0, 0, 0))
+    ImageDraw.Draw(tile).text((tile.width // 2, tile.height // 2), text, font=f, fill=(120, 120, 120, 95), anchor="mm")
+    tile = tile.rotate(24, expand=True)
+    layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    for row, y in enumerate(range(0, H, tile.height)):
+        for x in range((row % 2) * tile.width // 2, W, tile.width):
+            layer.paste(tile, (x, y), tile)
+    return Image.alpha_composite(im.convert("RGBA"), layer).convert("RGB")
+
+
+def submission_pdf(sid: int, wm: str = "") -> bytes:
     sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
     items = db.q("SELECT marks FROM items WHERE submission_id=?", sid)
     marks = [m for it in items for m in (it["marks"] or [])]
@@ -55,7 +71,7 @@ def submission_pdf(sid: int) -> bytes:
     for p in sub["pages"]:
         img = Image.open(db.file_abs(p["image"]))
         header = f"{sub['total']:g} / {sub['max_total']:g}" if p is sub["pages"][0] and sub["total"] is not None else ""
-        pages.append(draw_marks(img, [m for m in marks if m["page_no"] == p["page_no"]], header))
+        pages.append(watermark(draw_marks(img, [m for m in marks if m["page_no"] == p["page_no"]], header), wm))
     buf = io.BytesIO()
     pages[0].save(buf, "PDF", save_all=True, append_images=pages[1:], resolution=200)
     return buf.getvalue()

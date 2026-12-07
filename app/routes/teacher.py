@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import time
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -13,7 +14,7 @@ from starlette.routing import Route
 
 from .. import assigned, auth, campus, candidates, db, gradework, multirule, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
-from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
+from .common import body, class_students, csv_cell, import_students, internal_csv, me, ok, pint, save_uploads, store_pages
 
 _VALID_REGION_KINDS = {"student_id", "name", "choice", "fill", "solve"}
 _VALID_QTYPES = {"choice", "multi", "fill", "solve"}
@@ -781,6 +782,8 @@ async def submission_get(request: Request):
     sub = auth.check_submission_view(u, pint(request))
     if u["role"] == "student" and sub.get("published") and not (sub.get("student_read_at") or 0):
         db.update("submissions", "id=?", (sub["id"],), student_read_at=db.now())
+    if u["role"] == "parent" and sub.get("published") and not (sub.get("parent_read_at") or 0):     # v1.1 T22：家长首次查看
+        db.update("submissions", "id=?", (sub["id"],), parent_read_at=db.now(), parent_read_by=u["id"])
     p = submission_payload(sub["id"], for_family=u["role"] in ("student", "parent"))
     p["can_edit"] = (not u.get("acting_super")) and p["exam"]["owner_id"] == u["id"] and auth.staff_capabilities(u)["can_teach"]
     if u["role"] in ("student", "parent"):
@@ -984,10 +987,14 @@ async def exam_regrade(request: Request):
 async def submission_pdf(request: Request):
     from .. import render
 
-    sub = auth.check_submission_view(me(request), pint(request))
+    u = me(request)
+    sub = auth.check_submission_view(u, pint(request))
     if sub["status"] != "done":
         raise LookupError("答卷尚未批改完成")
-    pdf = await run_in_threadpool(render.submission_pdf, sub["id"])
+    wm = ""
+    if u["role"] in ("student", "parent"):           # v1.1 T22：学生、家长下载的批改试卷带查看人水印
+        wm = f"{u.get('name') or u.get('login')} {time.strftime('%Y-%m-%d')}"
+    pdf = await run_in_threadpool(render.submission_pdf, sub["id"], wm)
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="marked_{sub["id"]}.pdf"'})
 
 
@@ -1030,7 +1037,8 @@ async def exam_csv(request: Request):
         extra = ([a["assigned"], a["level"]] if a else ["", ""]) if extra_h else []
         w.writerow([csv_cell(s["student_no"] or ""), csv_cell(s["name"] or "未识别"), csv_cell(s["class_name"] or ""), s["total"], s["max_total"], *extra]
                    + [sc.get(q["qno"], "") for q in qs])
-    return Response("﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+    sysconf.audit(request, "score_export", e["title"], f"导出 {len(subs)} 人成绩")
+    return Response("﻿" + internal_csv(buf.getvalue(), u), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="scores_{e["id"]}.csv"'})
 
 

@@ -17,6 +17,15 @@ def pint(request: Request, name: str = "id") -> int:
     return int(request.path_params[name])
 
 
+def internal_csv(text: str, u: dict | None = None) -> str:
+    """成绩导出的防扩散标注（v1.1 T22）：表头和表尾加“内部资料，禁止公开”和导出人、时间。"""
+    import time as _t
+    who = (u or {}).get("name") or ""
+    mark = f"内部资料，禁止公开（{who} 导出于 {_t.strftime('%Y-%m-%d %H:%M')}）"
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    return bom + mark + "\r\n" + text.lstrip("\ufeff") + mark + "\r\n"
+
+
 def me(request: Request) -> dict:
     return request.state.user
 
