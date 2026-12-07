@@ -282,6 +282,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
         ${it.class_name ? `<span class="pill">${esc(it.class_name)}</span>` : ''}
         ${it.ungraded ? '<span class="pill red">待老师打分</span>' : it.needs_review && !it.reviewed ? '<span class="pill warn">待复核</span>' : it.reviewed ? '<span class="pill ok">已复核</span>' : ''}
         ${it.score_source === 'teacher' ? '<span class="pill ok">老师打分</span>' : ''}
+        ${it.problem ? `<span class="pill red" title="${esc(it.problem.note || '')}">问题卷：${esc(it.problem.reason)}</span>` : ''}
         <span class="small muted" style="margin-left:auto">AI 识别答案：<b>${esc(it.student_answer || '（空）')}</b></span>
       </div>
       <div class="grid2" style="grid-template-columns:minmax(0,1.2fr) minmax(260px,1fr);gap:12px;align-items:start">
@@ -294,7 +295,7 @@ window.tabByQuestion = async function tabByQuestion(e) {
             ${it.ai_ref_comment ? `<div class="muted">${esc(it.ai_ref_comment)}</div>` : ''}${canGrade && it.ungraded ? `<button type="button" class="btn ghost sm" style="margin-top:4px" data-qadopt="${it.id}">填入参考分</button>` : ''}</div>` : ''}
           <div><input type="text" class="qg-fb" value="${esc(it.feedback || '')}" placeholder="评语（选填，回车保存）" ${canGrade ? '' : 'disabled'}></div>
           ${canGrade && it.published && !d.is_owner ? '<div class="small muted">成绩已发布，只有出卷老师可以修改</div>'
-            : canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button></div>` : ''}
+            : canGrade ? `<div class="row" style="gap:6px"><button type="button" class="btn sm" data-qsave="${it.id}">保存并确认</button><button type="button" class="btn ghost sm" data-qfull="${it.id}">给满分</button><button type="button" class="btn ghost sm" data-qzero="${it.id}">记 0 分</button>${it.problem ? '' : `<button type="button" class="btn ghost sm" data-qprob="${it.id}" style="margin-left:auto">标记问题卷</button>`}</div>` : ''}
         </div>
       </div>
     </div>`).join('') : '<div class="card empty">当前筛选条件下没有答卷记录</div>'}</div>`;
@@ -336,6 +337,10 @@ window.tabByQuestion = async function tabByQuestion(e) {
     if (t.dataset.qsave) return saveCard(card, null);
     if (t.dataset.qfull) return saveCard(card, 'full');
     if (t.dataset.qzero) return saveCard(card, 'zero');
+    if (t.dataset.qprob) return modal(`<h2>标记问题卷</h2><div class="small muted">出卷老师会收到消息；处理前这份答卷不能发布。</div>
+      <label class="f">原因</label><select name="reason">${Object.entries(PROBLEM_REASONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+      <label class="f">说明</label><textarea name="note" rows="3" placeholder="例如：第二行字迹看不清；原因选“其他”时必填"></textarea>`,
+      async v => { await api(`/api/exams/${e.id}/problems`, { method: 'POST', json: { item_id: +t.dataset.qprob, reason: v.reason, note: v.note } }); toast('已标记问题卷，已通知出卷老师'); tabByQuestion(e); });
     if (t.dataset.qadopt) {          // 只是把参考分填进输入框，老师确认后点“保存并确认”才算打分
       const it = d.items.find(x => x.id === +t.dataset.qadopt), stepIns = $$('.qg-step', card), rs = it.ai_ref_steps || [];
       if (stepIns.length && rs.length === stepIns.length) stepIns.forEach((inp, j) => inp.value = rs[j]);
@@ -348,6 +353,57 @@ window.tabByQuestion = async function tabByQuestion(e) {
     if (ev.key !== 'Enter') return;
     const card = ev.target.closest('[data-item]');
     if (card && ev.target.matches('input')) { ev.preventDefault(); await saveCard(card, null); }
+  });
+};
+
+/* ---------------------------------------------------------------- 问题卷（v1.1 T20）、阅卷进度与按份数分配（v1.1 T19） */
+const PROBLEM_REASONS = { blurry: '看不清', misaligned: '扫描错位', similar: '疑似雷同', other: '其他' };
+window.resolveProblemModal = function (pr, done) {
+  return modal(`<h2>处理问题卷：第 ${esc(pr.qno)} 题</h2>
+    <div class="small">${esc(pr.student_name || '')} · ${esc(pr.reason_label)}${pr.note ? '：' + esc(pr.note) : ''}<span class="muted">（${esc(pr.marked_name || '')}标记）</span></div>
+    <label class="f">处理方式</label><select name="action"><option value="graded">已直接打分（请先在复核页给这道题打分）</option><option value="reupload">已重新上传该生答卷</option><option value="closed">关闭（写明原因）</option></select>
+    <label class="f">处理说明</label><textarea name="note" rows="3" placeholder="关闭时必填"></textarea>`,
+    async v => { await api(`/api/problems/${pr.id}/resolve`, { method: 'POST', json: v }); toast('问题卷已处理'); done && done(); });
+};
+
+window.tabProgress = async function tabProgress(e) {
+  const T = $('#tab');
+  const [d, pr] = await Promise.all([api(`/api/exams/${e.id}/progress`), api(`/api/exams/${e.id}/problems`)]);
+  const pc = (a, b) => b ? Math.round(a / b * 100) : 0;
+  const bar = (a, b) => `<div class="row" style="flex-wrap:nowrap;gap:6px"><div class="bar ${a >= b && b ? 'ok' : ''}" style="flex:1"><i style="width:${pc(a, b)}%"></i></div><span class="small">${a} / ${b}</span></div>`;
+  const byQ = {}; d.graders.forEach(g => (byQ[g.qno] = byQ[g.qno] || []).push(g));
+  const open = pr.problems.filter(x => x.status === 'open');
+  T.innerHTML = `<div class="kpis" style="margin-bottom:14px">${[['已打分 / 应打分', `${d.done} / ${d.total}`], ['完成度', pc(d.done, d.total) + '%'], ['待老师打分的主观题', d.ungraded], ['未处理问题卷', d.problems]].map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+    <div class="card" style="margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">${d.scope === 'mine' ? '我的阅卷任务' : '按题进度'}</h3>
+      <div class="small muted" style="margin-bottom:8px">“已打分”指有正式分数且不在待复核状态；主观题必须老师打分。${d.can_assign ? '“按份数分配”把这道题的答卷平均分给几位老师，每份固定给一位老师；已打分的保持原归属。' : ''}</div>
+      <div class="tbl-wrap"><table><tr><th>题号</th><th style="width:34%">进度</th><th class="n">待打分</th><th class="n">问题卷</th><th>阅卷老师</th>${d.can_assign ? '<th></th>' : ''}</tr>
+      ${d.questions.map(q => `<tr><td><b>第 ${esc(q.qno)} 题</b> <span class="small muted">${QTYPE[q.qtype] || ''}</span></td><td>${bar(q.done, q.total)}</td>
+        <td class="n">${q.ungraded || ''}</td><td class="n">${q.problems ? `<span class="pill red">${q.problems}</span>` : ''}</td>
+        <td class="small">${(byQ[q.qno] || []).map(g => `<div class="row" style="gap:6px;flex-wrap:nowrap"><span style="min-width:64px">${esc(g.name)}</span>${bar(g.done, g.total)}${d.can_assign && g.done < g.total ? `<button class="btn ghost sm" data-reclaim="${g.grader_id}" data-q="${esc(q.qno)}">收回未完成</button>` : ''}</div>`).join('') || '<span class="muted">未按份数分配</span>'}</td>
+        ${d.can_assign ? `<td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-assign="${esc(q.qno)}">按份数分配</button>${q.split ? `<button class="btn ghost sm" data-unassign="${esc(q.qno)}">取消</button>` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6" class="muted">还没有批改完成的答卷</td></tr>`}</table></div></div>
+    <div class="card"><h3 style="font-size:16px;margin-bottom:8px">问题卷 <span class="small muted" style="font-weight:400">${pr.can_handle ? '有未处理的问题卷时，这份答卷不能发布' : '你标记的问题卷'}</span></h3>
+      ${pr.problems.length ? `<div class="tbl-wrap"><table class="small"><tr><th>学生</th><th>题号</th><th>原因</th><th>标记人</th><th>状态</th><th></th></tr>
+      ${pr.problems.map(x => `<tr><td>${esc(x.student_name || '未识别')}</td><td>第 ${esc(x.qno)} 题</td><td>${esc(x.reason_label)}${x.note ? `<div class="muted">${esc(x.note)}</div>` : ''}</td><td>${esc(x.marked_name || '')}<div class="muted">${fmtDate(x.marked_at)}</div></td>
+        <td>${x.status === 'open' ? '<span class="pill red">待处理</span>' : `<span class="pill ok">${esc(x.action_label)}</span>${x.handle_note ? `<div class="muted">${esc(x.handle_note)}</div>` : ''}`}</td>
+        <td class="n" style="white-space:nowrap">${x.status === 'open' && pr.can_handle ? `<a class="btn ghost sm" href="#/sub/${x.submission_id}">打开答卷</a> <button class="btn sm" data-resolve="${x.id}">处理</button>` : ''}</td></tr>`).join('')}</table></div>` : '<div class="muted small">没有问题卷</div>'}
+      ${open.length && !pr.can_handle ? '' : ''}</div>`;
+  T.onclick = guard(async ev => {
+    const t = ev.target;
+    if (t.dataset.resolve) return resolveProblemModal(pr.problems.find(x => x.id === +t.dataset.resolve), () => tabProgress(e));
+    if (t.dataset.unassign) { if (!confirm(`取消第 ${t.dataset.unassign} 题的按份数分配？已打的分数不受影响。`)) return; await api(`/api/exams/${e.id}/assignments?qno=${encodeURIComponent(t.dataset.unassign)}`, { method: 'DELETE' }); toast('已取消'); return tabProgress(e); }
+    const opts = sel => d.teachers.map(x => `<label class="pill" style="padding:6px 12px;cursor:pointer"><input type="checkbox" name="t${x.id}" ${sel(x.id) ? 'checked' : ''}> ${esc(x.name)}${x.id === EXAM.owner_id ? '（我）' : ''}</label>`).join(' ');
+    if (t.dataset.assign) {
+      const q = t.dataset.assign, cur = new Set((byQ[q] || []).map(g => g.grader_id));
+      return modal(`<h2>第 ${esc(q)} 题：按份数平均分配</h2><div class="small muted">选几位老师，这道题的答卷平均分给他们，每份固定给一位老师，并通知他们。已打分的答卷保持原归属。</div><div class="row" style="gap:6px">${opts(id => cur.has(id))}</div>`,
+        async v => { const ids = d.teachers.filter(x => v['t' + x.id]).map(x => x.id); const r = await api(`/api/exams/${e.id}/assignments`, { method: 'POST', json: { qno: q, grader_ids: ids } });
+          toast('已分配：' + Object.entries(r.assigned).map(([g, n]) => `${d.teachers.find(x => x.id === +g)?.name || g} ${n} 份`).join('，')); tabProgress(e); });
+    }
+    if (t.dataset.reclaim) {
+      const q = t.dataset.q, from = +t.dataset.reclaim, name = d.teachers.find(x => x.id === from)?.name || '';
+      return modal(`<h2>收回 ${esc(name)} 第 ${esc(q)} 题未完成的答卷</h2><div class="small muted">没完成的部分平均分给下面选中的老师；${esc(name)} 已打的分数保留。</div><div class="row" style="gap:6px">${d.teachers.filter(x => x.id !== from).map(x => `<label class="pill" style="padding:6px 12px;cursor:pointer"><input type="checkbox" name="t${x.id}"> ${esc(x.name)}</label>`).join(' ')}</div>`,
+        async v => { const ids = d.teachers.filter(x => v['t' + x.id]).map(x => x.id); const r = await api(`/api/exams/${e.id}/assignments/reclaim`, { method: 'POST', json: { qno: q, from_id: from, to_ids: ids } });
+          toast(`已收回 ${r.moved} 份，已打分的 ${r.kept} 份保留`); tabProgress(e); });
+    }
   });
 };
 

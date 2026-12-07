@@ -555,6 +555,8 @@ def conn() -> sqlite3.Connection:
             scoring.migrate(_conn)
             from . import multirule    # v1.1 T21 / T18：多选题少选规则、给分步长
             multirule.migrate(_conn)
+            from . import gradework    # v1.1 T19 / T20：按份数分配、问题卷
+            gradework.migrate(_conn)
         return _conn
 
 

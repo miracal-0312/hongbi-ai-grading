@@ -148,9 +148,9 @@ async function renderExam(id, tab) {
   EXAM = await api(`/api/exams/${id}`);
   const e = EXAM;
   const tabs = e.can_edit
-    ? [['key', '答案与解析'], ['tpl', e.kind === 'A' ? '答题卡' : '原卷与切题'], ['subs', '答卷批改'], ['qgrade', '按题复核'], ['stats', '成绩分析']]
-    : e.blind_grader_only ? [['qgrade', '按题复核（匿名）']]
-    : (e.can_grade ? [['qgrade', '按题复核'], ['subs', '答卷'], ['stats', '成绩分析']] : [['subs', '答卷'], ['qgrade', '按题查看'], ['stats', '成绩分析']]);
+    ? [['key', '答案与解析'], ['tpl', e.kind === 'A' ? '答题卡' : '原卷与切题'], ['subs', '答卷批改'], ['qgrade', '按题复核'], ['progress', '阅卷进度'], ['stats', '成绩分析']]
+    : e.blind_grader_only ? [['qgrade', '按题复核（匿名）'], ['progress', '我的阅卷任务']]
+    : (e.can_grade ? [['qgrade', '按题复核'], ['progress', '阅卷进度'], ['subs', '答卷'], ['stats', '成绩分析']] : [['subs', '答卷'], ['qgrade', '按题查看'], ['progress', '阅卷进度'], ['stats', '成绩分析']]);
   if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
   main.innerHTML = `<div class="head"><a href="#/exams" class="btn ghost sm">← 考试</a><h1>${esc(e.title)}</h1>
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
@@ -187,7 +187,7 @@ async function renderExam(id, tab) {
       const r = $('#reloadexam'); if (r) r.onclick = () => { LEAVE_GUARD = null; route(); };
     } else route();
   }, x => x.status !== 'building');
-  ({ key: tabKey, tpl: tabTpl, subs: tabSubs, qgrade: window.tabByQuestion, stats: tabStats }[tab] || tabKey)(e);
+  ({ key: tabKey, tpl: tabTpl, subs: tabSubs, qgrade: window.tabByQuestion, progress: window.tabProgress, stats: tabStats }[tab] || tabKey)(e);
 }
 
 async function editExamModal() {
@@ -466,7 +466,7 @@ async function tabSubs(e) {
           ${s.dup ? `<span class="pill warn" title="${s.dup_old ? '同一学生有更新的答卷，这份不计入统计' : '同一学生有多份答卷，统计只计这份最新的'}">${s.dup_old ? '重复（旧）' : '重复（最新）'}</span>` : ''}</td>
         <td>${statusRow(s)}</td>
         <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}${s.assigned != null ? `<div class="small" title="赋分（${esc(s.assigned_level)} 等）">赋分 <b>${fmt(s.assigned)}</b> · ${esc(s.assigned_level)}</div>` : ''}` : ''}</td>
-        <td>${s.status === 'done' ? (s.ungraded ? `<span class="pill red" title="主观题必须由老师打分后才能发布">${s.ungraded} 题待打分</span>` : s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
+        <td>${s.problems ? `<span class="pill red" title="有未处理的问题卷，处理后才能发布">问题卷 ${s.problems}</span> ` : ''}${s.status === 'done' ? (s.ungraded ? `<span class="pill red" title="主观题必须由老师打分后才能发布">${s.ungraded} 题待打分</span>` : s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
         <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}${s.parent_ack_at ? ` <span class="pill ok" title="${esc(s.parent_ack_by)} ${fmtDate(s.parent_ack_at)} ${esc(s.parent_ack_note || '')}">家长已阅</span>` : ''}</td>
         <td class="n" style="white-space:nowrap">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">${s.needs_review && !ro ? '复核' : '查看'}</a>` : ''}
           ${!ro && s.status === 'error' ? `<button class="btn sm" data-retry="${s.id}">重试</button>` : ''} ${ro ? '' : `<button class="btn ghost sm" data-del="${s.id}">删除</button>`}</td></tr>`).join('')}</table>`
@@ -495,7 +495,7 @@ async function tabSubs(e) {
   if (!ro) {
     $('#selall').onchange = ev => { $$('[data-sel]', T).forEach(x => x.checked = ev.target.checked); upd(); };
     $$('[data-sel]', T).forEach(x => x.onchange = upd);
-    $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看。${r.skipped_ungraded ? `${r.skipped_ungraded} 份还有主观题没有老师打分，未发布。` : '待复核的答卷请复核后再发布'}`, !!r.skipped_ungraded); rerender(); });
+    $('#pub').onclick = guard(async () => { const r = await api(`/api/exams/${e.id}/publish`, { method: 'POST', json: {} }); toast(`已发布 ${r.published} 份，学生可以在学生端查看。${r.skipped_ungraded ? `${r.skipped_ungraded} 份还有主观题没有老师打分，未发布。` : ''}${r.skipped_problems ? `${r.skipped_problems} 份有未处理的问题卷，未发布。` : ''}${r.skipped_ungraded || r.skipped_problems ? '' : '待复核的答卷请复核后再发布'}`, !!(r.skipped_ungraded || r.skipped_problems)); rerender(); });
     $('#bulk').onclick = guard(async ev => {
       const a = ev.target.dataset.bulk; if (!a) return;
       const ids = sel();
@@ -603,6 +603,7 @@ async function renderReview(sid, opt = {}) {
           <div class="small muted" style="margin-top:4px">${s.identify ? '识别方式：' + esc({ ...IDENT, manual: '手动选择' }[s.identify] || s.identify) : '未自动识别出学生'} · 来源：${esc(s.source_name)}</div></div></div>
         ${(s.issues || []).length ? `<div style="margin-top:10px;background:var(--warnsoft);border-radius:8px;padding:8px 10px" class="small">${s.issues.map(esc).join('<br>')}</div>` : ''}
         ${s.parent_ack_at ? `<div style="margin-top:8px;background:var(--oksoft);border-radius:8px;padding:6px 10px" class="small"><b>家长已阅签字</b>：${esc(s.parent_ack_by)}（${fmtDate(s.parent_ack_at)}）${s.parent_ack_note ? ' · ' + esc(s.parent_ack_note) : ''}</div>` : ''}
+        ${(p.problems || []).length ? `<div class="small" style="margin-top:8px;background:#fdecea;border-radius:8px;padding:6px 10px"><b>问题卷</b>（处理后才能发布）：${p.problems.map(x => `第 ${esc(x.qno)} 题 · ${esc(x.reason_label)}${x.note ? '：' + esc(x.note) : ''}（${esc(x.marked_name || '')}）${ro ? '' : ` <a href="javascript:void 0" data-prob="${x.id}">处理</a>`}`).join('<br>')}</div>` : ''}
         ${ungraded && !ro ? `<div class="small" style="margin-top:8px;color:var(--red)">还有 ${ungraded} 道主观题待老师打分：输入分数或点“采用参考分”。主观题全部打分后才能发布。</div>` : ''}
         ${pending && !ro ? `<div class="small" style="margin-top:8px;color:var(--warn)">还有 ${pending} 道题待复核：逐题点“确认”，或直接“确认并发布”（客观题视为已复核）。</div>` : ''}
         <div class="row" style="margin-top:12px">
@@ -671,6 +672,7 @@ async function renderReview(sid, opt = {}) {
     if ((ev.key === 'n' || ev.key === 'N') && nextRev && !ro) location.hash = `#/sub/${nextRev.id}`;
   };
   $('#pdf').onclick = () => download(`/api/submissions/${sid}/marked.pdf`, `批红_${p.student?.name || sid}.pdf`);
+  $$('[data-prob]').forEach(a => a.onclick = guard(() => resolveProblemModal(p.problems.find(x => x.id === +a.dataset.prob), () => renderReview(sid, { keep: true }))));
   if (ro) return;
   $('#stu').onchange = guard(async ev => {
     const r = await api(`/api/submissions/${sid}`, { method: 'PATCH', json: { student_id: +ev.target.value || null } });
@@ -679,6 +681,7 @@ async function renderReview(sid, opt = {}) {
   });
   $('#pubone').onclick = guard(async () => {
     if (!s.published && ungraded) return toast(`还有 ${ungraded} 道主观题没有老师打分，不能发布`, true);
+    if (!s.published && (p.problems || []).length) return toast(`还有 ${p.problems.length} 个问题卷没有处理，不能发布`, true);
     await api(`/api/submissions/${sid}`, { method: 'PATCH', json: s.published ? { published: false } : { review_all: true, published: true } });
     toast(s.published ? '已取消发布' : '已确认并发布，学生端可以查看');
     if (!s.published && nextRev) { RV_CACHE.at = 0; location.hash = `#/sub/${nextRev.id}`; } else renderReview(sid, { keep: true, fresh: true });

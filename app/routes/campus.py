@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import assigned, auth, campus, candidates, db, org, pipeline, policy, render, scoring, stats, subjects, sysconf
+from .. import assigned, auth, campus, candidates, db, gradework, org, pipeline, policy, render, scoring, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -590,6 +590,9 @@ def _check_can_grade_item(u: dict, e: dict, item: dict, sub: dict) -> None:
     qnos, cids = campus.grader_filter(u, e)
     if qnos is not None and str(item["qno"]) not in qnos:
         raise PermissionError(f"你未被分配批改第 {item['qno']} 题")
+    mine = gradework.assigned_subs(e["id"], item["qno"], u["id"])     # v1.1 T19：按份数分配
+    if mine is not None and sub["id"] not in mine:
+        raise PermissionError(f"第 {item['qno']} 题的这份答卷分给了其他老师")
     if cids is not None:
         st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub.get("student_id") else None
         if not st or st["class_id"] not in cids:
@@ -656,6 +659,10 @@ async def exam_by_question(request: Request):
             f"SELECT * FROM items WHERE submission_id IN ({marks}) AND qno=? ORDER BY needs_review DESC, reviewed ASC, id ASC",
             *sub_ids, str(cur_q["qno"]),
         )
+        mine = None if is_owner else gradework.assigned_subs(e["id"], cur_q["qno"], u["id"])   # v1.1 T19
+        if mine is not None:
+            rows = [r for r in rows if r["submission_id"] in mine]
+        probs = {r["item_id"]: r for r in db.q("SELECT id, item_id, reason, note FROM problem_items WHERE exam_id=? AND status='open'", e["id"])}
         for idx, it in enumerate(rows, start=1):
             if only_review and not (it["needs_review"] and not it["reviewed"]):
                 continue
@@ -680,6 +687,8 @@ async def exam_by_question(request: Request):
                 "published": bool(s.get("published")),
                 "student_label": f"匿名答卷 #{idx}" if blind else (f"{s['name']}（{s['student_no']}）" if s.get("name") else f"未识别（{s['source_name']}）"),
                 "class_name": "" if blind else (s.get("class_name") or ""),
+                "problem": ({"id": probs[it["id"]]["id"], "reason": gradework.REASONS.get(probs[it["id"]]["reason"], ""), "note": probs[it["id"]]["note"]}
+                            if it["id"] in probs else None),
             })
 
     return ok({

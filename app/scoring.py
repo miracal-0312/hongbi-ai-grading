@@ -44,6 +44,10 @@ def check_publishable(submission_id: int) -> None:
     n = pending_count(submission_id)
     if n:
         raise ValueError(f"还有 {n} 道主观题没有老师打分，不能发布")
+    from . import gradework                         # v1.1 T20：未处理的问题卷
+    p = gradework.open_count(submission_id)
+    if p:
+        raise ValueError(f"还有 {p} 个问题卷没有处理，不能发布")
 
 
 def official_score(it: dict) -> float | None:

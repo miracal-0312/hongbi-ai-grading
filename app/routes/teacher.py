@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import assigned, auth, campus, candidates, db, multirule, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
+from .. import assigned, auth, campus, candidates, db, gradework, multirule, people, pipeline, scoring, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -504,7 +504,7 @@ async def exam_delete(request: Request):
         if sub_ids:
             marks = ",".join("?" * len(sub_ids))
             db.run(f"DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id IN ({marks}))", *sub_ids)
-        for t, col in (("regrade_requests", "exam_id=?"), ("exam_graders", "exam_id=?"),
+        for t, col in (("regrade_requests", "exam_id=?"), ("exam_graders", "exam_id=?"), ("grading_assignments", "exam_id=?"), ("problem_items", "exam_id=?"),
                        ("items", "submission_id IN (SELECT id FROM submissions WHERE exam_id=?)"), ("submissions", "exam_id=?"),
                        ("questions", "exam_id=?"), ("regions", "exam_id=?"), ("template_pages", "exam_id=?"), ("exams", "id=?")):
             db.run(f"DELETE FROM {t} WHERE {col}", e["id"])
@@ -721,8 +721,10 @@ async def submissions_list(request: Request):
             counts[r["student_id"]] = counts.get(r["student_id"], 0) + 1
     asg = assigned.ensure(e)          # v1.1 T7：赋分考试附上赋分（只对已发布答卷计算）
     pend = scoring.pending_by_submission(e["id"])   # v1.1 T9：待老师打分的主观题数
+    probs = gradework.open_by_submission(e["id"])  # v1.1 T20：未处理问题卷
     for r in rows:
         r["ungraded"] = pend.get(r["id"], 0)
+        r["problems"] = probs.get(r["id"], 0)
         r["dup"] = counts.get(r["student_id"], 0) > 1
         r["dup_old"] = r["dup"] and latest[r["student_id"]] != r["id"]      # 重复答卷中较早的一份（统计不计入）
         a = asg.get(r["student_id"]) if r["student_id"] and r["published"] and not r["dup_old"] else None
@@ -786,6 +788,8 @@ async def submission_get(request: Request):
         e_row = db.one("SELECT school_id FROM exams WHERE id=?", sub["exam_id"])
         p["policy"] = policy.for_student(sub["student_id"]) if sub.get("student_id") else campus.school_policy(e_row["school_id"] if e_row else None)
         p["appeals"] = db.q("SELECT id, item_id, qno, reason, status, reply, created_at, handled_at FROM regrade_requests WHERE submission_id=? ORDER BY id DESC", sub["id"])
+    else:
+        p["problems"] = [x for x in gradework.list_problems(sub["exam_id"], "open") if x["submission_id"] == sub["id"]]   # v1.1 T20
     return ok(p)
 
 
@@ -903,6 +907,8 @@ async def submission_delete(request: Request):
     with db.tx():
         db.run("DELETE FROM wrong_mastery WHERE item_id IN (SELECT id FROM items WHERE submission_id=?)", sub["id"])
         db.run("DELETE FROM items WHERE submission_id=?", sub["id"])
+        db.run("DELETE FROM grading_assignments WHERE submission_id=?", sub["id"])
+        db.run("UPDATE problem_items SET status='resolved', action='reupload', handle_note='答卷已删除', handled_at=? WHERE submission_id=? AND status='open'", db.now(), sub["id"])
         db.run("DELETE FROM submissions WHERE id=?", sub["id"])
     db.cleanup_files(files)
     return ok()
@@ -937,20 +943,22 @@ async def exam_publish(request: Request):
             db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks})", *valid_ids)
             for i in valid_ids:
                 pipeline.recompute_total(i)
-    # v1.1 T9：还有主观题没有老师打分的答卷不发布
+    # v1.1 T9：还有主观题没有老师打分的答卷不发布；v1.1 T20：有未处理问题卷的也不发布
     pend = scoring.pending_by_submission(e["id"])
+    probs = gradework.open_by_submission(e["id"])
     cand = [r["id"] for r in db.q(
         f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
         e["id"], *idargs)]
-    newly_pub = [i for i in cand if not pend.get(i)]
+    newly_pub = [i for i in cand if not pend.get(i) and not probs.get(i)]
     # 提示：有多少份因为主观题待老师打分而没有发布（包括“发布全部已复核”时被跳过的）
     skipped = sum(1 for r in db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{idcond}",
                                   e["id"], *idargs) if pend.get(r["id"]))
+    skipped_p = sum(1 for i in cand if probs.get(i) and not pend.get(i))
     if newly_pub:
         db.run(f"UPDATE submissions SET published=1 WHERE id IN ({','.join('?' * len(newly_pub))})", *newly_pub)
         _notify_published(e, newly_pub)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"],
-               "skipped_ungraded": skipped})
+               "skipped_ungraded": skipped, "skipped_problems": skipped_p})
 
 
 @auth.require("teacher")

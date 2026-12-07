@@ -79,7 +79,7 @@ def env():
     port, data = _free_port(), tempfile.mkdtemp(prefix="hb_sc_")
     e = {**os.environ, "DATA_DIR": data, "SUPER_ADMIN_LOGIN": "root", "SUPER_ADMIN_PASSWORD": "root123", "MODELS_FILE": os.path.join(data, "none.json")}
     p = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port), "--log-level", "warning"],
-                         cwd=ROOT, env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         cwd=ROOT, env=e, stdout=subprocess.DEVNULL, stderr=open(os.path.join(data, "server.log"), "w"))
     base = f"http://127.0.0.1:{port}"
     for _ in range(100):
         try:
