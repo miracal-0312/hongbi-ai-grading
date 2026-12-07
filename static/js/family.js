@@ -120,7 +120,7 @@ async function renderPaper(sid, focus, back, who) {
   </div>` : '';
   const canAppeal = p.policy?.allow_regrade_request !== false;
   const appealByItem = Object.fromEntries((p.appeals || []).map(a => [a.item_id, a]));
-  main.innerHTML = `<div class="head"><a class="btn ghost sm" href="${back}">← 返回</a><h1>${esc(p.exam.title)}</h1>${p.student && who !== '我' ? `<span class="pill">${esc(p.student.name)}</span>` : ''}
+  main.innerHTML = `<div class="head"><a class="btn ghost sm" href="${esc(back)}">← 返回</a><h1>${esc(p.exam.title)}</h1>${p.student && who !== '我' ? `<span class="pill">${esc(p.student.name)}</span>` : ''}
       <button class="btn alt sm" id="pdf">下载批改后的试卷</button></div>
     <div class="split wide"><div id="sheets">${sheetsHTML(s.pages, marks, '')}</div>
     <div class="side"><div class="card row" style="margin-bottom:12px;flex-wrap:nowrap;gap:16px"><div class="stamp"><div><b>${fmt(s.total)}</b><span>/ ${fmt(s.max_total)}</span></div></div>
@@ -335,4 +335,4 @@ register('bind', ['student'], () => renderBind());
 register('paper', ['student'], p => renderPaper(+p[0], p[1] ? decodeURIComponent(p[1]) : '', '#/home', '我'), 'home');
 register('kids', ['parent'], p => renderKids(p));
 register('bindkid', ['parent'], () => renderBindKid());
-register('kpaper', ['parent'], p => renderPaper(+p[1], p[2] ? decodeURIComponent(p[2]) : '', `#/kids/${p[0]}`, '孩子'), 'kids');
+register('kpaper', ['parent'], p => renderPaper(+p[1], p[2] ? decodeURIComponent(p[2]) : '', `#/kids/${+p[0] || 0}`, '孩子'), 'kids');

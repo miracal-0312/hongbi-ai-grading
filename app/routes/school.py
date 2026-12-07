@@ -441,7 +441,7 @@ async def org_summary(request: Request):
 
 
 # ---------------------------------------------------------------- 学科设置（v1.1 T15）
-def _require_principal(request: Request) -> dict:
+def _require_principal_subjects(request: Request) -> dict:
     cap = _cap(request)
     if not cap["is_principal"]:
         raise PermissionError("只有校长可以修改全校学科表")
@@ -457,7 +457,7 @@ async def subjects_list(request: Request):
 
 @auth.require("admin")
 async def subjects_create(request: Request):
-    _require_principal(request)
+    _require_principal_subjects(request)
     b = await body(request)
     sid = _sid(request)
     nid = subjects.create(sid, str(b.get("name", "")), b.get("stages") if isinstance(b.get("stages"), list) else [], bool(b.get("is_elective")))
@@ -467,7 +467,7 @@ async def subjects_create(request: Request):
 
 @auth.require("admin")
 async def subjects_patch(request: Request):
-    _require_principal(request)
+    _require_principal_subjects(request)
     sid = _sid(request)
     s = db.one("SELECT * FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
     if not s:
@@ -500,7 +500,7 @@ async def subjects_patch(request: Request):
 
 @auth.require("admin")
 async def subjects_reorder(request: Request):
-    _require_principal(request)
+    _require_principal_subjects(request)
     sid = _sid(request)
     b = await body(request)
     with db.tx():
@@ -511,7 +511,7 @@ async def subjects_reorder(request: Request):
 
 @auth.require("admin")
 async def subjects_merge(request: Request):
-    _require_principal(request)
+    _require_principal_subjects(request)
     sid = _sid(request)
     b = await body(request)
     src = db.one("SELECT name FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
@@ -522,7 +522,7 @@ async def subjects_merge(request: Request):
 
 @auth.require("admin")
 async def subjects_delete(request: Request):
-    _require_principal(request)
+    _require_principal_subjects(request)
     sid = _sid(request)
     s = db.one("SELECT name FROM subjects WHERE id=? AND school_id=?", pint(request), sid)
     subjects.delete(sid, pint(request))
@@ -687,6 +687,8 @@ async def classes_promote(request: Request):
                          "new_division_id": c.get("division_id"), "order": int(c["grade_no"]) + 100})
         else:
             new_name = c["name"].replace(gr, step["grade"], 1) if gr and gr in c["name"] else c["name"]
+            if step["action"] == "advance" and not cap["is_principal"] and step["division"] not in (cap.get("manage_divisions") or set()):
+                raise PermissionError(f"无权将班级跨学部直升至 {step['division']}，请联系校长操作")
             plan.append({**base, "action": "promote" if step["action"] == "promote" else "advance",
                          "new_grade": step["grade"], "new_name": new_name[:30], "new_grade_no": step["grade_no"],
                          "new_division": step["division"], "new_division_id": step["division_id"], "order": int(c["grade_no"])})
@@ -829,12 +831,13 @@ async def class_students_list(request: Request):
     see = people.can_see_sensitive(me(request), c["id"])
     for r in rows:
         people.apply_student_view(r, see)
-        if not can_mgr:
+        if not (can_mgr and see):
             r["bind_code"] = ""
+            r["activation_code"] = ""
         plist = db.q("""SELECT u.id, u.name, u.phone, p.relation, p.is_primary, p.bind_method FROM parent_links p JOIN users u ON u.id=p.parent_id
-                        WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"])
+                        WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", r["id"]) if see else []
         for p in plist:
-            p["phone"] = _mask_phone(p.get("phone")) if see else ""
+            p["phone"] = _mask_phone(p.get("phone"))
         r["parent_list"] = plist
     return ok(rows)
 
@@ -1382,7 +1385,7 @@ async def teacher_offboard(request: Request):
 @auth.require("admin")
 async def teacher_positions(request: Request):
     """教师当前岗位（离职向导用）与任教履历。"""
-    t = _own_staff(request, pint(request), manage=False)
+    t = _own_staff(request, pint(request), manage=True)
     rows = db.q("""SELECT ct.class_id, ct.subject, ct.is_head, c.name AS class_name, c.division FROM class_teachers ct
                    JOIN classes c ON c.id=ct.class_id WHERE ct.user_id=? ORDER BY c.name""", t["id"])
     positions = []
@@ -1411,7 +1414,8 @@ async def exam_assign_owner(request: Request):
     if not e:
         raise LookupError("考试不存在")
     managed = auth.admin_manage_class_ids(me(request))
-    if managed is not None and not set(e.get("class_ids") or []).issubset(set(managed)):
+    ecids = e.get("class_ids") or []
+    if managed is not None and (not ecids or not set(ecids).issubset(set(managed))):
         raise PermissionError("只能处理本学部范围内的考试")
     owner = db.one("SELECT status FROM users WHERE id=?", e["owner_id"]) if e["owner_id"] else None
     if owner and owner["status"] == "active":
@@ -1703,7 +1707,7 @@ async def scoring_report(request: Request):
     models = [{"name": n, "region": c.region} for n, c in gw.gateway.models.items()]
     return ok({"legacy": scoring.legacy_report(sid), "deviation": scoring.deviation(school_id=sid),
                "no_overseas_ai": bool(s and s.get("no_overseas_ai")), "models": models,
-               "usable": {t: [n for n in names if not (s and s.get("no_overseas_ai")) or gw.gateway.models[n].region != "overseas"]
+               "usable": {t: [n for n in names if not (s and s.get("no_overseas_ai")) or gw.gateway.models[n].region in ("domestic", "local")]
                           for t, names in gw.gateway.routes.items()}})
 
 

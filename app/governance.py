@@ -13,8 +13,10 @@ def migrate(conn) -> None:
     _add(conn, "schools", {"no_overseas_ai": "INTEGER DEFAULT 0"})                       # T12
     _add(conn, "llm_calls", {"region": "TEXT DEFAULT ''", "division_id": "INTEGER"})    # T12 / T14
     _add(conn, "audit_logs", {"division_id": "INTEGER"})                                # T14
-    _add(conn, "users", {"totp_secret": "TEXT DEFAULT ''", "totp_enabled": "INTEGER DEFAULT 0",   # T17
-                         "totp_recovery": "TEXT DEFAULT '[]'", "totp_bound_at": "REAL"})
+    _add(conn, "users", {"totp_secret": "TEXT DEFAULT ''", "totp_pending_secret": "TEXT DEFAULT ''",
+                         "totp_enabled": "INTEGER DEFAULT 0",   # T17
+                         "totp_recovery": "TEXT DEFAULT '[]'", "totp_bound_at": "REAL",
+                         "totp_last_step": "INTEGER DEFAULT 0"})
     _add(conn, "submissions", {"parent_read_at": "REAL DEFAULT 0", "parent_read_by": "INTEGER"})  # T22
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS score_view_reminders (

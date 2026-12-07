@@ -85,9 +85,26 @@ async def problems_list(request: Request):
     u = me(request)
     e = auth.check_exam_for_grading(u, pint(request))
     status = request.query_params.get("status") or None
-    if _is_owner(u, e) or (not campus.is_exam_grader(u, e) and _can_view_all(u, e)):
-        return ok({"problems": gradework.list_problems(e["id"], status), "can_handle": _is_owner(u, e)})
-    return ok({"problems": gradework.list_problems(e["id"], status, marked_by=u["id"]), "can_handle": False})
+    owner = _is_owner(u, e)
+    grader = campus.is_exam_grader(u, e)
+    if owner or (not grader and _can_view_all(u, e)):
+        rows = gradework.list_problems(e["id"], status)
+        if not owner:
+            vis = auth.exam_visible_class_ids(u, e)
+            if vis is not None:
+                allow = set(vis)
+                sub_cls = {r["id"]: r["cid"] for r in db.q(
+                    "SELECT s.id, COALESCE(s.class_id_snapshot, st.class_id) AS cid FROM submissions s LEFT JOIN students st ON st.id=s.student_id WHERE s.exam_id=?",
+                    e["id"],
+                )}
+                rows = [r for r in rows if sub_cls.get(r["submission_id"]) in allow]
+        return ok({"problems": rows, "can_handle": owner})
+    rows = gradework.list_problems(e["id"], status, marked_by=u["id"])
+    if e.get("blind_review"):
+        for r in rows:
+            r["student_name"] = "盲评隐藏"
+            r["student_no"] = ""
+    return ok({"problems": rows, "can_handle": False})
 
 
 @auth.require("teacher")

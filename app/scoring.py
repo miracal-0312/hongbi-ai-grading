@@ -69,16 +69,16 @@ def migrate(conn) -> None:
     if "grading_mode" not in ex:
         conn.execute("ALTER TABLE exams ADD COLUMN grading_mode TEXT DEFAULT 'teacher_only'")
         conn.execute("UPDATE exams SET grading_mode='ai_assist'")       # 升级前的考试都用过 AI：保留 AI 参考
-    # 存量题目：标记主观题，按规划第 12 节第 4 条处理来源（只处理还没有来源的旧数据，可重复执行）
+    # 存量题目：标记主观题，按规划第 12 节第 4 条处理来源（仅处理旧库中已有分数的记录，不误改 v1.1 待打分空分题）
     conn.execute("""UPDATE items SET subjective=1 WHERE COALESCE(score_source,'')='' AND EXISTS (
                       SELECT 1 FROM submissions s JOIN questions q ON q.exam_id=s.exam_id
                       WHERE s.id=items.submission_id AND q.qno=items.qno AND q.qtype NOT IN ('choice','multi','fill'))""")
     conn.execute("""UPDATE items SET ai_ref_score=score, ai_ref_steps=step_scores, ai_ref_comment=feedback
-                    WHERE subjective=1 AND COALESCE(score_source,'')='' AND ai_ref_score IS NULL""")
-    conn.execute("UPDATE items SET score_source='teacher' WHERE subjective=1 AND COALESCE(score_source,'')='' AND reviewed=1")
-    conn.execute("""UPDATE items SET score_source='ai_legacy' WHERE subjective=1 AND COALESCE(score_source,'')='' AND
+                    WHERE subjective=1 AND score IS NOT NULL AND COALESCE(score_source,'')='' AND ai_ref_score IS NULL""")
+    conn.execute("UPDATE items SET score_source='teacher' WHERE subjective=1 AND score IS NOT NULL AND COALESCE(score_source,'')='' AND reviewed=1")
+    conn.execute("""UPDATE items SET score_source='ai_legacy' WHERE subjective=1 AND score IS NOT NULL AND COALESCE(score_source,'')='' AND
                     (SELECT published FROM submissions s WHERE s.id=items.submission_id)=1""")
-    conn.execute("UPDATE items SET score_source='ai_pending' WHERE subjective=1 AND COALESCE(score_source,'')=''")
+    conn.execute("UPDATE items SET score_source='ai_pending' WHERE subjective=1 AND score IS NOT NULL AND COALESCE(score_source,'')=''")
     conn.execute("UPDATE items SET score_source='ai' WHERE subjective=0 AND COALESCE(score_source,'')=''")
     # 有待老师确认的主观题的答卷：总分只计正式分，并标记需要复核（迁移演练发现，2026-12-07）
     conn.execute("UPDATE submissions SET needs_review=1, total=(SELECT COALESCE(SUM(i.score),0) FROM items i "

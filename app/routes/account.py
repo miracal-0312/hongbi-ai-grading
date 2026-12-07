@@ -259,12 +259,23 @@ def _self(request: Request) -> dict:
     return db.one("SELECT * FROM users WHERE id=?", u["id"])
 
 
+def _mfa_rate_check(uid: int) -> None:
+    if sysconf.rate_limited("mfa_ops", str(uid), 10, 900.0):
+        raise PermissionError("动态码校验错误次数过多，请 15 分钟后再试")
+
+
+def _mfa_rate_fail(uid: int) -> None:
+    sysconf.record_rate("mfa_ops", str(uid), 900.0)
+
+
 @auth.require()
 async def mfa_setup(request: Request):
     """生成新的密钥和二维码（已开启时须先输入当前动态码，相当于更换手机）。"""
     u = _self(request)
+    _mfa_rate_check(u["id"])
     b = await body(request)
     if u.get("totp_enabled") and not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        _mfa_rate_fail(u["id"])
         raise ValueError("更换绑定前请输入当前的动态码")
     return ok(mfa.start_setup(u))
 
@@ -272,8 +283,13 @@ async def mfa_setup(request: Request):
 @auth.require()
 async def mfa_confirm(request: Request):
     u = _self(request)
+    _mfa_rate_check(u["id"])
     b = await body(request)
-    codes = mfa.finish_setup(u, b.get("code"))
+    try:
+        codes = mfa.finish_setup(u, b.get("code"))
+    except ValueError:
+        _mfa_rate_fail(u["id"])
+        raise
     sysconf.audit(request, "mfa_enable", u["login"], "绑定验证器 App")
     return ok({"recovery_codes": codes})
 
@@ -282,8 +298,10 @@ async def mfa_confirm(request: Request):
 async def mfa_recovery(request: Request):
     """重新生成 10 个恢复码（旧的全部作废），须输入当前动态码。"""
     u = _self(request)
+    _mfa_rate_check(u["id"])
     b = await body(request)
     if not u.get("totp_enabled") or not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        _mfa_rate_fail(u["id"])
         raise ValueError("动态码不正确")
     import json as _json
     plain, hashed = mfa.new_recovery()
@@ -295,10 +313,12 @@ async def mfa_recovery(request: Request):
 @auth.require()
 async def mfa_disable(request: Request):
     u = _self(request)
+    _mfa_rate_check(u["id"])
     b = await body(request)
     if mfa.required(u):
         raise PermissionError("平台管理员和校长必须开启二次验证")
     if not mfa.verify_code(sysconf.decrypt(u.get("totp_secret") or ""), b.get("code")):
+        _mfa_rate_fail(u["id"])
         raise ValueError("动态码不正确")
     mfa.reset(u["id"])
     sysconf.audit(request, "mfa_disable", u["login"], "关闭二次验证")

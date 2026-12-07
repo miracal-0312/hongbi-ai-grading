@@ -44,6 +44,19 @@ def _validate_env_ref(key: str) -> str:
     return key
 
 
+def _reject_env_in_value(val, field: str) -> None:
+    if isinstance(val, str):
+        if "${" in val:
+            raise ValueError(f"{field} 不允许包含环境变量占位符 ${{...}}")
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            _reject_env_in_value(k, field)
+            _reject_env_in_value(v, field)
+    elif isinstance(val, list):
+        for v in val:
+            _reject_env_in_value(v, field)
+
+
 # ---------------------------------------------------------------- 概览
 @auth.require("super")
 async def overview(request: Request):
@@ -375,6 +388,7 @@ def _clean_model(b: dict, old: dict | None) -> dict:
         if b["extra_body"] not in (None, ""):
             if not isinstance(b["extra_body"], dict):
                 raise ValueError("extra_body 必须是 JSON 对象")
+            _reject_env_in_value(b["extra_body"], "extra_body")
             m["extra_body"] = dict(b["extra_body"])
     elif old and isinstance(old.get("extra_body"), dict):
         m["extra_body"] = dict(old["extra_body"])
@@ -410,9 +424,13 @@ def _encrypt_headers(new: dict, old: dict | None) -> dict:
             continue
         if (not v or v.startswith(MASK_PREFIX)) and k in old:
             out[k] = old[k]
-        elif v.startswith("${") or v.startswith("enc:"):
-            out[k] = v if v.startswith("${") else old.get(k, "")
+        elif v.startswith("${"):
+            out[k] = _validate_env_ref(v)
+        elif v.startswith("enc:"):
+            out[k] = old.get(k, "")
         else:
+            if "${" in v:
+                raise ValueError("headers 中仅允许完整填写 ${VAR_NAME} 格式的模型密钥环境变量")
             out[k] = sysconf.encrypt(v)
     return out
 
@@ -482,8 +500,15 @@ async def models_import(request: Request):
             if not isinstance(m, dict):
                 continue
             m = {k: v for k, v in m.items() if k in gw.CONFIG_FIELDS}
-            key = str(m.get("api_key", "") or "")
-            m["api_key"] = key if (not key or key.startswith("${")) else sysconf.encrypt(key)
+            if m.get("base_url"):
+                m["base_url"] = _validate_base_url(str(m["base_url"]))
+            if isinstance(m.get("extra_body"), dict):
+                _reject_env_in_value(m["extra_body"], "extra_body")
+            key = str(m.get("api_key", "") or "").strip()
+            if key.startswith("${"):
+                m["api_key"] = _validate_env_ref(key)
+            else:
+                m["api_key"] = sysconf.encrypt(key) if key else ""
             if isinstance(m.get("headers"), dict):
                 m["headers"] = _encrypt_headers(m["headers"], None)
             cfg["models"][name] = m
@@ -502,11 +527,18 @@ async def models_test(request: Request):
         old = (gw.stored_config() or {"models": {}})["models"].get(name)
         m = _clean_model(draft, old)
         raw_key = m.get("api_key", "")
-        if isinstance(raw_key, str) and raw_key.startswith("${") and m.get("base_url"):
-            old_base = str((old or {}).get("base_url") or "").strip()
-            old_key = str((old or {}).get("api_key") or "").strip()
-            if not (old and old_base == m["base_url"] and old_key == raw_key):
-                raise ValueError("测试草稿时不允许将环境变量密钥发送到新的自定义地址，请先保存或留空使用默认地址")
+        old_base = str((old or {}).get("base_url") or "").strip()
+        old_key = str((old or {}).get("api_key") or "").strip()
+        old_hdrs = (old or {}).get("headers") if isinstance((old or {}).get("headers"), dict) else {}
+        if m.get("base_url"):
+            if isinstance(raw_key, str) and raw_key.startswith("${"):
+                if not (old and old_base == m["base_url"] and old_key == raw_key):
+                    raise ValueError("测试草稿时不允许将环境变量密钥发送到新的自定义地址，请先保存或留空使用默认地址")
+            if isinstance(m.get("headers"), dict):
+                for hk, hv in m["headers"].items():
+                    if isinstance(hv, str) and hv.startswith("${"):
+                        if not (old and old_base == m["base_url"] and old_hdrs.get(hk) == hv):
+                            raise ValueError("测试草稿时不允许将环境变量请求头发送到新的自定义地址，请先保存或留空使用默认地址")
         m["api_key"] = sysconf.decrypt(raw_key)
         if isinstance(m.get("headers"), dict):
             m["headers"] = {k: sysconf.decrypt(str(v)) for k, v in m["headers"].items()}

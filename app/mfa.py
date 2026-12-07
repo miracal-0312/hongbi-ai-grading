@@ -71,20 +71,32 @@ def totp(secret: str, t: float | None = None) -> str:
     return _code(secret, int((t if t is not None else time.time()) // STEP))
 
 
-def verify_code(secret: str, code: str, t: float | None = None) -> bool:
+def verify_code_step(secret: str, code: str, t: float | None = None) -> int | None:
     code = "".join(ch for ch in str(code or "") if ch.isdigit())
     if len(code) != 6 or not secret:
-        return False
+        return None
     now = int((t if t is not None else time.time()) // STEP)
-    return any(hmac.compare_digest(_code(secret, now + d), code) for d in (-1, 0, 1))
+    for d in (-1, 0, 1):
+        if hmac.compare_digest(_code(secret, now + d), code):
+            return now + d
+    return None
 
 
-def _hash(code: str) -> str:
+def verify_code(secret: str, code: str, t: float | None = None) -> bool:
+    return verify_code_step(secret, code, t) is not None
+
+
+def _legacy_hash(code: str) -> str:
     return hashlib.sha256(("hb-recovery:" + code.strip().upper().replace("-", "")).encode()).hexdigest()
 
 
+def _hash(code: str) -> str:
+    norm = code.strip().upper().replace("-", "")
+    return "kh:" + sysconf.keyed_hash("mfa_recovery", norm)
+
+
 def new_recovery() -> tuple[list[str], list[str]]:
-    plain = [f"{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}-{secrets.token_hex(1).upper()}" for _ in range(10)]
+    plain = [f"{secrets.token_hex(4).upper()}-{secrets.token_hex(4).upper()}" for _ in range(10)]
     return plain, [_hash(c) for c in plain]
 
 
@@ -103,47 +115,63 @@ def qr_png_b64(text: str) -> str:
 
 
 def check(u: dict, otp: str | None) -> None:
-    """登录时校验：账号已开启二次验证时必须提供动态码或恢复码。"""
+    """登录时校验：账号已开启二次验证时必须提供动态码或恢复码（防同窗口动态码重放 + 事务内消耗恢复码）。"""
     if not u.get("totp_enabled"):
         return
     otp = str(otp or "").strip()
     if not otp:
         raise MfaRequired("请输入验证器 App 里的 6 位动态码（或一个恢复码）")
     secret = sysconf.decrypt(u.get("totp_secret") or "")
-    if verify_code(secret, otp):
+    step = verify_code_step(secret, otp)
+    if step is not None:
+        with db.tx() as c:
+            cur = c.execute(
+                "UPDATE users SET totp_last_step=? WHERE id=? AND COALESCE(totp_last_step,0) < ?",
+                (step, u["id"], step),
+            )
+            if cur.rowcount != 1:
+                raise MfaRequired("该动态码已使用，请等待下一组动态码后重试", wrong=True)
         return
-    codes = u.get("totp_recovery")
-    codes = json.loads(codes) if isinstance(codes, str) else (codes or [])
-    h = _hash(otp)
-    if h in codes:
-        codes.remove(h)
-        db.update("users", "id=?", (u["id"],), totp_recovery=json.dumps(codes))
-        sysconf.audit(u, "mfa_recovery_used", u["login"], f"剩余 {len(codes)} 个恢复码")
-        return
+    h_new = _hash(otp)
+    h_old = _legacy_hash(otp)
+    with db.tx():
+        row = db.one("SELECT totp_recovery FROM users WHERE id=?", u["id"]) or {}
+        codes = row.get("totp_recovery")
+        codes = json.loads(codes) if isinstance(codes, str) else list(codes or [])
+        matched = h_new if h_new in codes else (h_old if h_old in codes else None)
+        if matched:
+            codes.remove(matched)
+            db.update("users", "id=?", (u["id"],), totp_recovery=json.dumps(codes))
+            sysconf.audit(u, "mfa_recovery_used", u["login"], f"剩余 {len(codes)} 个恢复码")
+            return
     raise MfaRequired("动态码不正确，请核对手机时间后重试", wrong=True)
 
 
 def start_setup(u: dict) -> dict:
+    """生成待确认的新密钥，确认前保持原有二次验证状态不变，避免中途放弃导致降级关闭。"""
     secret = new_secret()
-    db.update("users", "id=?", (u["id"],), totp_secret=sysconf.encrypt(secret), totp_enabled=0)
+    db.update("users", "id=?", (u["id"],), totp_pending_secret=sysconf.encrypt(secret))
     link = uri(u["login"], secret)
     return {"secret": secret, "uri": link, "qr": qr_png_b64(link)}
 
 
 def finish_setup(u: dict, code: str) -> list[str]:
-    row = db.one("SELECT totp_secret FROM users WHERE id=?", u["id"])
-    secret = sysconf.decrypt((row or {}).get("totp_secret") or "")
+    row = db.one("SELECT totp_pending_secret, totp_secret FROM users WHERE id=?", u["id"]) or {}
+    raw_enc = row.get("totp_pending_secret") or row.get("totp_secret") or ""
+    secret = sysconf.decrypt(raw_enc)
     if not secret:
         raise ValueError("请先生成二维码")
     if not verify_code(secret, code):
         raise ValueError("动态码不正确，请核对手机时间后重试")
     plain, hashed = new_recovery()
-    db.update("users", "id=?", (u["id"],), totp_enabled=1, totp_recovery=json.dumps(hashed), totp_bound_at=db.now())
+    db.update("users", "id=?", (u["id"],), totp_secret=raw_enc, totp_pending_secret="", totp_enabled=1,
+              totp_recovery=json.dumps(hashed), totp_bound_at=db.now(), totp_last_step=0)
     return plain
 
 
 def reset(uid: int) -> None:
-    db.update("users", "id=?", (uid,), totp_enabled=0, totp_secret="", totp_recovery="[]", totp_bound_at=None)
+    db.update("users", "id=?", (uid,), totp_enabled=0, totp_secret="", totp_pending_secret="",
+              totp_recovery="[]", totp_bound_at=None, totp_last_step=0)
 
 
 def status(u: dict) -> dict:

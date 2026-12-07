@@ -148,7 +148,7 @@ async function renderTermsAndPolicy() {
   $('#addkp').onclick = () => modal(`<h2>批量添加标准知识点</h2>
     <div class="grid2">
       <div><label class="f">学科</label>${subjectSelect('subject', '')}</div>
-      <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+      <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">适用学部（选填）</label><select name="division"><option value="">全校通用</option>${DIVISIONS.map(dv => `<option value="${esc(dv)}">${esc(dv)}</option>`).join('')}</select></div>
     </div>
     <div><label class="f">知识点名称（每行一个，或用顿号/逗号分隔）</label><textarea name="text" rows="5" required placeholder="函数与导数&#10;三角函数&#10;立体几何"></textarea></div>`,
     async d => { const r = await api('/api/knowledge-points', { method: 'POST', json: d }); toast(`已新增 ${r.added} 个知识点`); renderTermsAndPolicy(); });
@@ -200,7 +200,7 @@ async function renderExamGroups() {
       <div class="grid2">
         <div><label class="f">考试类型</label><select name="kind">${Object.entries(GROUP_KIND_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
         <div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${t.is_current ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
-        <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校/不限</option>' : ''}${divChoices.map(dv => `<option value="${dv}">${dv}</option>`).join('')}</select></div>
+        <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校/不限</option>' : ''}${divChoices.map(dv => `<option value="${esc(dv)}">${esc(dv)}</option>`).join('')}</select></div>
         <div><label class="f">年级（选填）</label><input type="text" name="grade" placeholder="如 高三"></div>
       </div>`,
       async d => { await api('/api/exam-groups', { method: 'POST', json: d }); toast('统考批次已创建'); renderExamGroups(); });

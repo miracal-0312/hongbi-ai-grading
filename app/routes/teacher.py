@@ -70,6 +70,8 @@ async def class_student_patch(request: Request):
     b = await body(request)
     if not any(k in b for k in ("name", "enroll_status", "id_no", "clear_id_no", "cohort", "category")):
         raise ValueError("没有要修改的内容")
+    if ("id_no" in b or "clear_id_no" in b) and not people.can_see_sensitive(me(request), c["id"]):
+        raise PermissionError("当前账号无权查看或修改学生证件号")
     notes = []
     pf, pn = people.profile_changes(st, b)        # 证件号、届别、类别（本接口只有班主任及以上能调用）
     if pf:
@@ -170,10 +172,10 @@ async def class_detail(request: Request):
         people.apply_student_view(s, see)
         if s["registered"]:
             s["activation_code"] = ""
-        if not can_manage:
+        if not see:
             s["bind_code"] = ""
             s["activation_code"] = ""
-        else:   # 班级管理者（校长、本学部负责人、班主任）可以看到并解除家长绑定
+        elif can_manage:   # 班级管理者且有敏感信息权限（排除代管超管）可以看到并解除家长绑定
             s["parent_list"] = [{**p, "phone": (p["phone"][:3] + "****" + p["phone"][-4:]) if len(p.get("phone") or "") >= 7 else (p.get("phone") or "")}
                                 for p in db.q("""SELECT u.id, u.name, u.phone, p.relation, p.created_at, p.is_primary, p.bind_method FROM parent_links p
                                                  JOIN users u ON u.id=p.parent_id WHERE p.student_id=? ORDER BY p.is_primary DESC, p.created_at""", s["id"])]
@@ -541,6 +543,34 @@ async def questions_put(request: Request):
         else:
             q["score_step"] = 0 if "score_step" in q else (o.get("score_step") or 0)
     pipeline.save_questions(e["id"], cleaned, keep_existing=False)
+    # 同步已有答卷题目的 subjective 标记，防止修改题型后绕过主观题禁止 AI 直接出分规则（v1.1 T9）
+    with db.tx():
+        touched: set[int] = set()
+        for q in cleaned:
+            is_sub = 1 if scoring.is_subjective(q["qtype"]) else 0
+            sids_q = [r["submission_id"] for r in db.q(
+                "SELECT DISTINCT i.submission_id FROM items i JOIN submissions s ON s.id=i.submission_id WHERE s.exam_id=? AND i.qno=? AND COALESCE(i.subjective,0)!=?",
+                e["id"], q["qno"], is_sub,
+            )]
+            if sids_q:
+                touched.update(sids_q)
+                if is_sub:
+                    db.run(
+                        """UPDATE items SET subjective=1,
+                               ai_ref_score=COALESCE(ai_ref_score, score),
+                               score=CASE WHEN score_source IN ('teacher','ai_legacy') THEN score ELSE NULL END,
+                               score_source=CASE WHEN score_source IN ('teacher','ai_legacy') THEN score_source ELSE '' END,
+                               needs_review=CASE WHEN score_source IN ('teacher','ai_legacy') THEN needs_review ELSE 1 END
+                           WHERE qno=? AND submission_id IN (SELECT id FROM submissions WHERE exam_id=?)""",
+                        q["qno"], e["id"],
+                    )
+                else:
+                    db.run(
+                        "UPDATE items SET subjective=0 WHERE qno=? AND submission_id IN (SELECT id FROM submissions WHERE exam_id=?)",
+                        q["qno"], e["id"],
+                    )
+        for s_id in touched:
+            pipeline.recompute_total(s_id)
     return ok({"ok": True, **multirule.rescore(e["id"])})
 
 
@@ -638,17 +668,23 @@ def exam_students(e: dict) -> list[dict]:
 
 @auth.require("teacher")
 async def sheet_pdf(request: Request):
-    e = auth.check_exam(me(request), pint(request))
+    u = me(request)
+    e = auth.check_exam(u, pint(request))
     if e["kind"] != "A":
         raise ValueError("只有答题卡类考试可以下载答题卡")
     lay = SH.Layout.from_dict(e["layout"] or {})
+    allowed = auth.exam_visible_class_ids(u, e)
 
     def build():
         pages = []
         if request.query_params.get("students"):
-            if not exam_students(e):
+            sts = exam_students(e)
+            if allowed is not None:
+                allow_set = set(allowed)
+                sts = [s for s in sts if s["class_id"] in allow_set]
+            if not sts:
                 raise ValueError("参加考试的班级里还没有学生名单，无法生成每人一份的答题卡。请先导入名单，或下载空白答题卡")
-            for st in exam_students(e):
+            for st in sts:
                 pages += SH.render_pages(lay, e["id"], student=st)
         return SH.pages_to_pdf(pages or SH.render_pages(lay, e["id"]))
 
@@ -817,51 +853,63 @@ async def submission_patch(request: Request):
             others = [r["id"] for r in db.q("SELECT id FROM submissions WHERE exam_id=? AND student_id=? AND id!=?", e["id"], stid, sid)]
             if others:
                 warn["duplicates"] = others
+    if b.get("items") and sub.get("status") in ("queued", "processing"):
+        raise ValueError("这份答卷正在批改中，请等待批改完成后再打分")
     qrub = {q["qno"]: q.get("rubric") or [] for q in db.q("SELECT qno, rubric FROM questions WHERE exam_id=?", e["id"])}
-    for it in b.get("items") or []:
-        row = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", it.get("id"), sid)
-        if not row:
-            continue
-        mx = float(row["max_score"] or 0)
-        fields = {"reviewed": 1}                                  # 任何修改（包括单纯“确认”）都视为已复核
-        steps = None
-        if isinstance(it.get("step_scores"), list):
-            rub = qrub.get(row["qno"]) or []
-            if len(it["step_scores"]) != len(rub):
-                raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
-            steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(it["step_scores"], rub)]
-            fields["step_scores"] = steps
-            it["score"] = sum(steps)
-        if "score" in it:
-            sc = max(0.0, min(mx, float(it["score"])))
-            if steps is None and row["step_scores"] and abs(sc - float(row["score"] or 0)) > 1e-9:
-                fields["step_scores"] = []                        # 只改了总分：旧的分步得分已不再成立
-            fields.update(score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(u["id"]),   # 老师打分（v1.1 T9）
-                          marks=pipeline.retick_marks(row["marks"] or row.get("pending_marks") or [], sc, mx, steps, qrub.get(row["qno"])))
-        elif row.get("subjective") and it.get("confirm"):
-            # 单纯“确认”主观题：只有已经有分数（升级前 AI 给分待确认）时，才算老师确认了这个分数
-            if row["score"] is None:
-                raise ValueError(f"第 {row['qno']} 题还没有打分：请输入分数，或点“采用参考分”后再确认")
-            fields.update(**scoring.teacher_fields(u["id"]))
-        if "feedback" in it:
-            fields["feedback"] = str(it["feedback"])[:2000]
-        db.update("items", "id=?", (row["id"],), **fields)
-        if "score" in fields and sub.get("published"):   # 已发布答卷的改分留痕并通知学生家长（H3）
-            from .campus import _log_grade_change
-            _log_grade_change(request, e, sub, row, float(row["score"] or 0), float(fields["score"]), "答卷复核页")
-    if b.get("review_all"):            # “全部确认”只确认客观题；主观题必须逐题打分（v1.1 T9）
-        db.run("UPDATE items SET reviewed=1 WHERE submission_id=?", sid)
-    pipeline.recompute_total(sid)
-    if "published" in b:
-        if b["published"] and not db.one("SELECT student_id FROM submissions WHERE id=?", sid)["student_id"]:
-            raise ValueError("请先为这份答卷选择学生，再发布")
-        if b["published"]:
-            scoring.check_publishable(sid)
-        was_pub = bool(sub.get("published"))
-        now_pub = int(bool(b["published"]))
-        db.update("submissions", "id=?", (sid,), published=now_pub)
-        if now_pub and not was_pub:
-            _notify_published(e, [sid])
+    grade_logs: list[tuple[dict, float, float]] = []
+    notify_pub = False
+    with db.tx():
+        for it in b.get("items") or []:
+            row = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", it.get("id"), sid)
+            if not row:
+                continue
+            mx = float(row["max_score"] or 0)
+            fields = {"reviewed": 1}                                  # 任何修改（包括单纯“确认”）都视为已复核
+            steps = None
+            if isinstance(it.get("step_scores"), list):
+                rub = qrub.get(row["qno"]) or []
+                if len(it["step_scores"]) != len(rub):
+                    raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
+                steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(it["step_scores"], rub)]
+                fields["step_scores"] = steps
+                it["score"] = sum(steps)
+            if "score" in it:
+                sc = max(0.0, min(mx, float(it["score"])))
+                if steps is None and row["step_scores"] and abs(sc - float(row["score"] or 0)) > 1e-9:
+                    fields["step_scores"] = []                        # 只改了总分：旧的分步得分已不再成立
+                fields.update(score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(u["id"]),   # 老师打分（v1.1 T9）
+                              marks=pipeline.retick_marks(row["marks"] or row.get("pending_marks") or [], sc, mx, steps, qrub.get(row["qno"])))
+            elif row.get("subjective") and it.get("confirm"):
+                # 单纯“确认”主观题：只有已经有分数（升级前 AI 给分待确认）时，才算老师确认了这个分数
+                if row["score"] is None:
+                    raise ValueError(f"第 {row['qno']} 题还没有打分：请输入分数，或点“采用参考分”后再确认")
+                fields.update(**scoring.teacher_fields(u["id"]))
+            if "feedback" in it:
+                fields["feedback"] = str(it["feedback"])[:2000]
+            db.update("items", "id=?", (row["id"],), **fields)
+            if "score" in fields and sub.get("published"):   # 已发布答卷的改分留痕并通知学生家长（H3）
+                grade_logs.append((row, float(row["score"] or 0), float(fields["score"])))
+        if b.get("review_all"):            # “全部确认”只确认客观题；主观题必须逐题打分（v1.1 T9）
+            db.run("UPDATE items SET reviewed=1 WHERE submission_id=? AND COALESCE(subjective,0)=0", sid)
+        pipeline.recompute_total(sid)
+        if "published" in b:
+            cur_sub = db.one("SELECT status, student_id, published FROM submissions WHERE id=?", sid)
+            if b["published"]:
+                if cur_sub["status"] != "done":
+                    raise ValueError("这份答卷尚未批改完成，不能发布")
+                if not cur_sub["student_id"]:
+                    raise ValueError("请先为这份答卷选择学生，再发布")
+                scoring.check_publishable(sid)
+            was_pub = bool(cur_sub.get("published"))
+            now_pub = int(bool(b["published"]))
+            db.update("submissions", "id=?", (sid,), published=now_pub)
+            notify_pub = bool(now_pub and not was_pub)
+    if grade_logs:
+        from .campus import _log_grade_change
+        for row, old_sc, new_sc in grade_logs:
+            _log_grade_change(request, e, sub, row, old_sc, new_sc, "答卷复核页")
+    if notify_pub:
+        _notify_published(e, [sid])
     return ok({"ok": True, **warn})
 
 
@@ -893,7 +941,9 @@ async def submission_regrade(request: Request):
     e = auth.check_exam(me(request), sub["exam_id"], write=True)
     if auth.owner_blocked(me(request), e, sub.get("student_id")):
         raise PermissionError("你已调离这名学生所在的班级，这份答卷由该班现任老师处理")
-    db.update("submissions", "id=?", (sub["id"],), status="queued", status_msg="重新批改排队中")
+    if sub.get("status") in ("queued", "processing"):
+        raise ValueError("这份答卷正在排队或批改中，请勿重复提交")
+    db.update("submissions", "id=?", (sub["id"],), status="queued", published=0, status_msg="重新批改排队中")
     worker.enqueue(pipeline.process_submission, sub["id"])
     return ok()
 
@@ -943,22 +993,24 @@ async def exam_publish(request: Request):
         ]
         if valid_ids:
             vmarks = ",".join("?" * len(valid_ids))
-            db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks})", *valid_ids)
+            db.run(f"UPDATE items SET reviewed=1 WHERE submission_id IN ({vmarks}) AND COALESCE(subjective,0)=0", *valid_ids)
             for i in valid_ids:
                 pipeline.recompute_total(i)
     # v1.1 T9：还有主观题没有老师打分的答卷不发布；v1.1 T20：有未处理问题卷的也不发布
-    pend = scoring.pending_by_submission(e["id"])
-    probs = gradework.open_by_submission(e["id"])
-    cand = [r["id"] for r in db.q(
-        f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
-        e["id"], *idargs)]
-    newly_pub = [i for i in cand if not pend.get(i) and not probs.get(i)]
-    # 提示：有多少份因为主观题待老师打分而没有发布（包括“发布全部已复核”时被跳过的）
-    skipped = sum(1 for r in db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{idcond}",
-                                  e["id"], *idargs) if pend.get(r["id"]))
-    skipped_p = sum(1 for i in cand if probs.get(i) and not pend.get(i))
+    with db.tx():
+        pend = scoring.pending_by_submission(e["id"])
+        probs = gradework.open_by_submission(e["id"])
+        cand = [r["id"] for r in db.q(
+            f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{cond}{idcond}",
+            e["id"], *idargs)]
+        newly_pub = [i for i in cand if not pend.get(i) and not probs.get(i)]
+        # 提示：有多少份因为主观题待老师打分而没有发布（包括“发布全部已复核”时被跳过的）
+        skipped = sum(1 for r in db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='done' AND student_id IS NOT NULL AND published=0{idcond}",
+                                      e["id"], *idargs) if pend.get(r["id"]))
+        skipped_p = sum(1 for i in cand if probs.get(i) and not pend.get(i))
+        if newly_pub:
+            db.run(f"UPDATE submissions SET published=1 WHERE id IN ({','.join('?' * len(newly_pub))})", *newly_pub)
     if newly_pub:
-        db.run(f"UPDATE submissions SET published=1 WHERE id IN ({','.join('?' * len(newly_pub))})", *newly_pub)
         _notify_published(e, newly_pub)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"],
                "skipped_ungraded": skipped, "skipped_problems": skipped_p})

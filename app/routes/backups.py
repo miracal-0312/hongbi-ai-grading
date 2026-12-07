@@ -14,7 +14,13 @@ def _can_operate(request: Request) -> None:
     if u["role"] == "super":
         return
     if u["role"] in ("admin", "teacher") and auth.staff_capabilities(u)["is_principal"]:
-        n = db.one("SELECT COUNT(*) AS n FROM schools WHERE status='active' AND name NOT LIKE '【演示】%'")["n"]
+        if not u.get("school_id"):
+            raise PermissionError("仅平台管理员或校长可以操作备份")
+        sch = db.one("SELECT id, name, status FROM schools WHERE id=?", u["school_id"])
+        if not sch or sch["status"] != "active" or str(sch["name"] or "").startswith("【演示】"):
+            raise PermissionError("演示学校或停用学校不能操作平台备份与恢复")
+        # 只要服务器中存在多所学校（含停用学校或演示学校），即视为多校部署，仅平台管理员可操作
+        n = db.one("SELECT COUNT(*) AS n FROM schools")["n"]
         if n <= 1:
             return
         raise PermissionError("这台服务器上有多所学校，备份与恢复由平台管理员操作")

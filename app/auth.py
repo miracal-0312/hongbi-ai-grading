@@ -164,6 +164,8 @@ def user_from_token(tok: str, touch: bool = True) -> dict | None:
         return None
     if student_withdrawn(u):   # 班主任把学生改为退学后，已登录的会话立即失效
         return None
+    if student_archived(u):    # 毕业满一年或手动归档后，已登录的会话立即失效
+        return None
     if u["school_id"]:   # 学校被平台停用后，已登录的会话也立即失效
         sch = db.one("SELECT status FROM schools WHERE id=?", u["school_id"])
         if sch and sch["status"] != "active":
@@ -789,7 +791,7 @@ def check_file_access(u: dict, rel: str) -> bool:
     教职工按考试和可见班级权限；平台管理员可以看全部。
     """
     rel = str(rel or "").lstrip("/")
-    if not rel.startswith("files/"):
+    if not rel.startswith("files/") or rel.startswith("files/exports/"):
         return False
     if u["role"] == "super":
         return True

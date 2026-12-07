@@ -113,7 +113,7 @@ async function renderClasses() {
   if (!canMgr) return;
   const form = (c = {}, withHead = false) => `<div class="grid2"><div><label class="f">班级名称</label><input type="text" name="name" required value="${esc(c.name || '')}" placeholder="如 高三（2）班"></div>
     <div><label class="f">年级</label><select name="grade_no">${gradeOptions(c.grade_no, CAN_MANAGE_SCHOOL() ? null : divChoices, !c.grade_no && c.grade ? c.grade : '')}</select></div>
-    <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">学部（不设年级时选择，如兴趣班）</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">— 按年级确定 —</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${c.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div></div>
+    <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">学部（不设年级时选择，如兴趣班）</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">— 按年级确定 —</option>' : ''}${divChoices.map(dv => `<option value="${esc(dv)}" ${c.division === dv ? 'selected' : ''}>${esc(dv)}</option>`).join('')}</select></div></div>
     <label class="small"><input type="checkbox" name="strict_roster" ${c.strict_roster ? 'checked' : ''}> 仅允许预导入名单内学生自助注册（防陌生人凭班级码冒名建档）</label>
     ${withHead ? `<div><label class="f">班主任（每班最多 1 位，指派新班主任自动替换原班主任）</label><select name="head_teacher_id"><option value="">— 暂不指定 —</option>${activeTeachers.map(t => `<option value="${t.id}" ${c.head_teacher?.id === t.id ? 'selected' : ''}>${esc(t.name)}（${esc(t.login)}）</option>`).join('')}</select></div>
     <label class="small"><input type="checkbox" name="old_head_leave"> 更换时原班主任完全离开本班（不勾选则保留他在本班的学科任课，只交出班主任权限）</label>` : ''}`;
@@ -142,7 +142,7 @@ async function renderClasses() {
       <p class="small muted" style="margin:0">各年级升入下一年级；各学部最高年级（${esc(ORG ? ORG.divisions.map(dv => dv.name + ORG.grades.find(g => g.grade_no === dv.grade_max).name).join('、') : '')}）冠届次并毕业归档，学生与历史成绩全部保留。</p>
       ${DIVISIONS.length > 1 ? '<label class="small"><input type="checkbox" name="continue_next"> 学部最高年级整班直升本校下一学部（如初中毕业年级 → 高一），不毕业</label>' : ''}
       <div class="grid2">
-        <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">范围学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校全部学部</option>' : ''}${divChoices.map(dv => `<option value="${dv}" ${initDiv === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select></div>
+        <div ${MULTI_DIV() ? '' : 'hidden'}><label class="f">范围学部</label><select name="division">${CAN_MANAGE_SCHOOL() ? '<option value="">全校全部学部</option>' : ''}${divChoices.map(dv => `<option value="${esc(dv)}" ${initDiv === dv ? 'selected' : ''}>${esc(dv)}</option>`).join('')}</select></div>
         <div><label class="f">毕业届次年份</label><input type="text" name="grad_year" value="${esc(year)}" required></div>
       </div>
       <div id="pplan">${renderPlan(preview.plan)}</div>
@@ -250,8 +250,10 @@ async function renderStudents(params) {
   const csvq = full => '/api/school/students.csv?' + new URLSearchParams({ class_id: /^\d+$/.test(SQ.class_id || '') ? SQ.class_id : '', enroll_status: SQ.enroll_status || '', ...(full ? { include_id: 1 } : {}) });
   $('#csv').onclick = () => download(csvq(false), 'students.csv');
   const cf = $('#csvfull'); if (cf) cf.onclick = () => { if (confirm('导出的名单含完整证件号，请妥善保管、不要外传。导出动作会记入操作日志。继续？')) download(csvq(true), 'students_full.csv'); };
-  main.addEventListener('click', guard(async ev => { if (ev.target.dataset.idv) await revealIdNo(`/api/school/students/${ev.target.dataset.idv}/id-no`); }));
-  if (!canMgr) return;
+  if (!canMgr) {
+    main.onclick = guard(async ev => { if (ev.target.dataset.idv) await revealIdNo(`/api/school/students/${ev.target.dataset.idv}/id-no`); });
+    return;
+  }
   $('#new').onclick = () => {
     if (!classes.length) return toast('请先在“班级管理”里创建班级', true);
     modal(`<h2>新增学生</h2><div class="grid2"><div><label class="f">学号</label><input type="text" name="student_no" required></div><div><label class="f">姓名</label><input type="text" name="name" required></div>
@@ -271,6 +273,7 @@ async function renderStudents(params) {
   });
   main.onclick = guard(async ev => {
     const t = ev.target;
+    if (t.dataset.idv) return await revealIdNo(`/api/school/students/${t.dataset.idv}/id-no`);
     if (t.dataset.prim) {
       const [student_id, parent_id] = t.dataset.prim.split(':').map(Number);
       await api('/api/school/parent-links/primary', { method: 'POST', json: { student_id, parent_id } }); toast('已设为主联系人'); return reload();
@@ -518,6 +521,7 @@ async function renderSubjects() {
   });
   main.onclick = guard(async ev => {
     const t = ev.target;
+    if (t.dataset.idv) return await revealIdNo(`/api/school/students/${t.dataset.idv}/id-no`);
     if (t.dataset.up) {
       const i = +t.dataset.up, ids = list.map(s => s.id); [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
       await api('/api/school/subjects/order', { method: 'PUT', json: { ids } }); ORG = null; await loadOrg(); return renderSubjects();
@@ -549,7 +553,7 @@ function staffRolesModal(u, isP, classes, reload) {
   const initRoles = (u.staff_roles || []).filter(r => isP || (['grade_head', 'subject_lead'].includes(r.role_type) && divs.includes(r.division)));
   const roles = initRoles.map(r => ({ role_type: r.role_type, division: r.division || '', grade: r.grade || '', subject: r.subject || '' }));
   const m = modal(`<h2>${esc(u.name)} 的校内职务与权限</h2>
-    <p class="small muted" style="margin:0">${isP ? '可配置多个校内管理职务（校长 / 学部负责人 / 年级负责人 / 备课组长），并可叠加兼任教师权限。' : `学部负责人可在所管学部（${divs.join('、')}）内任命年级负责人或备课组长。`}</p>
+    <p class="small muted" style="margin:0">${isP ? '可配置多个校内管理职务（校长 / 学部负责人 / 年级负责人 / 备课组长），并可叠加兼任教师权限。' : `学部负责人可在所管学部（${esc(divs.join('、'))}）内任命年级负责人或备课组长。`}</p>
     <div id="rrows" style="display:flex;flex-direction:column;gap:8px"></div>
     <div><button type="button" class="btn ghost sm" id="addrole">＋ 添加职务</button></div>
     ${isP && u.role === 'admin' ? `<label class="small"><input type="checkbox" name="can_teach" ${u.can_teach ? 'checked' : ''}> 开启兼任教师权限（允许创建考试、批改和分配任教班级）</label>` : ''}`,
@@ -563,7 +567,7 @@ function staffRolesModal(u, isP, classes, reload) {
   const draw = () => {
     $('#rrows', m).innerHTML = roles.length ? roles.map((r, i) => `<div class="row" style="flex-wrap:nowrap;gap:6px" data-ri="${i}">
       <select data-rk="role_type" style="width:150px">${roleOpts.map(([k, l]) => `<option value="${k}" ${r.role_type === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      ${r.role_type !== 'principal' ? `<select data-rk="division" style="width:100px" ${MULTI_DIV() ? '' : 'hidden'}>${isP && r.role_type !== 'division_head' ? '<option value="">学部</option>' : ''}${divs.map(dv => `<option value="${dv}" ${r.division === dv ? 'selected' : ''}>${dv}</option>`).join('')}</select>` : ''}
+      ${r.role_type !== 'principal' ? `<select data-rk="division" style="width:100px" ${MULTI_DIV() ? '' : 'hidden'}>${isP && r.role_type !== 'division_head' ? '<option value="">学部</option>' : ''}${divs.map(dv => `<option value="${esc(dv)}" ${r.division === dv ? 'selected' : ''}>${esc(dv)}</option>`).join('')}</select>` : ''}
       ${r.role_type === 'grade_head' || r.role_type === 'subject_lead' ? `<input type="text" data-rk="grade" list="grsug" value="${esc(r.grade)}" placeholder="年级如 高三" style="width:110px">` : ''}
       ${r.role_type === 'subject_lead' ? subjectSelect('', r.subject, { empty: '学科', attrs: 'data-rk="subject" style="width:110px"' }) : ''}
       <button type="button" class="btn ghost sm" data-rdel="${i}" style="margin-left:auto">删除</button></div>`).join('')

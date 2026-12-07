@@ -45,7 +45,9 @@ def school_blocks_overseas(school_id: int) -> bool:
         r = db.one("SELECT no_overseas_ai FROM schools WHERE id=?", school_id)
         return bool(r and r.get("no_overseas_ai"))
     except Exception:  # noqa: BLE001
-        return False
+        # 数据库瞬时异常时按安全默认 fail-closed，避免误将答卷发往境外模型
+        log.warning("检查学校 %s 的境外模型开关失败，按安全默认阻止境外模型", school_id)
+        return True
 
 
 class LLMError(RuntimeError):
@@ -53,12 +55,22 @@ class LLMError(RuntimeError):
 
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_BLOCKED_EXPAND_VARS = frozenset({
+    "SECRET_KEY", "SUPER_ADMIN_PASSWORD", "SUPER_ADMIN_LOGIN", "DATA_DIR",
+    "COOKIE_SECURE", "TRUSTED_PROXY_IPS", "FORWARDED_ALLOW_IPS", "MFA_ENFORCE",
+    "SCHEDULER", "ALLOW_PRIVATE_LLM_URL", "ALLOW_PRIVATE_BACKUP_URL",
+})
 
 
 def _expand_env(v):
     """把配置中的 ${VAR} 或 ${VAR:-默认值} 替换成环境变量，避免把密钥写进配置文件。"""
     if isinstance(v, str):
-        return _ENV_RE.sub(lambda m: os.getenv(m.group(1), m.group(2) or ""), v)
+        def _sub(m):
+            name = m.group(1)
+            if name.upper() in _BLOCKED_EXPAND_VARS:
+                return ""
+            return os.getenv(name, m.group(2) or "")
+        return _ENV_RE.sub(_sub, v)
     if isinstance(v, dict):
         return {k: _expand_env(x) for k, x in v.items()}
     if isinstance(v, list):
@@ -164,11 +176,11 @@ class Gateway:
 
     # ------------------------------------------------------------ 查询
     def names_for(self, task: str) -> list[str]:
-        """任务可用的模型：当前学校设置了“不使用境外模型”时跳过境外模型（v1.1 T12）。"""
+        """任务可用的模型：当前学校设置了“不使用境外模型”时仅允许国内或本地模型（白名单，v1.1 T12）。"""
         names = self.routes.get(task) or []
         sid = current_school.get()
         if sid and names and school_blocks_overseas(sid):
-            names = [n for n in names if self.models[n].region != "overseas"]
+            names = [n for n in names if self.models[n].region in ("domestic", "local")]
         return names
 
     def enabled(self, task: str) -> bool:
@@ -189,7 +201,8 @@ class Gateway:
             except ProviderError as e:
                 info["problems"] = [str(e)]
             info["tasks"] = [t for t, names in self.routes.items() if name in names]
-            until, why = self._down.get(name, (0, ""))
+            with self._lock:
+                until, why = self._down.get(name, (0, ""))
             info["paused"] = why if until > time.monotonic() else ""
             models.append(info)
         return {"source": self.source, "models": models,
@@ -223,10 +236,12 @@ class Gateway:
             raise LLMError(f"任务 {task} 没有配置可用的模型")
         errors = []
         now = time.monotonic()
-        alive = [n for n in names if self._down.get(n, (0, ""))[0] <= now]
+        with self._lock:
+            down_snap = dict(self._down)
+        alive = [n for n in names if down_snap.get(n, (0, ""))[0] <= now]
         for n in names:
             if n not in alive:
-                errors.append(f"{n}：暂停使用中（{self._down[n][1]}）")
+                errors.append(f"{n}：暂停使用中（{down_snap[n][1]}）")
         for name in alive or names[-1:]:   # 全部熔断时仍尝试最后一个
             cfg = self.models[name]
             parts = []
@@ -251,7 +266,8 @@ class Gateway:
                 errors.append(f"{name}：{e}")
                 if e.kind in ("network", "auth", "rate", "server") and len(names) > 1:
                     pause = {"auth": 600, "network": 60, "rate": 60, "server": 30}[e.kind]
-                    self._down[name] = (time.monotonic() + pause, f"{e.kind}，{pause} 秒后恢复")
+                    with self._lock:
+                        self._down[name] = (time.monotonic() + pause, f"{e.kind}，{pause} 秒后恢复")
                     log.warning("模型 %s 暂停使用 %d 秒（%s）", name, pause, e.kind)
                 log.warning("任务 %s 使用模型 %s 失败：%s%s", task, name, e, "，切换到下一个模型" if name != names[-1] else "")
         raise LLMError("；".join(errors))

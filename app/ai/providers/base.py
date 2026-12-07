@@ -217,7 +217,10 @@ def http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
     t0 = time.monotonic()
     try:
         with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ProviderError("接口返回内容过大（超过 16 MB）", "bad_response")
+            return json.loads(raw.decode("utf-8"))
     except ProviderError:
         raise
     except urllib.error.HTTPError as e:

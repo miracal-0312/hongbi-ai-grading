@@ -837,6 +837,7 @@ async def appeals_list(request: Request):
     args.append(u["school_id"])
     rows = db.q(
         f"""SELECT r.*, e.title AS exam_title, e.subject, e.owner_id, e.school_id, e.class_ids,
+                   e.blind_review, e.owner_exclude,
                    i.score, i.max_score, i.step_scores, i.feedback,
                    s.student_id, st.name AS student_name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name,
                    req_u.name AS requester_name, h_u.name AS handler_name
@@ -854,7 +855,8 @@ async def appeals_list(request: Request):
     )
     out = []
     for r in rows:
-        e_stub = {"id": r["exam_id"], "school_id": r["school_id"], "owner_id": r["owner_id"], "subject": r["subject"], "class_ids": r["class_ids"]}
+        e_stub = {"id": r["exam_id"], "school_id": r["school_id"], "owner_id": r["owner_id"], "subject": r["subject"],
+                  "class_ids": r["class_ids"], "blind_review": r.get("blind_review"), "owner_exclude": r.get("owner_exclude")}
         vis = auth.exam_visible_class_ids(u, e_stub)
         if vis is not None and (not vis or r.get("class_id") not in vis):
             continue
@@ -871,6 +873,8 @@ async def appeal_handle(request: Request):
     req_row = db.one("SELECT * FROM regrade_requests WHERE id=?", rid)
     if not req_row:
         raise LookupError("复核申请不存在")
+    if req_row.get("status") != "pending":
+        raise ValueError("该复核申请已处理，不能重复修改")
     e = auth.check_exam_for_grading(u, req_row["exam_id"])
     it = db.one("SELECT * FROM items WHERE id=?", req_row["item_id"])
     sub = db.one("SELECT * FROM submissions WHERE id=?", req_row["submission_id"])
@@ -972,11 +976,15 @@ async def kp_create(request: Request):
 @auth.require("admin")
 async def kp_delete(request: Request):
     u = me(request)
-    _require_manage(u)
+    cap = _require_manage(u)
     kid = pint(request)
     k = db.one("SELECT * FROM knowledge_points WHERE id=? AND school_id=?", kid, u["school_id"])
     if not k:
         raise LookupError("知识点不存在")
+    if not cap["is_principal"]:
+        kdiv = (k.get("division") or "").strip()
+        if not kdiv or kdiv not in (cap.get("manage_divisions") or set()):
+            raise PermissionError("只能删除本学部的知识点")
     db.run("DELETE FROM knowledge_points WHERE id=?", kid)
     sysconf.audit(request, "kp_update", k["subject"], f"删除 {k['name']}")
     return ok()

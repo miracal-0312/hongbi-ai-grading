@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -32,9 +33,48 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from . import db, sysconf
+from .ai.providers.base import validate_outbound_url
+from .config import ROOT as APP_ROOT
 
 log = logging.getLogger("hongbi")
 _run_lock = threading.Lock()
+_STAMP_RE = re.compile(r"^[0-9]{8}-[0-9]{9}-[0-9a-f]{4}$")
+_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_XML_BYTES = 16 * 1024 * 1024
+_MAX_BLOB_BYTES = 512 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"备份目标返回了重定向（{code}），为防止 SSRF 已拒绝自动跳转")
+
+
+_BACKUP_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _allow_private_backup() -> bool:
+    v = os.getenv("ALLOW_PRIVATE_BACKUP_URL", "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def _validate_target_url(url: str) -> str:
+    return validate_outbound_url(url, allow_private=_allow_private_backup(), resolve_dns=True)
+
+
+def _read_limited(resp, limit: int) -> bytes:
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"备份目标响应过大（超过 {limit // (1024 * 1024)} MB）")
+    return data
+
+
+def _safe_xml(data: bytes) -> ElementTree.Element:
+    if len(data) > _MAX_XML_BYTES:
+        raise ValueError("备份目标返回的 XML 过大")
+    head = data[:4096].upper()
+    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
+        raise ValueError("拒绝解析包含实体声明的 XML 响应")
+    return ElementTree.fromstring(data)
 SECRET_FIELDS = ("secret_key", "password", "backup_password")
 DEFAULTS = {"enabled": False, "frequency": "daily", "hour": 2, "keep": 14, "target": "local",
             "local_path": "", "s3_endpoint": "", "s3_region": "us-east-1", "s3_bucket": "", "s3_access_key": "", "secret_key": "",
@@ -116,8 +156,11 @@ class LocalTarget(BackupTarget):
             raise ValueError("请填写本地备份路径")
         self.root = Path(path).expanduser().resolve()
         data_root = db.settings.data_dir.resolve()
+        app_root = APP_ROOT.resolve()
         if self.root == data_root or data_root in self.root.parents:
             raise ValueError("本地备份路径不能放在数据目录里面（建议另一块硬盘或挂载的网络盘）")
+        if self.root == app_root or app_root in self.root.parents:
+            raise ValueError("本地备份路径不能放在程序目录里面（建议另一块硬盘或挂载的网络盘）")
         self.label = f"本地 {self.root}"
 
     def _p(self, name: str) -> Path:
@@ -150,7 +193,7 @@ class S3Target(BackupTarget):
     def __init__(self, endpoint, region, bucket, access_key, secret_key, prefix=""):
         if not (endpoint and bucket and access_key and secret_key):
             raise ValueError("请填写 S3 的接口地址、存储桶、Access Key 和 Secret Key")
-        self.endpoint = endpoint.rstrip("/")
+        self.endpoint = _validate_target_url(endpoint).rstrip("/")
         self.region, self.bucket, self.ak, self.sk = region or "us-east-1", bucket, access_key, secret_key
         self.prefix = prefix.strip("/")
         self.label = f"S3 {self.endpoint}/{bucket}/{self.prefix}"
@@ -176,10 +219,11 @@ class S3Target(BackupTarget):
             k = hmac.new(k, part.encode(), hashlib.sha256).digest()
         sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
         headers["Authorization"] = f"AWS4-HMAC-SHA256 Credential={self.ak}/{scope}, SignedHeaders={sh}, Signature={sig}"
+        _validate_target_url(self.endpoint)
         req = urllib.request.Request(f"{u.scheme}://{u.netloc}{path}" + (f"?{qs}" if qs else ""), data=data if method == "PUT" else None,
                                      method=method, headers={k_: v for k_, v in headers.items() if k_ != "host"})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return r.read()
+        with _BACKUP_OPENER.open(req, timeout=120) as r:
+            return _read_limited(r, _MAX_BLOB_BYTES)
 
     def put(self, name, data):
         self._req("PUT", self._key(name), data=data)
@@ -196,7 +240,7 @@ class S3Target(BackupTarget):
             q = {"list-type": "2", "prefix": self._key(prefix) + "/"}
             if token:
                 q["continuation-token"] = token
-            root = ElementTree.fromstring(self._req("GET", query=q))
+            root = _safe_xml(self._req("GET", query=q))
             ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
             for c in root.iter(f"{ns}Contents"):
                 key = c.find(f"{ns}Key").text
@@ -211,16 +255,17 @@ class WebDAVTarget(BackupTarget):
     def __init__(self, url, user, password):
         if not url:
             raise ValueError("请填写 WebDAV 地址")
-        self.base = url.rstrip("/") + "/"
+        self.base = _validate_target_url(url).rstrip("/") + "/"
         auth = base64.b64encode(f"{user}:{password}".encode()).decode()
         self.headers = {"Authorization": "Basic " + auth}
         self.label = f"WebDAV {self.base}"
         self._dirs: set[str] = set()
 
     def _req(self, method, name="", data=None, headers=None):
+        _validate_target_url(self.base)
         req = urllib.request.Request(self.base + urllib.parse.quote(name), data=data, method=method, headers={**self.headers, **(headers or {})})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return r.read()
+        with _BACKUP_OPENER.open(req, timeout=120) as r:
+            return _read_limited(r, _MAX_BLOB_BYTES)
 
     def _mkdirs(self, name):
         parts = name.split("/")[:-1]
@@ -256,7 +301,7 @@ class WebDAVTarget(BackupTarget):
             if e.code == 404:
                 return []
             raise
-        root = ElementTree.fromstring(body)
+        root = _safe_xml(body)
         out = []
         for h in root.iter("{DAV:}href"):
             path = urllib.parse.unquote(urllib.parse.urlsplit(h.text or "").path)
@@ -444,6 +489,9 @@ def list_snapshots(s: dict | None = None) -> list[dict]:
 
 def restore(stamp: str, by: int | None = None, s: dict | None = None) -> dict:
     """恢复到某个快照：先自动备份当前数据，再替换数据库并补齐图片。"""
+    stamp = str(stamp or "").strip()
+    if not _STAMP_RE.fullmatch(stamp):
+        raise ValueError("无效的备份快照编号")
     s = s or settings()
     target = make_target(s)
     f = _cipher_for(target, s["backup_password"], create=False)
@@ -455,39 +503,50 @@ def restore(stamp: str, by: int | None = None, s: dict | None = None) -> dict:
         z = zipfile.ZipFile(io.BytesIO(f.decrypt(target.get(f"snapshots/{stamp}.db.enc"))))
         restored, wrote = 0, 0
         root = db.settings.data_dir
+        files_root = (root / "files").resolve()
         for rel, h in info["files"].items():
+            if not _HASH_RE.fullmatch(str(h or "")):
+                raise ValueError("备份清单包含非法的对象摘要")
             p = (root / rel).resolve()
-            if (root / "files").resolve() not in p.parents:
+            if files_root not in p.parents:
                 continue
             if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == h:
                 continue
+            dec = f.decrypt(target.get(f"objects/{h}.enc"))
+            if hashlib.sha256(dec).hexdigest() != h:
+                raise ValueError(f"备份对象完整性校验失败：{h[:12]}")
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(f.decrypt(target.get(f"objects/{h}.enc")))
+            part = p.with_suffix(p.suffix + ".part")
+            part.write_bytes(dec)
+            os.replace(part, p)
             wrote += 1
         key = z.read("secret.key").decode().strip()
         key_note = ""
-        if key and key != _secret_key_text():
-            if os.getenv("SECRET_KEY", "").strip():
-                key_note = "备份时的服务器密钥与当前环境变量 SECRET_KEY 不一致，证件号和模型密钥可能无法解密"
-            else:
-                (root / "secret.key").write_text(key)
-                sysconf._fernet = None
         fd, tmp = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         try:
             Path(tmp).write_bytes(z.read("hongbi.db"))
             src = sqlite3.connect(tmp)
-            with db._lock:
-                src.backup(db.conn())
-            src.close()
-            restored = 1
+            try:
+                with db._lock:
+                    src.backup(db.conn())
+                    restored = 1
+                    if key and key != _secret_key_text():
+                        if os.getenv("SECRET_KEY", "").strip():
+                            key_note = "备份时的服务器密钥与当前环境变量 SECRET_KEY 不一致，证件号和模型密钥可能无法解密"
+                        else:
+                            sysconf._write_secret_file(root / "secret.key", key)
+                            sysconf.reset_cipher()
+                    sysconf.clear_cache()
+                    db._conn.close()
+                    db._conn = None
+                    db.conn()
+            finally:
+                src.close()
         finally:
             os.unlink(tmp)
-        sysconf.clear_cache()
-        with db._lock:                                   # 重新打开连接，执行升级迁移（备份可能来自旧版本）
-            db._conn.close()
-            db._conn = None
-        db.conn()
+        from .ai import gateway as gw
+        gw.reload()
         return {"stamp": stamp, "files_written": wrote, "db": restored, "pre_backup": pre["stamp"], "note": key_note}
     finally:
         _run_lock.release()

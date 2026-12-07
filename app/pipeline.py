@@ -80,13 +80,21 @@ def setup_sheet(exam_id: int, layout: dict) -> None:
     db.update("exams", "id=?", (exam_id,), layout={**layout, "title": lay.title}, status="ready", status_msg=f"答题卡共 {npages} 页")
 
 
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
     """上传原卷后：（B 类）原卷作为模板并自动切题；AI 读题、解题、生成解析。"""
+    tok_s = tok_d = None
     try:
         exam = load_exam(exam_id)
-        gw.current_school.set(exam.get("school_id"))
+        tok_s = gw.current_school.set(exam.get("school_id"))
         from . import org
-        gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
+        tok_d = gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
         pages = [vio.read_img(db.file_abs(r)) for r in raw_rels]
         db.update("exams", "id=?", (exam_id,), status="building", status_msg="正在识别题目…")
         regions, seg_qs = paper.segment(pages)
@@ -132,7 +140,12 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
             qtype = res.get("qtype") if res.get("qtype") in ("choice", "multi", "fill", "solve") else q["qtype"]
             if exam["kind"] == "A":
                 qtype = q["qtype"]  # 答题卡版式已确定题型
-            rub = [{"point": str(x.get("point", "")), "score": float(x.get("score") or 0)} for x in (res.get("rubric") or []) if isinstance(x, dict)]
+            def _sfloat(val, d=0.0):
+                try:
+                    return float(val or 0)
+                except (TypeError, ValueError):
+                    return d
+            rub = [{"point": str(x.get("point", "")), "score": _sfloat(x.get("score"))} for x in (res.get("rubric") or []) if isinstance(x, dict)]
             db.update("questions", "exam_id=? AND qno=?", (exam_id, q["qno"]), qtype=qtype,
                       stem=str(res.get("question_text") or q.get("stem", ""))[:3000],
                       answer=str(res.get("answer") or ""), rubric=rub,
@@ -145,6 +158,11 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
     except Exception as e:  # noqa: BLE001
         log.error("build failed: %s\n%s", e, traceback.format_exc())
         db.update("exams", "id=?", (exam_id,), status="draft", status_msg=f"处理失败：{e}")
+    finally:
+        if tok_s is not None:
+            gw.current_school.reset(tok_s)
+        if tok_d is not None:
+            gw.current_division.reset(tok_d)
 
 
 # ---------------------------------------------------------------- 批红标注
@@ -183,7 +201,7 @@ def make_marks(q: dict, region: dict, lines: list, res: dict, sc: dict, unanswer
     for i, st in enumerate(res.get("steps") or []):
         if i >= len(rubric) or not isinstance(st, dict):
             continue
-        li = int(st.get("line") or 0)
+        li = _safe_int(st.get("line"), 0)
         if 1 <= li <= len(lines):
             ln = lines[li - 1]
             got, mx = sc["step_scores"][i] if i < len(sc["step_scores"]) else 0, float(rubric[i].get("score") or 0)
@@ -194,7 +212,7 @@ def make_marks(q: dict, region: dict, lines: list, res: dict, sc: dict, unanswer
             m["step"] = i                                           # 记录对应的得分点，老师改步骤分时同步改卷面
             marks.append(m)
             placed = True
-    el = int(res.get("error_line") or 0)
+    el = _safe_int(res.get("error_line"), 0)
     if not sc["correct"] and 1 <= el <= len(lines):
         ln = lines[el - 1]
         marks.append(_mark(p, "wave", ln[0], ln[1] + ln[3] + 0.002, w=ln[2]))
@@ -254,20 +272,25 @@ def _grade_one(q: dict, crop: np.ndarray, ink_img: np.ndarray, exam: dict) -> di
 
 
 def process_submission(sid: int) -> None:
-    sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
-    if not sub:
-        return
-    db.update("submissions", "id=?", (sid,), status="processing", status_msg="正在识别…")
+    with db.tx() as c:
+        sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
+        if not sub or sub.get("status") == "processing":
+            return
+        cur = c.execute("UPDATE submissions SET status='processing', status_msg='正在识别…' WHERE id=? AND status!='processing'", (sid,))
+        if cur.rowcount != 1:
+            return
     # 重新批改时，旧的对齐页和切题小图会被新生成的替换，批改成功后删除
     old_files = [p_.get("image") for p_ in (sub.get("pages") or []) if isinstance(p_, dict)]
     old_files += [r["crop"] for r in db.q("SELECT crop FROM items WHERE submission_id=? AND crop!=''", sid)]
+    new_files: list[str] = []
     for r_ in sub.get("raw") or []:
         db.register_file(r_, "raw", submission_id=sid)
+    tok_s = tok_d = None
     try:
         exam = load_exam(sub["exam_id"])
-        gw.current_school.set(exam.get("school_id"))
+        tok_s = gw.current_school.set(exam.get("school_id"))
         from . import org
-        gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
+        tok_d = gw.current_division.set(org.division_id_of_classes(exam.get("class_ids") or []))
         if not exam["pages"]:
             raise ValueError("这场考试还没有模板（A 类请先生成答题卡，B 类请先上传原卷）")
         issues: list[str] = []
@@ -305,6 +328,7 @@ def process_submission(sid: int) -> None:
                 if info and info.get("student_no"):
                     qr_student = info["student_no"]
             path, prel = db.new_file("pages", "jpg")
+            new_files.append(prel)
             db.register_file(prel, "page", submission_id=sid)
             vio.save_jpg(page_imgs[pno], path)
             pages_out.append({"page_no": pno, "image": prel, "align_error": round(float(err_px), 2)})
@@ -325,11 +349,11 @@ def process_submission(sid: int) -> None:
         elif db.one("SELECT id FROM submissions WHERE exam_id=? AND student_id=? AND id!=?", exam["id"], student_id, sid):
             issues.append("这名学生在本场考试已有另一份答卷，请核对是否重复上传（统计时只计最新的一份）")
 
-        db.run("DELETE FROM items WHERE submission_id=?", sid)
         regions_by_q: dict[str, dict] = {}
         for r in exam["regions"]:
             if r["qno"] and r["qno"] not in regions_by_q:
                 regions_by_q[r["qno"]] = r
+        staged: list[dict] = []
         total, max_total, review = 0.0, 0.0, bool(issues)
         nq = len(exam["questions"])
         for qi, q in enumerate(exam["questions"], start=1):
@@ -338,10 +362,12 @@ def process_submission(sid: int) -> None:
             r = regions_by_q.get(q["qno"])
             base = dict(submission_id=sid, qno=q["qno"], max_score=float(q["score"] or 0))
             # 缺页、缺答案时：主观题同样等老师打分（正式分留空）
-            miss = {"subjective": 1, "score": None} if scoring.is_subjective(q.get("qtype")) else {"subjective": 0, "score": 0}
+            miss = {"subjective": 1, "score": None, "score_source": "", "correct": 0, "step_scores": [], "marks": [], "pending_marks": []} if scoring.is_subjective(q.get("qtype")) else {"subjective": 0, "score": 0, "score_source": "ai", "correct": 0, "step_scores": [], "marks": [], "pending_marks": []}
             if not r or r["page_no"] not in page_imgs:
-                db.insert("items", **base, **miss, needs_review=1, confidence="low",
-                          feedback="缺少这道题所在的页面或作答区域", error_type="")
+                staged.append({**base, **miss, "crop": "", "recognized": "", "student_answer": "", "step_comments": [],
+                               "error_location": "", "ai_ref_score": None, "ai_ref_steps": [], "ai_ref_comment": "",
+                               "needs_review": 1, "reviewed": 0, "graded_by": None, "graded_at": None, "confidence": "low",
+                               "feedback": "缺少这道题所在的页面或作答区域", "error_type": ""})
                 review = True
                 continue
             img = page_imgs[r["page_no"]]
@@ -353,7 +379,16 @@ def process_submission(sid: int) -> None:
             subj = scoring.is_subjective(q.get("qtype"))
             use_ai = not subj or (exam.get("grading_mode") or "teacher_only") == "ai_assist"
             if not q.get("answer"):
-                db.insert("items", **base, **miss, needs_review=1, confidence="low", feedback="这道题还没有标准答案，无法批改")
+                if not (exam["kind"] == "A" and r["kind"] == "choice"):
+                    crop = vio.crop_norm(img, r["bbox"], pad=0.004)
+                    cpath, crop_rel = db.new_file("crops", "jpg")
+                    new_files.append(crop_rel)
+                    db.register_file(crop_rel, "crop", submission_id=sid)
+                    vio.save_jpg(crop, cpath)
+                staged.append({**base, **miss, "crop": crop_rel, "recognized": "", "student_answer": "", "step_comments": [],
+                               "error_location": "", "ai_ref_score": None, "ai_ref_steps": [], "ai_ref_comment": "",
+                               "needs_review": 1, "reviewed": 0, "graded_by": None, "graded_at": None, "confidence": "low",
+                               "feedback": "这道题还没有标准答案，无法批改", "error_type": ""})
                 review = True
                 continue
             if exam["kind"] == "A" and r["kind"] == "choice":
@@ -369,6 +404,7 @@ def process_submission(sid: int) -> None:
                     lines = paper.page_ink_lines(mask, r["bbox"])
                 crop = vio.crop_norm(img, r["bbox"], pad=0.004)
                 cpath, crop_rel = db.new_file("crops", "jpg")
+                new_files.append(crop_rel)
                 db.register_file(crop_rel, "crop", submission_id=sid)
                 vio.save_jpg(crop, cpath)
                 if not lines:
@@ -396,31 +432,53 @@ def process_submission(sid: int) -> None:
             common = dict(recognized="\n".join(str(x) for x in (res.get("recognized_lines") or [])),
                           student_answer=str(res.get("student_final_answer") or ""), step_comments=comments,
                           error_location=str(res.get("error_location") or ""),
-                          confidence=conf if conf in ("high", "medium", "low") else "medium", crop=crop_rel)
+                          confidence=conf if conf in ("high", "medium", "low") else "medium", crop=crop_rel,
+                          reviewed=0, graded_by=None, graded_at=None)
             if subj:
                 # 主观题：正式分留空；双评时 AI 结果只写参考分；批红标注等老师打分后再按老师的分数显示
                 ai_ok = use_ai and (unanswered or bool(res.get("recognized_lines") or res.get("steps") or res.get("feedback")))
-                db.insert("items", **base, **common, score=None, correct=0, step_scores=[], subjective=1, score_source="",
-                          ai_ref_score=sc["score"] if ai_ok else None, ai_ref_steps=sc["step_scores"] if ai_ok else [],
-                          ai_ref_comment=str(res.get("feedback") or "") if ai_ok else ("未检测到作答，请老师确认" if unanswered else ""),
-                          feedback="", error_type=str(res.get("error_type") or "") if ai_ok else ("未作答" if unanswered else ""),
-                          needs_review=1, marks=[], pending_marks=marks)
+                staged.append({**base, **common, "score": None, "correct": 0, "step_scores": [], "subjective": 1, "score_source": "",
+                               "ai_ref_score": sc["score"] if ai_ok else None, "ai_ref_steps": sc["step_scores"] if ai_ok else [],
+                               "ai_ref_comment": str(res.get("feedback") or "") if ai_ok else ("未检测到作答，请老师确认" if unanswered else ""),
+                               "feedback": "", "error_type": str(res.get("error_type") or "") if ai_ok else ("未作答" if unanswered else ""),
+                               "needs_review": 1, "marks": [], "pending_marks": marks})
                 review = True
             else:
-                db.insert("items", **base, **common,
-                          score=sc["score"], correct=int(sc["correct"]), step_scores=sc["step_scores"], subjective=0,
-                          score_source="omr" if (exam["kind"] == "A" and r["kind"] == "choice") else "ai",
-                          feedback=str(res.get("feedback") or ("回答正确。" if sc["correct"] else "")),
-                          error_type=str(res.get("error_type") or ("无错误" if sc["correct"] else "")),
-                          needs_review=int(needs), marks=marks)
+                staged.append({**base, **common, "ai_ref_score": None, "ai_ref_steps": [], "ai_ref_comment": "", "pending_marks": [],
+                               "score": sc["score"], "correct": int(sc["correct"]), "step_scores": sc["step_scores"], "subjective": 0,
+                               "score_source": "omr" if (exam["kind"] == "A" and r["kind"] == "choice") else "ai",
+                               "feedback": str(res.get("feedback") or ("回答正确。" if sc["correct"] else "")),
+                               "error_type": str(res.get("error_type") or ("无错误" if sc["correct"] else "")),
+                               "needs_review": int(needs), "marks": marks})
                 total += sc["score"]
-        db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
-                  max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
-                  **snapshot.fields_for(sub, student_id))
-        db.cleanup_files([f for f in old_files if f])
+        # 单事务原子提交：按 (submission_id, qno) 原地更新保留 items.id，避免中途异常毁坏已有记录
+        with db.tx():
+            existing_ids = {r_["qno"]: r_["id"] for r_ in db.q("SELECT id, qno FROM items WHERE submission_id=?", sid)}
+            kept_qnos = set()
+            for row_data in staged:
+                qno_ = row_data["qno"]
+                kept_qnos.add(qno_)
+                if qno_ in existing_ids:
+                    upd = {k_: v_ for k_, v_ in row_data.items() if k_ not in ("submission_id", "qno")}
+                    db.update("items", "id=?", (existing_ids[qno_],), **upd)
+                else:
+                    db.insert("items", **row_data)
+            obsolete = [iid for qn, iid in existing_ids.items() if qn not in kept_qnos]
+            if obsolete:
+                db.run(f"DELETE FROM items WHERE id IN ({','.join('?' * len(obsolete))})", *obsolete)
+            db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
+                      max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
+                      **snapshot.fields_for(sub, student_id))
+        db.cleanup_files([f for f in old_files if f and f not in set(new_files)])
     except Exception as e:  # noqa: BLE001
         log.error("submission %s failed: %s\n%s", sid, e, traceback.format_exc())
         db.update("submissions", "id=?", (sid,), status="error", status_msg=str(e))
+        db.cleanup_files(new_files)
+    finally:
+        if tok_s is not None:
+            gw.current_school.reset(tok_s)
+        if tok_d is not None:
+            gw.current_division.reset(tok_d)
 
 
 def _tick(got: float, mx: float) -> str:

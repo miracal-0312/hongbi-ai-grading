@@ -170,11 +170,21 @@ def _pack_student(u: dict, b: dict) -> int:
         sid = auth.student_id_of(u["id"])
         if not sid:
             raise LookupError("没有学生档案")
+        auth.check_student(u, sid)
         return sid
     sid = int(b.get("student_id") or 0)
     if sid not in auth.child_ids(u["id"]):
         raise PermissionError("只能下载自己孩子的数据")
+    auth.check_student(u, sid)
     return sid
+
+
+def _can_access_export(u: dict, student_id: int) -> bool:
+    try:
+        auth.check_student(u, student_id)
+        return True
+    except (PermissionError, LookupError):
+        return False
 
 
 @auth.require("student", "parent")
@@ -194,22 +204,28 @@ async def export_list(request: Request):
     u = me(request)
     rows = db.q("SELECT j.id, j.student_id, j.status, j.created_at, j.done_at, j.expires_at, j.size, j.token, j.error, s.name AS student_name "
                 "FROM export_jobs j LEFT JOIN students s ON s.id=j.student_id WHERE j.user_id=? ORDER BY j.id DESC LIMIT 10", u["id"])
+    out = []
     for r in rows:
+        if not _can_access_export(u, r["student_id"]):
+            continue
         if r["status"] != "done":
             r.pop("token", None)
-    return ok(rows)
+        out.append(r)
+    return ok(out)
 
 
 @auth.require("student", "parent")
 async def export_download(request: Request):
+    import hmac
     from starlette.responses import FileResponse
     u = me(request)
     j = db.one("SELECT * FROM export_jobs WHERE id=? AND user_id=?", pint(request), u["id"])
     if not j or j["status"] != "done" or not j["file"]:
         raise LookupError("下载包不存在或已过期")
+    auth.check_student(u, j["student_id"])
     if (j["expires_at"] or 0) < db.now():
         raise LookupError("下载链接已过期，请重新生成")
-    if request.query_params.get("token") != j["token"]:
+    if not hmac.compare_digest(str(request.query_params.get("token") or ""), str(j["token"] or "")):
         raise PermissionError("下载链接无效")
     st = db.one("SELECT name, student_no, school_id FROM students WHERE id=?", j["student_id"]) or {}
     sysconf.audit(request, "export_download", f"{st.get('name', '')}（{st.get('student_no', '')}）", school_id=st.get("school_id"))

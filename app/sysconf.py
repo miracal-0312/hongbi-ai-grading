@@ -87,11 +87,24 @@ def update_system(changes: dict, user_id: int) -> dict:
 
 # ---------------------------------------------------------------- 密钥加密
 _fernet = None
+_key_bytes: bytes | None = None
 _cipher_lock = threading.Lock()
 
 
+def _write_secret_file(path, text: str) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _cipher():
-    global _fernet
+    global _fernet, _key_bytes
     if _fernet is not None:
         return _fernet
     with _cipher_lock:
@@ -101,23 +114,33 @@ def _cipher():
             if not raw:
                 path = db.data_path("secret.key")
                 if not path.exists():
-                    path.write_text(Fernet.generate_key().decode())
-                    try:
-                        os.chmod(path, 0o600)
-                    except OSError:
-                        pass
+                    _write_secret_file(path, Fernet.generate_key().decode())
                 raw = path.read_text().strip()
             try:
-                _fernet = Fernet(raw.encode())
+                f = Fernet(raw.encode())
+                kb = base64.urlsafe_b64decode(raw.encode())
             except ValueError:   # 任意字符串作为口令：派生成 Fernet 密钥
-                _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()))
+                kb = hashlib.sha256(raw.encode()).digest()
+                f = Fernet(base64.urlsafe_b64encode(kb))
+            _key_bytes = kb
+            _fernet = f
         return _fernet
+
+
+def reset_cipher() -> None:
+    global _fernet, _key_bytes
+    with _cipher_lock:
+        _fernet = None
+        _key_bytes = None
 
 
 def keyed_hash(purpose: str, text: str) -> str:
     """带服务器密钥的哈希（HMAC-SHA256），用于证件号等敏感字段查重；没有密钥无法用字典反推原文。"""
     import hmac
-    key = hashlib.sha256(b"hongbi-hmac|" + purpose.encode() + b"|" + _cipher()._signing_key).digest()
+    _cipher()
+    # 兼容旧版 Fernet._signing_key（前 16 字节），同时避免访问 Rust cryptography 内部私有属性
+    signing = (_key_bytes or b"")[:16]
+    key = hashlib.sha256(b"hongbi-hmac|" + purpose.encode() + b"|" + signing).digest()
     return hmac.new(key, str(text or "").encode(), hashlib.sha256).hexdigest()
 
 

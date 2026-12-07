@@ -115,11 +115,12 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         if request.method in _WRITE_METHODS:
-            has_cookie = bool(request.cookies.get("hb_token"))
-            has_bearer = bool(request.headers.get("authorization") or request.headers.get("x-token"))
+            has_cookie = bool(request.cookies.get("hb_token", "").strip())
+            auth_h = request.headers.get("authorization", "")
+            has_bearer = bool((auth_h.lower().startswith("bearer ") and auth_h[7:].strip()) or request.headers.get("x-token", "").strip())
             if has_cookie and not has_bearer:
                 sfs = request.headers.get("sec-fetch-site", "").lower()
-                if sfs == "cross-site":
+                if sfs in ("cross-site", "same-site"):
                     return auth.err(403, "跨站请求被拒绝")
                 host = request.headers.get("host", "").lower()
                 origin = request.headers.get("origin", "").strip()
@@ -130,6 +131,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 elif referer:
                     if urllib.parse.urlparse(referer).netloc.lower() != host:
                         return auth.err(403, "跨站请求被拒绝")
+                elif sfs != "same-origin" and not request.headers.get("x-requested-with", "").strip():
+                    return auth.err(403, "缺少同源校验头，写请求被拒绝")
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
