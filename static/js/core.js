@@ -472,3 +472,51 @@ register('account', ['super', 'admin', 'teacher', 'student', 'parent'], async ()
     e.target.reset(); toast('密码已修改');
   });
 });
+
+/* ---------------------------------------------------------------- 数据备份（v1.1 T11）：平台管理员设置；平台管理员和单校部署的校长可以立即备份、恢复 */
+const bkTime = ts => ts ? new Date(ts * 1000).toLocaleString() : '—';
+const BK_KIND = { manual: '手动', scheduled: '定时', pre_restore: '恢复前自动' };
+async function drawBackupCard(el, canConfigure) {
+  let d; try { d = await api('/api/backup'); } catch { el.remove(); return; }
+  const s = canConfigure ? await api('/api/platform/backup/settings') : null;
+  const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round((n || 0) / 1024) + ' KB';
+  el.innerHTML = `<h3 style="font-size:17px">数据备份 ${d.settings.enabled ? `<span class="pill ok">定时备份已开启</span>` : '<span class="pill">定时备份未开启</span>'}</h3>
+    <p class="small muted">每次备份数据库快照和新增的图片（图片按内容去重，只传新增的），全部用备份密码加密后存到设置的位置。换服务器时用同一个备份密码即可恢复。</p>
+    ${s ? `<form id="bkf" class="grid2" style="gap:10px;margin-bottom:10px">
+      <div><label class="small"><input type="checkbox" name="enabled" ${s.enabled ? 'checked' : ''}> 开启定时备份</label></div>
+      <div class="row" style="gap:6px"><select name="frequency">${[['hourly', '每小时'], ['daily', '每天'], ['weekly', '每周']].map(([k, t]) => `<option value="${k}" ${s.frequency === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+        <input type="number" name="hour" min="0" max="23" value="${s.hour}" style="width:70px" title="每天几点"> 点 · 保留 <input type="number" name="keep" min="1" max="365" value="${s.keep}" style="width:70px"> 份</div>
+      <div><label class="f">存储位置</label><select name="target">${[['local', '本地路径（另一块硬盘或挂载的网络盘）'], ['s3', 'S3 兼容对象存储（OSS / COS / MinIO 等）'], ['webdav', 'WebDAV（坚果云、群晖、Nextcloud 等）']].map(([k, t]) => `<option value="${k}" ${s.target === k ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+      <div><label class="f">备份密码${s.has_backup_password ? '（已设置，留空不修改）' : ''}</label><input type="password" name="backup_password" autocomplete="new-password" placeholder="恢复时需要，请另外妥善保管"></div>
+      <div data-t="local" class="full"><label class="f">本地路径</label><input name="local_path" value="${esc(s.local_path)}" placeholder="/mnt/backup/hongbi"></div>
+      <div data-t="s3"><label class="f">接口地址</label><input name="s3_endpoint" value="${esc(s.s3_endpoint)}" placeholder="https://oss-cn-hangzhou.aliyuncs.com"></div>
+      <div data-t="s3"><label class="f">区域</label><input name="s3_region" value="${esc(s.s3_region)}"></div>
+      <div data-t="s3"><label class="f">存储桶</label><input name="s3_bucket" value="${esc(s.s3_bucket)}"></div>
+      <div data-t="s3"><label class="f">目录前缀</label><input name="s3_prefix" value="${esc(s.s3_prefix)}"></div>
+      <div data-t="s3"><label class="f">Access Key</label><input name="s3_access_key" value="${esc(s.s3_access_key)}"></div>
+      <div data-t="s3"><label class="f">Secret Key${s.has_secret_key ? '（已保存，留空不修改）' : ''}</label><input type="password" name="secret_key" autocomplete="off"></div>
+      <div data-t="webdav" class="full"><label class="f">WebDAV 地址</label><input name="webdav_url" value="${esc(s.webdav_url)}" placeholder="https://dav.jianguoyun.com/dav/hongbi"></div>
+      <div data-t="webdav"><label class="f">用户名</label><input name="webdav_user" value="${esc(s.webdav_user)}"></div>
+      <div data-t="webdav"><label class="f">密码${s.has_password ? '（已保存，留空不修改）' : ''}</label><input type="password" name="password" autocomplete="off"></div>
+      <div class="full row" style="gap:6px"><button class="btn">保存设置</button><button type="button" class="btn ghost" id="bktest">测试存储位置</button><span class="small muted">密钥和密码加密保存。</span></div></form>` : ''}
+    <div class="row" style="gap:6px;margin-bottom:8px"><button class="btn red sm" id="bkrun" ${d.configured ? '' : 'disabled title="请先由平台管理员设置存储位置和备份密码"'}>立即备份</button><button class="btn ghost sm" id="bksnap" ${d.configured ? '' : 'disabled'}>从备份恢复…</button></div>
+    ${d.history.length ? `<div class="tbl-wrap"><table class="small"><tr><th>时间</th><th>方式</th><th>状态</th><th class="n">图片（新增）</th><th class="n">数据库</th><th>位置 / 原因</th></tr>
+      ${d.history.map(b => `<tr><td>${bkTime(b.started_at)}</td><td>${BK_KIND[b.kind] || esc(b.kind)}</td><td>${b.status === 'done' ? '<span class="pill ok">成功</span>' : b.status === 'error' ? '<span class="pill red">失败</span>' : '<span class="pill">进行中</span>'}</td>
+        <td class="n">${b.files_total || ''}${b.files_new ? `（+${b.files_new}）` : ''}</td><td class="n">${b.db_size ? fmtSize(b.db_size) : ''}</td><td class="muted">${esc(b.status === 'error' ? b.error : b.target || '')}</td></tr>`).join('')}</table></div>` : '<div class="small muted">还没有备份记录</div>'}`;
+  const f = $('#bkf', el);
+  if (f) {
+    const sync = () => $$('[data-t]', f).forEach(x => x.style.display = x.dataset.t === f.target.value ? '' : 'none');
+    f.target.onchange = sync; sync();
+    f.onsubmit = guard(async e => { e.preventDefault(); const v = Object.fromEntries(new FormData(f)); v.enabled = f.enabled.checked; await api('/api/platform/backup/settings', { method: 'PUT', json: v }); toast('备份设置已保存'); drawBackupCard(el, canConfigure); });
+    $('#bktest', el).onclick = guard(async () => { const r = await api('/api/platform/backup/test', { method: 'POST', json: {} }); toast('测试通过：' + r.target); });
+  }
+  $('#bkrun', el).onclick = guard(async () => { toast('正在备份…'); const r = await api('/api/backup/run', { method: 'POST', json: {} }); toast(`备份完成：图片 ${r.files_total} 个，新增 ${r.files_new} 个`); drawBackupCard(el, canConfigure); });
+  $('#bksnap', el).onclick = guard(async () => {
+    const list = await api('/api/backup/snapshots');
+    if (!list.length) return toast('存储位置上还没有备份', true);
+    modal(`<h2>从备份恢复</h2><p class="small" style="margin:0;color:var(--red)">恢复会把全部数据退回到所选时间点，之后产生的成绩、答卷等都会丢失。恢复前系统会先自动备份一次当前数据。</p>
+      <label class="f">选择备份</label><select name="stamp">${list.map(x => `<option value="${esc(x.stamp)}">${bkTime(x.created_at)} · ${BK_KIND[x.kind] || x.kind} · 图片 ${x.files} 个</option>`).join('')}</select>
+      <label class="f">请输入“确认恢复”</label><input name="confirm" required>`,
+      async v => { toast('正在恢复，请不要关闭页面…'); const r = await api('/api/backup/restore', { method: 'POST', json: v }); alert(`恢复完成。恢复前的数据已备份（${r.pre_backup}）。${r.note || ''}\n页面将重新加载。`); location.reload(); });
+  });
+}

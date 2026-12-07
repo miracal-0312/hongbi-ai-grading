@@ -561,6 +561,8 @@ def conn() -> sqlite3.Connection:
             governance.migrate(_conn)
             from . import archive      # v1.1 T10：个人数据下载包
             archive.migrate(_conn)
+            from . import backup       # v1.1 T11：备份记录
+            backup.migrate(_conn)
         return _conn
 
 

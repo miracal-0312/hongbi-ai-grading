@@ -281,6 +281,7 @@ async function renderSystem() {
           <div style="max-width:220px"><label class="f">闲置自动退出（分钟）</label><input type="number" name="idle_minutes" min="0" max="1440" value="${s.idle_minutes}"><div class="small muted">未勾选“保持登录”时生效，0 表示不限。</div></div>
           <div style="max-width:220px"><label class="f">“保持登录”有效期（天）</label><input type="number" name="session_days" min="1" max="90" value="${s.session_days}"><div class="small muted">对之后的新登录生效。</div></div></div></div>
       <button class="btn red" style="align-self:flex-start">保存设置</button></form>`;
+  const bk = document.createElement('div'); bk.className = 'card'; bk.style.cssText = 'max-width:720px;margin-top:14px'; main.appendChild(bk); drawBackupCard(bk, true);
   $('#sf').onsubmit = guard(async e => {
     e.preventDefault(); const f = e.target, d = Object.fromEntries(new FormData(f));
     ['allow_register_teacher', 'allow_register_student', 'allow_register_parent', 'allow_remember'].forEach(k => d[k] = f.elements[k].checked);
