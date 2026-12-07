@@ -39,6 +39,18 @@ async function renderExams() {
   if (busy(all)) poll(() => api('/api/exams'), l => l.map(e => [e.id, e.status, e.ndone, e.nsub, e.nreview, e.npub]), () => renderExams(), l => !busy(l));
 }
 
+/* 计分方式（v1.1 T7）：开设高中的学校可以选赋分；赋分只用于再选科目（后台校验），规则由校长维护 */
+const ELECTIVE = () => (ORG?.subjects || []).filter(s => s.is_elective).map(s => s.name);
+function scoreModeField(e = {}, rules = []) {
+  if (!ORG?.capabilities?.assigned_scores || !rules.length) return '';
+  const mode = e.score_mode || 'raw';
+  return `<div class="grid2"><div><label class="f">计分方式</label><select name="score_mode"><option value="raw" ${mode === 'raw' ? 'selected' : ''}>原始分</option>
+      <option value="assigned" ${mode === 'assigned' ? 'selected' : ''}>赋分（只用于再选科目：${esc(ELECTIVE().join('、') || '—')}）</option></select></div>
+    <div><label class="f">赋分规则</label><select name="score_rule_id">${rules.map(r => `<option value="${r.id}" ${e.score_rule_id === r.id ? 'selected' : ''}>${esc(r.name)}（第 ${r.version} 版）</option>`).join('')}</select></div></div>
+    <div class="small muted" style="margin-top:-6px">赋分在全体已发布答卷中计算，改分、补录、撤回后自动重算；老师、学生、家长同时看到原始分和赋分，统考总分按所选分数计算。</div>`;
+}
+const scoreRules = () => (ORG?.capabilities?.assigned_scores ? api('/api/score-rules').then(d => d.rules || []).catch(() => []) : Promise.resolve([]));
+
 /* 学科下拉：来自本校学科表（学校管理员在「学科设置」维护）；value 可以是“数学、物理”这样的多门，取第一门 */
 const SUBJECTS_OF = () => (ORG && ORG.subjects ? ORG.subjects.map(s => s.name) : ['语文', '数学', '英语']);
 function subjectSelect(name, value, opts = {}) {
@@ -49,10 +61,11 @@ function subjectSelect(name, value, opts = {}) {
 function subjectList() { return ''; }
 
 async function newExamModal() {
-  const [classes, terms, groups] = await Promise.all([
+  const [classes, terms, groups, rules] = await Promise.all([
     api('/api/teacher/classes'),
     api('/api/school/terms').catch(() => []),
     api('/api/exam-groups').catch(() => []),
+    scoreRules(),
   ]);
   if (!classes.length) { toast('你还没有任教班级，请先到“我的班级”用班级邀请码加入', true); location.hash = '#/myclasses'; return; }
   const m = document.createElement('div'); m.className = 'modal';
@@ -67,6 +80,7 @@ async function newExamModal() {
       <label><input type="radio" name="kind" value="A" checked><b>标准答题卡</b><div class="small muted">系统生成答题卡（定位块、学号涂卡、二维码），学生在答题卡上作答。识别最准，适合正式考试。</div></label>
       <label><input type="radio" name="kind" value="B"><b>在试卷上作答</b><div class="small muted">上传原卷作为模板，学生直接在试卷上写。适合日常作业和周测。</div></label></div></div>
     <div><label class="f">评分规则</label><select name="rule"><option value="answer_first">答案优先：最终答案错误，本题记 0 分</option><option value="steps">按步骤给分：每个得分点独立判分</option></select></div>
+    ${scoreModeField({}, rules)}
     <fieldset id="lay" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px"><legend class="small muted">答题卡版式（之后可以修改）</legend>
       <div class="grid2"><div><label class="f">单选题数</label><input type="number" name="choice" value="8" min="0" max="40"></div>
       <div><label class="f">多选题数</label><input type="number" name="multi" value="3" min="0" max="20"></div>
@@ -85,6 +99,7 @@ async function newExamModal() {
       class_ids: $$('input[name=cls]:checked', m).map(x => +x.value),
       term_id: f.term_id?.value ? +f.term_id.value : undefined,
       group_id: f.group_id?.value ? +f.group_id.value : undefined,
+      ...(f.score_mode ? { score_mode: f.score_mode.value, score_rule_id: +f.score_rule_id.value } : {}),
     };
     if (body.kind === 'A') body.layout = { choice: +f.choice.value, multi: +f.multi.value, fill: +f.fill.value, solve: f.solve.value.split(/[,，\s]+/).filter(Boolean).map(Number) };
     const r = await api('/api/exams', { method: 'POST', json: body });
@@ -105,12 +120,18 @@ async function renderExam(id, tab) {
   main.innerHTML = `<div class="head"><a href="#/exams" class="btn ghost sm">← 考试</a><h1>${esc(e.title)}</h1>
     <span class="pill ${e.kind === 'A' ? 'ink' : ''}">${KIND[e.kind]}</span>
     <span class="small muted">${esc(e.subject || '')}</span>
+    ${e.score_mode === 'assigned' ? `<span class="pill ink" title="${esc(e.score_rule_name || '')}（第 ${e.score_rule_version} 版）">赋分</span>` : ''}
     ${e.can_edit ? `<select id="rule" style="width:auto"><option value="answer_first">答案优先（错记 0 分）</option><option value="steps">按步骤给分</option></select>
       <button class="btn ghost sm" id="editexam">编辑考试</button><button class="btn ghost sm" id="candlist">考号名单</button><button class="btn ghost sm" id="delexam" style="color:var(--red)">删除</button>` : '<span class="pill">只读</span> <button class="btn ghost sm" id="candlist">考号名单</button>'}</div>
+    ${e.score_mode === 'assigned' && e.score_rule_outdated && e.can_edit ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;background:var(--warnsoft)">学校修改了赋分规则“${esc(e.score_rule_name)}”。本场考试仍按选定时的第 ${e.score_rule_version} 版计算。<button class="btn sm" id="rulenew">改用最新版本</button></div>` : ''}
     ${e.status_msg ? `<div class="card small" style="padding:10px 14px;margin-bottom:12px;${e.status === 'building' ? 'background:var(--warnsoft)' : ''}">${e.status === 'building' ? '⏳ ' : ''}<span id="bstatus">${esc(e.status_msg)}</span></div>` : ''}
     <nav class="tabs">${tabs.map(([k, t]) => `<a href="#/exam/${id}/${k}" class="${k === tab ? 'on' : ''}">${t}</a>`).join('')}</nav>
     <section id="tab"></section>`;
   if (e.can_edit) $('#rule').value = e.rule;
+  const rn = $('#rulenew'); if (rn) rn.onclick = guard(async () => {
+    if (!confirm('改用最新版本的赋分规则？本场考试的赋分会重新计算。')) return;
+    await api(`/api/exams/${id}`, { method: 'PATCH', json: { score_mode: 'assigned', refresh_rule_version: true } }); toast('已改用最新版本'); route();
+  });
   $('#candlist').onclick = guard(() => candidatesModal(`/api/exams/${id}/candidates`, `/api/exams/${id}/candidates`, e.title, !!e.can_edit,
     e.group_id ? ' 统考的考号一般由学校在统考批次里统一导入。' : ''));
   if (e.can_edit) $('#rule').onchange = guard(async ev => { await api(`/api/exams/${id}`, { method: 'PATCH', json: { rule: ev.target.value } }); toast('评分规则已更新，对之后批改的答卷生效'); });
@@ -135,16 +156,18 @@ async function renderExam(id, tab) {
 
 async function editExamModal() {
   const e = EXAM;
-  const [classes, terms, groups] = await Promise.all([
+  const [classes, terms, groups, rules] = await Promise.all([
     api('/api/teacher/classes'),
     api('/api/school/terms').catch(() => []),
     api('/api/exam-groups').catch(() => []),
+    scoreRules(),
   ]);
   const cur = new Set(e.class_ids || []);
   modal(`<h2>编辑考试</h2><div class="grid2"><div><label class="f">考试名称</label><input type="text" name="title" value="${esc(e.title)}" required></div>
     <div><label class="f">学科</label>${subjectSelect('subject', e.subject)}</div>
     ${terms.length ? `<div><label class="f">所属学期</label><select name="term_id">${terms.map(t => `<option value="${t.id}" ${e.term_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>` : ''}
     ${groups.length ? `<div><label class="f">归属统考批次</label><select name="group_id"><option value="">单科考试</option>${groups.map(g => `<option value="${g.id}" ${e.group_id === g.id ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div>` : ''}</div>
+    ${scoreModeField(e, rules)}
     <label class="small"><input type="checkbox" name="blind_review" ${e.blind_review ? 'checked' : ''}> 开启按题复核匿名盲评<span class="muted">（阅卷界面不显示姓名，减少打分时受学生身份影响；同年级老师在其他页面仍能看到学生）</span></label>
     <div><label class="f">参加考试的班级</label><div class="row">${classes.map(c => `<label class="pill" style="padding:6px 12px;font-size:14px;cursor:pointer"><input type="checkbox" name="cls${c.id}" ${cur.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div>
     <div class="small muted" style="margin-top:4px">去掉某个班级后，该班学生的答卷仍然保留，但不再计入名单对照。</div></div>`,
@@ -158,6 +181,7 @@ async function editExamModal() {
           term_id: d.term_id ? +d.term_id : null,
           group_id: d.group_id ? +d.group_id : null,
           blind_review: !!form.elements.blind_review?.checked,
+          ...(form.elements.score_mode ? { score_mode: d.score_mode, score_rule_id: +d.score_rule_id } : {}),
         },
       }); toast('已保存'); route();
     });
@@ -393,7 +417,7 @@ async function tabSubs(e) {
         <td>${s.name ? `${esc(s.name)} <span class="small muted">${esc(s.student_no)}${s.class_name && classes.length > 1 ? ' · ' + esc(s.class_name) : ''}</span>` : '<span class="pill red">未识别</span>'}${s.identify ? ` <span class="small muted">· ${IDENT[s.identify] || ''}</span>` : ''}
           ${s.dup ? `<span class="pill warn" title="${s.dup_old ? '同一学生有更新的答卷，这份不计入统计' : '同一学生有多份答卷，统计只计这份最新的'}">${s.dup_old ? '重复（旧）' : '重复（最新）'}</span>` : ''}</td>
         <td>${statusRow(s)}</td>
-        <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}` : ''}</td>
+        <td class="n">${s.status === 'done' ? `<b>${fmt(s.total)}</b> / ${fmt(s.max_total)}${s.assigned != null ? `<div class="small" title="赋分（${esc(s.assigned_level)} 等）">赋分 <b>${fmt(s.assigned)}</b> · ${esc(s.assigned_level)}</div>` : ''}` : ''}</td>
         <td>${s.status === 'done' ? (s.needs_review ? '<span class="pill warn">待复核</span>' : '<span class="pill">—</span>') : ''}</td>
         <td>${s.published ? '<span class="pill ok">已发布</span>' : ''}${s.parent_ack_at ? ` <span class="pill ok" title="${esc(s.parent_ack_by)} ${fmtDate(s.parent_ack_at)} ${esc(s.parent_ack_note || '')}">家长已阅</span>` : ''}</td>
         <td class="n" style="white-space:nowrap">${s.status === 'done' ? `<a class="btn sm" href="#/sub/${s.id}">${s.needs_review && !ro ? '复核' : '查看'}</a>` : ''}

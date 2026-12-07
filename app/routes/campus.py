@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, candidates, db, org, pipeline, policy, render, stats, subjects, sysconf
+from .. import assigned, auth, campus, candidates, db, org, pipeline, policy, render, stats, subjects, sysconf
 from .common import body, csv_cell, me, ok, pint
 
 
@@ -304,6 +304,48 @@ async def exam_group_candidates_clear(request: Request):
     return ok()
 
 
+# ---------------------------------------------------------------- 赋分规则（v1.1 T7）
+@auth.require("admin", "teacher")
+async def score_rules_list(request: Request):
+    u = me(request)
+    if not org.capabilities(u["school_id"])["assigned_scores"]:
+        return ok({"rules": [], "available": False, "can_edit": False})
+    return ok({"rules": assigned.rules(u["school_id"]), "available": True,
+               "can_edit": auth.staff_capabilities(u)["is_principal"]})
+
+
+@auth.require("admin")
+async def score_rules_create(request: Request):
+    u = me(request)
+    _require_principal(u)
+    if not org.capabilities(u["school_id"])["assigned_scores"]:
+        raise ValueError("本校没有开设高中，不能使用赋分")
+    b = await body(request)
+    rid = assigned.create_rule(u["school_id"], b.get("name"), b.get("rule"), u["id"])
+    sysconf.audit(request, "score_rule_update", str(b.get("name") or "")[:40], "新建赋分规则")
+    return ok({"id": rid})
+
+
+@auth.require("admin")
+async def score_rules_patch(request: Request):
+    u = me(request)
+    _require_principal(u)
+    b = await body(request)
+    before = db.one("SELECT * FROM score_rules WHERE id=? AND school_id=?", pint(request), u["school_id"])
+    if b.get("archive"):
+        if not before:
+            raise LookupError("赋分规则不存在")
+        if db.one("SELECT COUNT(*) AS n FROM score_rules WHERE school_id=? AND archived=0", u["school_id"])["n"] <= 1:
+            raise ValueError("至少保留一条赋分规则")
+        db.update("score_rules", "id=?", (before["id"],), archived=1)
+        sysconf.audit(request, "score_rule_update", before["name"], "停用（已选用的考试不受影响）")
+        return ok()
+    r = assigned.update_rule(u["school_id"], pint(request), b.get("name"), b.get("rule"), u["id"])
+    if before and r["version"] != before["version"]:
+        sysconf.audit(request, "score_rule_update", r["name"], f"修改为第 {r['version']} 版（已选用旧版本的考试不受影响）")
+    return ok({"id": r["id"], "version": r["version"]})
+
+
 @auth.require("admin")
 async def exam_groups_patch(request: Request):
     u = me(request)
@@ -444,14 +486,22 @@ async def exam_group_scores_csv(request: Request):
     buf = io.StringIO()
     buf.write("\ufeff")
     w = csv.writer(buf)
-    w.writerow(["总排名", "班排名", "班级", "学号", "姓名", "总分", "满分", "得分率", "等级", "偏科提示"]
-               + [csv_cell(f"{e['subject'] or e['title']}") for e in exams])
+    # 总分、排名按各科选定的计分方式；赋分科目同时导出原始分（v1.1 T7）
+    heads = []
+    for e in exams:
+        nm = e["subject"] or e["title"]
+        heads += [f"{nm}（赋分）", f"{nm}（原始分）"] if e.get("score_mode") == "assigned" else [nm]
+    w.writerow(["总排名", "班排名", "班级", "学号", "姓名", "总分", "满分", "得分率", "等级", "偏科提示"] + [csv_cell(h) for h in heads])
     for s in res["students"]:
+        cells = []
+        for e in exams:
+            v = s["scores"].get(str(e["id"]), {})
+            cells += ([v.get("assigned", "") if v.get("assigned") is not None else "", v.get("raw_total", "")]
+                      if e.get("score_mode") == "assigned" else [v.get("total", "")])
         w.writerow(
             [s["rank"], s["class_rank"], csv_cell(s["class_name"]), csv_cell(s["student_no"]), csv_cell(s["name"]),
              s["total"], s["max_total"], f"{round(s['rate'] * 100, 1)}%", s["grade_level"],
-             csv_cell("、".join(s["weak_subjects"]))]
-            + [s["scores"].get(str(e["id"]), {}).get("total", "") for e in exams]
+             csv_cell("、".join(s["weak_subjects"]))] + cells
         )
     return Response(
         buf.getvalue().encode("utf-8"),
@@ -979,6 +1029,8 @@ routes = [
     Route("/api/exam-groups", exam_groups_list),
     Route("/api/exam-groups", exam_groups_create, methods=["POST"]),
     Route("/api/exam-groups/{id:int}", exam_groups_patch, methods=["PATCH"]),
+    Route("/api/score-rules", score_rules_list), Route("/api/score-rules", score_rules_create, methods=["POST"]),
+    Route("/api/score-rules/{id:int}", score_rules_patch, methods=["PATCH"]),
     Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_get),
     Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_import, methods=["POST"]),
     Route("/api/exam-groups/{id:int}/candidates", exam_group_candidates_clear, methods=["DELETE"]),

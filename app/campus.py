@@ -117,6 +117,8 @@ def apply_family_policy(prof: dict, school_id: int | None, student_id: int | Non
     for e in prof.get("exams") or []:
         rate = (float(e["total"]) / float(e["max_total"])) if e.get("max_total") and e.get("total") is not None else None
         e["grade_level"] = rate_to_grade(rate, pol)
+        if pol["score_display"] == "grade":       # 只显示等级时，赋分的具体分数也不显示
+            e["assigned"] = None
         rk = e.get("rank") or {"rank": None, "of": 0}
         if rv == "hide":
             e["rank"] = {"rank": None, "of": 0, "hidden": True, "label": ""}
@@ -262,6 +264,11 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
     )
     if exam_access is not None:
         raw_subs = [r for r in raw_subs if exam_access.get(r["exam_id"]) is None or r["class_id"] in exam_access[r["exam_id"]]]
+    from . import assigned as _asg
+    ex_rows = {e["id"]: db.one("SELECT id, score_mode, score_rule_id, score_rule_version FROM exams WHERE id=?", e["id"]) for e in exams}
+    mode = {eid: (r.get("score_mode") or "raw") for eid, r in ex_rows.items()}
+    asg = {eid: _asg.ensure(r) for eid, r in ex_rows.items() if mode[eid] == "assigned"}
+    full = {eid: _asg.full_mark(r) for eid, r in ex_rows.items() if mode[eid] == "assigned"}
     # 同一学生同一科目只取最新一份答卷
     latest: dict[tuple[int, int], dict] = {}
     for r in raw_subs:
@@ -275,11 +282,17 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
             "class_id": r["class_id"], "class_name": r["class_name"],
             "scores": {}, "total": 0.0, "max_total": 0.0, "subjects_taken": 0,
         })
-        sc = float(r["total"] or 0)
-        mx = float(r["max_total"] or 0)
+        raw_sc = float(r["total"] or 0)
+        raw_mx = float(r["max_total"] or 0)
+        a = asg.get(eid, {}).get(sid)
+        # v1.1 T7：赋分考试的总分、排名按赋分算（还没发布、没有赋分的答卷暂按原始分）；同时保留原始分
+        sc, mx = (a["assigned"], full.get(eid) or raw_mx) if a else (raw_sc, raw_mx)
         entry["scores"][str(eid)] = {
             "submission_id": r["id"], "total": round(sc, 2), "max_total": round(mx, 2),
             "rate": round(sc / mx, 3) if mx > 0 else 0.0,
+            "raw_total": round(raw_sc, 2), "raw_max_total": round(raw_mx, 2),
+            "assigned": a["assigned"] if a else None, "assigned_level": a["level"] if a else "",
+            "score_mode": mode.get(eid, "raw"),
         }
         entry["total"] += sc
         entry["max_total"] += mx
@@ -329,7 +342,7 @@ def exam_group_summary(group_id: int, allowed_class_ids: list[int] | None = None
 
     return {
         "group": grp,
-        "exams": [{"id": e["id"], "title": e["title"], "subject": e["subject"]} for e in exams],
+        "exams": [{"id": e["id"], "title": e["title"], "subject": e["subject"], "score_mode": mode.get(e["id"], "raw")} for e in exams],
         "students": students_out,
         "class_summary": class_summary,
     }

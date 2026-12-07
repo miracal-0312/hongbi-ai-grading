@@ -11,7 +11,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .. import auth, campus, candidates, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
+from .. import assigned, auth, campus, candidates, db, people, pipeline, snapshot, stats, subjects, sysconf, worker
 from ..vision import sheet as SH
 from .common import body, class_students, csv_cell, import_students, me, ok, pint, save_uploads, store_pages
 
@@ -353,10 +353,12 @@ async def exams_create(request: Request):
     group_id = int(b["group_id"]) if b.get("group_id") else None
     if group_id:
         _check_group(u["school_id"], group_id, cids)
+    subj = _subject_fields(u["school_id"], b.get("subject") or "数学")
+    mode = assigned.mode_fields({"school_id": u["school_id"], **subj}, b)      # v1.1 T7：原始分 / 赋分
     eid = db.insert("exams", school_id=u["school_id"], owner_id=u["id"], class_ids=cids,
                     term_id=term_id, group_id=group_id, blind_review=1 if b.get("blind_review") else 0,
                     title=str(b.get("title") or "").strip() or "未命名考试", kind=kind,
-                    **_subject_fields(u["school_id"], b.get("subject") or "数学"),
+                    **subj, **mode,
                     rule=b.get("rule") if b.get("rule") in ("answer_first", "steps") else "answer_first", created_at=db.now())
     if kind == "A":
         await run_in_threadpool(pipeline.setup_sheet, eid, b.get("layout") or {})
@@ -373,6 +375,12 @@ async def exam_get(request: Request):
     out["can_grade"] = out["can_edit"] or out["is_grader"]
     # 只因盲评协批身份进入的老师：只能用“按题复核”，答卷列表和成绩分析不开放
     out["blind_grader_only"] = bool(out["is_grader"] and not out["can_edit"] and auth.exam_visible_class_ids(u, e) == [])
+    out["score_mode"] = e.get("score_mode") or "raw"
+    out["score_rule_id"], out["score_rule_version"], out["assigned_at"] = e.get("score_rule_id"), e.get("score_rule_version"), e.get("assigned_at") or 0
+    if out["score_mode"] == "assigned":
+        r = db.one("SELECT name, version FROM score_rules WHERE id=?", e["score_rule_id"])
+        out["score_rule_name"] = r["name"] if r else ""
+        out["score_rule_outdated"] = bool(r and r["version"] != e.get("score_rule_version"))
     return ok(out)
 
 
@@ -401,6 +409,11 @@ async def exam_patch(request: Request):
         cids = [int(c) for c in b["class_ids"] if int(c) in mine]
         if cids:
             fields["class_ids"] = cids
+    if "score_mode" in b or "score_rule_id" in b or "subject" in b:
+        mf = assigned.mode_fields({**e, **fields}, {"score_mode": b.get("score_mode", e.get("score_mode") or "raw"), **{k: b[k] for k in ("score_rule_id", "refresh_rule_version") if k in b}})
+        if mf.get("score_mode") != (e.get("score_mode") or "raw") or mf.get("score_rule_version"):
+            sysconf.audit(request, "exam_score_mode", e["title"], assigned.SCORE_MODES[mf["score_mode"]] + (f"（规则版本 {mf['score_rule_version']}）" if mf.get("score_rule_version") else ""))
+        fields.update(mf)
     eff_group = fields.get("group_id", e.get("group_id"))
     if eff_group and ("group_id" in fields or "class_ids" in fields):
         _check_group(u["school_id"], eff_group, fields.get("class_ids", e.get("class_ids") or []))
@@ -645,9 +658,12 @@ async def submissions_list(request: Request):
     for r in rows:
         if r["student_id"]:
             counts[r["student_id"]] = counts.get(r["student_id"], 0) + 1
+    asg = assigned.ensure(e)          # v1.1 T7：赋分考试附上赋分（只对已发布答卷计算）
     for r in rows:
         r["dup"] = counts.get(r["student_id"], 0) > 1
         r["dup_old"] = r["dup"] and latest[r["student_id"]] != r["id"]      # 重复答卷中较早的一份（统计不计入）
+        a = asg.get(r["student_id"]) if r["student_id"] and r["published"] and not r["dup_old"] else None
+        r["assigned"], r["assigned_level"] = (a["assigned"], a["level"]) if a else (None, "")
     return ok(rows)
 
 
@@ -904,7 +920,7 @@ async def exam_csv(request: Request):
     e = auth.check_exam(u, pint(request))
     allowed = auth.exam_visible_class_ids(u, e)
     qs = db.q("SELECT qno, score FROM questions WHERE exam_id=? ORDER BY sort", e["id"])
-    subs = db.q("""SELECT s.id, s.total, s.max_total, st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name FROM submissions s
+    subs = db.q("""SELECT s.id, s.total, s.max_total, s.student_id, s.published, st.name, st.student_no, COALESCE(s.class_id_snapshot, st.class_id) AS class_id, c.name AS class_name FROM submissions s
                    LEFT JOIN students st ON st.id=s.student_id LEFT JOIN classes c ON c.id=COALESCE(s.class_id_snapshot, st.class_id)
                    WHERE s.exam_id=? AND s.status='done' ORDER BY st.student_no""", e["id"])
     if allowed is not None:
@@ -912,10 +928,15 @@ async def exam_csv(request: Request):
         subs = [s for s in subs if s["class_id"] in allow_set]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["学号", "姓名", "班级", "总分", "满分"] + [csv_cell(f"第{q['qno']}题({q['score']:g})") for q in qs])
+    asg = assigned.ensure(e)
+    extra_h = ["赋分", "赋分等级"] if (e.get("score_mode") or "raw") == "assigned" else []
+    w.writerow(["学号", "姓名", "班级", "原始分" if extra_h else "总分", "满分", *extra_h] + [csv_cell(f"第{q['qno']}题({q['score']:g})") for q in qs])
     for s in subs:
         sc = {i["qno"]: i["score"] for i in db.q("SELECT qno, score FROM items WHERE submission_id=?", s["id"])}
-        w.writerow([csv_cell(s["student_no"] or ""), csv_cell(s["name"] or "未识别"), csv_cell(s["class_name"] or ""), s["total"], s["max_total"]] + [sc.get(q["qno"], "") for q in qs])
+        a = asg.get(s["student_id"]) if s["published"] else None
+        extra = ([a["assigned"], a["level"]] if a else ["", ""]) if extra_h else []
+        w.writerow([csv_cell(s["student_no"] or ""), csv_cell(s["name"] or "未识别"), csv_cell(s["class_name"] or ""), s["total"], s["max_total"], *extra]
+                   + [sc.get(q["qno"], "") for q in qs])
     return Response("﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="scores_{e["id"]}.csv"'})
 

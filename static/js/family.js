@@ -4,8 +4,11 @@ function scoreBadge(e, pol) {
   const mode = pol?.score_display || 'exact';
   const g = e.grade_level || '';
   if (mode === 'grade' && g) return `<b style="color:var(--red)">${esc(g)} 等</b>`;
-  if (mode === 'both' && g) return `<b>${fmt(e.total)}</b> / ${fmt(e.max_total)} <span class="pill">${esc(g)}等</span>`;
-  return `<b>${fmt(e.total)}</b> / ${fmt(e.max_total)}`;
+  // v1.1 T7：赋分考试同时显示原始分和赋分（只显示等级的策略下，后台不下发赋分分数）
+  const asg = e.assigned != null ? ` <span class="small" title="赋分：在全体参考学生中按等级比例换算">赋分 <b>${fmt(e.assigned)}</b>${e.assigned_level ? ' · ' + esc(e.assigned_level) : ''}</span>` : '';
+  const raw = e.assigned != null ? '原始分 ' : '';
+  if (mode === 'both' && g) return `${raw}<b>${fmt(e.total)}</b> / ${fmt(e.max_total)} <span class="pill">${esc(g)}等</span>${asg}`;
+  return `${raw}<b>${fmt(e.total)}</b> / ${fmt(e.max_total)}${asg}`;
 }
 function rankText(rk) {
   if (!rk || rk.hidden) return '';

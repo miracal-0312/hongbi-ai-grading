@@ -549,6 +549,8 @@ def conn() -> sqlite3.Connection:
             snapshot.migrate(_conn)
             from . import candidates   # v1.1 T6：考号名单
             candidates.migrate(_conn)
+            from . import assigned     # v1.1 T7：原始分与赋分
+            assigned.migrate(_conn)
         return _conn
 
 

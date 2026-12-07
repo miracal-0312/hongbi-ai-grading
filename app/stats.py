@@ -114,7 +114,7 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
         args.append(term_id)
     raw_subs = db.q(f"""SELECT s.id, s.exam_id, s.total, s.max_total, s.published, s.student_read_at,
                         s.parent_ack_at, s.parent_ack_by, s.parent_ack_note, s.created_at, s.class_id_snapshot,
-                        e.title, e.subject, e.owner_id, e.term_id, e.group_id FROM submissions s
+                        e.title, e.subject, e.owner_id, e.term_id, e.group_id, e.score_mode, e.score_rule_id, e.score_rule_version FROM submissions s
                         JOIN exams e ON e.id = s.exam_id WHERE {' AND '.join(conds)} ORDER BY s.id""", *args)
     # 同一场考试若有重复答卷，只取最新一份
     latest_by_exam: dict[int, int] = {}
@@ -160,14 +160,22 @@ def student_profile(student_id: int, published_only: bool = False, subjects: set
         sub_weak_kps[s["id"]] = [k for k, _ in sorted(sub_kp_loss.items(), key=lambda x: -x[1])[:3]]
 
     knowledge = sorted(({"name": k, "rate": round(v[0] / v[1], 3) if v[1] else 0, "wrong": v[2]} for k, v in kn.items()), key=lambda r: r["rate"])
+    from . import assigned as _asg
     exams_out = []
+    asg_cache: dict[int, dict] = {}
     for s in subs:
+        if s.get("score_mode") == "assigned" and s["exam_id"] not in asg_cache:
+            asg_cache[s["exam_id"]] = _asg.ensure({"id": s["exam_id"], "score_mode": s["score_mode"], "score_rule_id": s["score_rule_id"],
+                                                    "score_rule_version": s["score_rule_version"]})
+        a = asg_cache.get(s["exam_id"], {}).get(student_id) if s.get("published") else None
         cavg, crank = _class_avg_and_rank(s["exam_id"], s.get("class_id_snapshot") or st.get("class_id"), s["total"], published_only=published_only)
         exams_out.append({
             "submission_id": s["id"], "exam_id": s["exam_id"], "title": s["title"], "subject": s["subject"] or "",
             "term_id": s.get("term_id"), "group_id": s.get("group_id"),
             "total": s["total"], "max_total": s["max_total"], "published": s["published"], "created_at": s["created_at"],
             "class_avg": cavg, "rank": crank,
+            "score_mode": s.get("score_mode") or "raw",       # v1.1 T7：赋分考试同时给出原始分和赋分
+            "assigned": a["assigned"] if a else None, "assigned_level": a["level"] if a else "",
             "student_read_at": s.get("student_read_at") or 0,
             "unread": bool(s.get("published")) and not (s.get("student_read_at") or 0),
             "parent_ack_at": s.get("parent_ack_at") or 0,

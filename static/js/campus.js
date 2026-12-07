@@ -68,6 +68,41 @@ async function renderPolicyCard(box) {
   });
 }
 
+/* 赋分规则（v1.1 T7）：只在开设高中的学校出现；修改后生成新版本，已选用旧版本的考试不受影响 */
+async function renderScoreRules(box) {
+  const d = await api('/api/score-rules');
+  const ed = d.can_edit;
+  box.innerHTML = `<div class="card"><div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">赋分规则</h3>${ed ? '<button class="btn alt sm" id="newrule">＋ 新建规则</button>' : ''}</div>
+    <p class="small muted" style="margin:0 0 10px">再选科目的考试可以选择“赋分”：按原始分从高到低、按各等级人数比例划分等级，等级内按等比例换算到赋分区间，四舍五入取整。修改规则会生成新版本，已经选用旧版本的考试结果不变，出卷老师可以自行改用新版本。</p>
+    ${d.rules.map(r => `<div style="border-top:1px solid var(--line);padding:10px 0"><div class="row"><b>${esc(r.name)}</b><span class="pill">第 ${r.version} 版</span><span class="small muted">${r.exams} 场考试使用</span>
+      ${ed ? `<span style="margin-left:auto"><button class="btn ghost sm" data-redit="${r.id}">修改</button> <button class="btn ghost sm" data-rarch="${r.id}">停用</button></span>` : ''}</div>
+      <table class="small" style="margin-top:6px"><tr><th>等级</th>${r.rule.levels.map(l => `<td>${esc(l.name)}</td>`).join('')}</tr>
+        <tr><th>人数比例</th>${r.rule.levels.map(l => `<td>${Math.round(l.ratio * 1000) / 10}%</td>`).join('')}</tr>
+        <tr><th>赋分区间</th>${r.rule.levels.map(l => `<td>${fmt(l.high)}～${fmt(l.low)}</td>`).join('')}</tr></table></div>`).join('')}</div>`;
+  if (!ed) return;
+  const form = (r = { name: '', rule: { levels: [{ name: 'A', ratio: .15, high: 100, low: 86 }, { name: 'B', ratio: .35, high: 85, low: 71 }, { name: 'C', ratio: .35, high: 70, low: 56 }, { name: 'D', ratio: .13, high: 55, low: 41 }, { name: 'E', ratio: .02, high: 40, low: 30 }] } }) =>
+    `<div><label class="f">规则名称</label><input type="text" name="name" maxlength="40" required value="${esc(r.name)}" placeholder="如 某省等级赋分 2026 版"></div>
+    <table class="small" id="lvtab"><tr><th>等级</th><th>人数比例（%）</th><th>赋分上限</th><th>赋分下限</th></tr>
+    ${r.rule.levels.map((l, i) => `<tr><td><input type="text" name="n${i}" value="${esc(l.name)}" maxlength="4" style="width:60px"></td><td><input type="number" step="0.1" name="r${i}" value="${Math.round(l.ratio * 1000) / 10}"></td>
+      <td><input type="number" step="1" name="h${i}" value="${l.high}"></td><td><input type="number" step="1" name="l${i}" value="${l.low}"></td></tr>`).join('')}</table>
+    <p class="small muted" style="margin:0">从高到低填写；各等级比例加起来为 100%，赋分区间不能重叠。不需要的等级把名称清空即可。</p>`;
+  const read = (v, n) => ({ levels: Array.from({ length: n }, (_, i) => ({ name: v['n' + i], ratio: +v['r' + i], high: +v['h' + i], low: +v['l' + i] })).filter(l => (l.name || '').trim()) });
+  $('#newrule', box).onclick = () => modal(`<h2>新建赋分规则</h2>${form()}`, async v => {
+    await api('/api/score-rules', { method: 'POST', json: { name: v.name, rule: read(v, 5) } }); toast('已新建'); renderScoreRules(box);
+  }, { wide: true });
+  box.onclick = guard(async ev => {
+    const r = d.rules.find(x => x.id === +(ev.target.dataset.redit || ev.target.dataset.rarch)); if (!r) return;
+    if (ev.target.dataset.rarch) {
+      if (!confirm(`停用“${r.name}”？已经选用它的考试不受影响，新考试不能再选。`)) return;
+      await api(`/api/score-rules/${r.id}`, { method: 'PATCH', json: { archive: true } }); toast('已停用'); return renderScoreRules(box);
+    }
+    modal(`<h2>修改赋分规则</h2>${form(r)}<p class="small" style="margin:0">修改等级或区间会生成第 ${r.version + 1} 版；正在使用第 ${r.version} 版的 ${r.exams} 场考试结果不变。</p>`, async v => {
+      const x = await api(`/api/score-rules/${r.id}`, { method: 'PATCH', json: { name: v.name, rule: read(v, r.rule.levels.length) } });
+      toast(x.version !== r.version ? `已保存为第 ${x.version} 版` : '已保存'); renderScoreRules(box);
+    }, { wide: true });
+  });
+}
+
 async function renderTermsAndPolicy() {
   const isP = CAN_MANAGE_SCHOOL();
   const [terms, pol, kps] = await Promise.all([
@@ -89,6 +124,7 @@ async function renderTermsAndPolicy() {
     </div>
 
     <div id="polbox" style="margin-bottom:14px"></div>
+    <div id="rulebox" style="margin-bottom:14px"></div>
 
     <div class="card">
       <div class="row" style="margin-bottom:8px"><h3 style="font-size:16px;margin-right:auto">本校标准知识点词库（${kps.length}）</h3><button class="btn alt sm" id="addkp">＋ 批量添加知识点</button></div>
@@ -108,6 +144,7 @@ async function renderTermsAndPolicy() {
       });
   }
   renderPolicyCard($('#polbox'));
+  if (ORG?.capabilities?.assigned_scores) renderScoreRules($('#rulebox'));
   $('#addkp').onclick = () => modal(`<h2>批量添加标准知识点</h2>
     <div class="grid2">
       <div><label class="f">学科</label>${subjectSelect('subject', '')}</div>
@@ -189,7 +226,7 @@ async function renderExamGroupDetail(id) {
       ${d.class_summary.map(c => `<tr><td><b>${esc(c.class_name)}</b></td><td class="n">${c.count}</td><td class="n"><b>${fmt(c.avg_total)}</b></td><td class="n">${fmt(c.max_total)}</td><td class="n">${fmt(c.min_total)}</td><td class="n">${pct(c.avg_rate)}</td><td class="n">${pct(c.pass_rate)}</td><td class="n">${pct(c.excellent_rate)}</td></tr>`).join('')}</table></div></div>` : ''}
     <div class="card"><h3 style="font-size:16px;margin-bottom:8px">学生全科总分成绩单</h3>
       ${d.students.length ? `<div class="tbl-wrap"><table><tr><th>${d.rank_scope === 'visible' ? '<span title="只在你有权查看的学生中排名">范围内排名</span>' : '总排'}</th><th>班排</th><th>学生</th><th>班级</th><th class="n">总分</th><th>等级</th><th>偏科诊断</th>
-        ${d.exams.map(e => `<th class="n">${esc(e.subject || e.title)}</th>`).join('')}</tr>
+        ${d.exams.map(e => `<th class="n">${esc(e.subject || e.title)}${e.score_mode === 'assigned' ? '<div class="small muted" style="font-weight:400">赋分 / 原始分</div>' : ''}</th>`).join('')}</tr>
         ${d.students.map(s => `<tr><td>${s.rank ?? '—'}</td><td>${s.class_rank ?? '—'}</td>
           <td><b><a href="#/student/${s.student_id}">${esc(s.name)}</a></b> <span class="small muted">${esc(s.student_no)}</span></td>
           <td class="small">${esc(s.class_name)}</td>
@@ -198,7 +235,8 @@ async function renderExamGroupDetail(id) {
           <td class="small">${s.weak_subjects?.length ? s.weak_subjects.map(w => `<span class="pill warn">${esc(w)}偏弱</span>`).join(' ') : '<span class="muted">均衡</span>'}</td>
           ${d.exams.map(e => {
             const sc = s.scores[String(e.id)];
-            return `<td class="n">${sc ? `<a href="#/sub/${sc.submission_id}">${fmt(sc.total)}</a>` : '<span class="muted">—</span>'}</td>`;
+            const raw = sc && sc.score_mode === 'assigned' ? ` <span class="small muted" title="原始分">${fmt(sc.raw_total)}</span>` : '';
+            return `<td class="n">${sc ? `<a href="#/sub/${sc.submission_id}">${fmt(sc.total)}</a>${sc.assigned_level ? `<span class="small">·${esc(sc.assigned_level)}</span>` : ''}${raw}` : '<span class="muted">—</span>'}</td>`;
           }).join('')}</tr>`).join('')}</table></div>`
       : '<div class="empty">还没有关联的已批改科目答卷。老师在新建/编辑考试时选择归属此统考批次即可自动汇总。</div>'}</div>`;
   const gc = $('#gcand');
