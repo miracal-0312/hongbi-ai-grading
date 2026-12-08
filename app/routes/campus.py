@@ -804,7 +804,7 @@ async def appeal_create(request: Request):
     graders = [r["user_id"] for r in db.q("SELECT user_id FROM exam_graders WHERE exam_id=?", e["id"])]
     campus.notify(
         [e["owner_id"], *graders], "appeal", f"收到判分复核申请：{e['title']} 第 {it['qno']} 题",
-        f"{u['name']} 提出复核：{reason[:120]}", f"#/appeals", e["school_id"],
+        f"{u['name']} 提出复核：{reason[:120]}", "#/appeals", e["school_id"],
     )
     return ok({"id": rid})
 

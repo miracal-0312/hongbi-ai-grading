@@ -102,8 +102,12 @@ def distribute(exam: dict, qno: str, grader_ids: list[int], by: int) -> dict:
     for i, sid in enumerate(rest):
         plan[graders[i % len(graders)]].append(sid)
     with db.tx():
-        db.run(f"DELETE FROM grading_assignments WHERE exam_id=? AND qno=? AND submission_id NOT IN ({','.join('?' * len(keep)) or 'NULL'})",
-               exam["id"], str(qno), *keep)
+        # 注意：keep 为空时不能写成 NOT IN (NULL)（结果为 NULL，一行都不删，重新分配会撞唯一约束）
+        if keep:
+            db.run(f"DELETE FROM grading_assignments WHERE exam_id=? AND qno=? AND submission_id NOT IN ({','.join('?' * len(keep))})",
+                   exam["id"], str(qno), *keep)
+        else:
+            db.run("DELETE FROM grading_assignments WHERE exam_id=? AND qno=?", exam["id"], str(qno))
         for g, sids in plan.items():
             for sid in sids:
                 db.insert("grading_assignments", exam_id=exam["id"], qno=str(qno), submission_id=sid, grader_id=g, assigned_at=db.now(), assigned_by=by)

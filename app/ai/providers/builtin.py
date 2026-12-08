@@ -17,7 +17,7 @@
 """
 from __future__ import annotations
 
-from .base import ChatResult, ModelConfig, Part, Provider, ProviderError, dig, register
+from .base import ChatResult, Part, Provider, ProviderError, dig, register
 
 
 def _texts(parts: list[Part]) -> str:

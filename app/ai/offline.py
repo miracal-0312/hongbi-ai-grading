@@ -88,6 +88,6 @@ def grade_offline(q: dict, ink_img: np.ndarray) -> dict:
         "recognized_lines": lines, "student_final_answer": final, "final_correct": ok, "steps": steps,
         "error_type": "无错误" if ok else "计算错误", "error_line": 0 if ok else len(lines),
         "error_location": "" if ok else "最终答案与标准答案不一致",
-        "feedback": "最终答案正确。" if ok else f"最终答案与标准答案不一致，请检查计算过程。",
+        "feedback": "最终答案正确。" if ok else "最终答案与标准答案不一致，请检查计算过程。",
         "confidence": "medium" if lines else "low",
     }

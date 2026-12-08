@@ -81,6 +81,8 @@ def _plan(exam_id: int) -> list[dict]:
     out = []
     for it in db.q(f"""SELECT i.*, s.published, s.student_id FROM items i JOIN submissions s ON s.id=i.submission_id
                        WHERE s.exam_id=? AND i.qno IN ({','.join('?' * len(qs))})""", exam_id, *qs):
+        if it.get("score_source") == "teacher":      # 老师手动改过的分数不被规则重算覆盖
+            continue
         q = {**qs[it["qno"]], "multi_rule_eff": effective(qs[it["qno"]], exam)}
         new, ok = score_choice(q, it.get("student_answer") or "")
         if it["score"] is None or abs(float(it["score"]) - new) > 1e-9:

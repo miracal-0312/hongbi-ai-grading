@@ -68,6 +68,12 @@ def test_rescore_unpublished_auto_published_on_confirm():
         r = multirule.rescore(e, include_published=True, on_change=lambda it, o, n: logs.append((it["qno"], o, n)))
         assert r["rescored"] == 1 and logs == [("1", 2.0, 3.0)] and tot(s_pub) == 7
         assert multirule.affected(e) == {"unpublished": 0, "published": 0}
+        # 老师手动改过的分数不被规则重算覆盖
+        it = db.one("SELECT id FROM items WHERE submission_id=? AND qno='1'", s_un)
+        db.update("items", "id=?", (it["id"],), score=6, score_source="teacher")
+        db.run("UPDATE exams SET multi_partial_rule='zero' WHERE id=?", e)
+        multirule.rescore(e, include_published=True)
+        assert db.one("SELECT score FROM items WHERE id=?", it["id"])["score"] == 6
         print("OK")
     """)
     r = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env={**os.environ, "DATA_DIR": data}, capture_output=True, text=True, timeout=60)

@@ -92,3 +92,32 @@ def test_split_reclaim_progress_and_problems(env):  # noqa: F811
         print(sorted({r["action"] for r in db.q("SELECT action FROM audit_logs WHERE action LIKE 'problem_%' OR action LIKE 'grading_%'")}))
     """)
     assert "problem_mark" in logs and "problem_resolve" in logs and "grading_assign" in logs and "grading_reclaim" in logs
+
+
+def test_redistribute_before_any_grading():
+    """还没有任何答卷打完分时重新分配：旧分配要全部清掉，不能撞唯一约束（2026-12-08 修复）。"""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    import textwrap
+    from tests.test_roles import ROOT
+    script = textwrap.dedent("""
+        from app import db, gradework, auth
+        db.conn()
+        sch = db.insert("schools", name="x", teacher_code="RD0001", created_at=0)
+        t1 = auth.create_user("teacher", "rd1", "Abc12345", "a", school_id=sch)
+        t2 = auth.create_user("teacher", "rd2", "Abc12345", "b", school_id=sch)
+        e = db.insert("exams", school_id=sch, owner_id=t1, title="e", kind="B", created_at=0)
+        db.insert("questions", exam_id=e, qno="5", qtype="solve", score=10, sort=1)
+        for n in range(4):
+            s = db.insert("submissions", exam_id=e, status="done", created_at=0)
+            db.insert("items", submission_id=s, qno="5", score=None, max_score=10, subjective=1, needs_review=1)
+        ex = db.one("SELECT * FROM exams WHERE id=?", e)
+        assert gradework.distribute(ex, "5", [t1, t2], t1) == {t1: 2, t2: 2}
+        assert gradework.distribute(ex, "5", [t2], t1) == {t2: 4}
+        assert db.one("SELECT COUNT(*) AS n FROM grading_assignments WHERE exam_id=?", e)["n"] == 4
+        print("OK")
+    """)
+    r = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env={**os.environ, "DATA_DIR": tempfile.mkdtemp()}, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "OK" in r.stdout, r.stderr[-2000:]
