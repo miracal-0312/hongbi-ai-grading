@@ -321,7 +321,7 @@ function schoolNavItems() {
     return [['school', '年级概览'], ['classes', '本年级班级'], ['students', '本年级学生'], ['groups', '统考联考'], ['exams', '年级考试'], ['grading', '阅卷安排']];
   }
   if (ME?.admin_level === 'subject_lead') {
-    return [['school', '学科概览'], ['groups', '统考联考'], ['exams', '学科考试']];
+    return [['school', '学科概览'], ['groups', '统考联考'], ['exams', '学科考试'], ['grading', '阅卷安排']];
   }
   return NAV.admin;
 }

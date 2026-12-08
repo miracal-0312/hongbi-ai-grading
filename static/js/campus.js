@@ -486,8 +486,10 @@ window.tabProgress = async function tabProgress(e) {
       <div class="tbl-wrap"><table><tr><th>题号</th><th style="width:34%">进度</th><th class="n">待打分</th><th class="n">问题卷</th><th>阅卷老师</th>${d.can_assign ? '<th></th>' : ''}</tr>
       ${d.questions.map(q => `<tr><td><b>第 ${esc(q.qno)} 题</b> <span class="small muted">${QTYPE[q.qtype] || ''}</span></td><td>${bar(q.done, q.total)}</td>
         <td class="n">${q.ungraded || ''}</td><td class="n">${q.problems ? `<span class="pill red">${q.problems}</span>` : ''}</td>
-        <td class="small">${(byQ[q.qno] || []).map(g => `<div class="row" style="gap:6px;flex-wrap:nowrap"><span style="min-width:64px">${esc(g.name)}</span>${bar(g.done, g.total)}${d.can_assign && g.done < g.total ? `<button class="btn ghost sm" data-reclaim="${g.grader_id}" data-q="${esc(q.qno)}">收回未完成</button>` : ''}</div>`).join('') || '<span class="muted">未按份数分配</span>'}</td>
-        ${d.can_assign ? `<td class="n" style="white-space:nowrap"><button class="btn ghost sm" data-assign="${esc(q.qno)}">按份数分配</button>${q.split ? `<button class="btn ghost sm" data-unassign="${esc(q.qno)}">取消</button>` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6" class="muted">还没有批改完成的答卷</td></tr>`}</table></div></div>
+        <td class="small">${(byQ[q.qno] || []).map(g => `<div class="row" style="gap:6px;flex-wrap:nowrap"><span style="min-width:64px">${esc(g.name)}</span>${bar(g.done, g.total)}${d.can_reassign && g.done < g.total ? `<button class="btn ghost sm" data-reclaim=""${g.grader_id}" data-q="${esc(q.qno)}">收回未完成</button>` : ''}</div>`).join('') || '<span class="muted">未按份数分配</span>'}</td>
+        ${d.can_assign ? `<td class="n" style="white-space:nowrap">${!q.split ? `<button class="btn ghost sm" data-assign="${esc(q.qno)}">按份数分配</button>`
+          : q.unassigned ? `<button class="btn ghost sm" data-assign="${esc(q.qno)}" title="只分配还没分配过的答卷（例如补传的）">分配新增答卷（${q.unassigned} 份）</button>` : `<span class="pill" title="每份试卷只能分配一次；需要调整时请学科组长重新分配">已分配 · 锁定</span>`}
+          ${q.split && d.can_reassign ? `<button class="btn ghost sm" data-assign="${esc(q.qno)}" data-re="1">重新分配</button><button class="btn ghost sm" data-unassign="${esc(q.qno)}">取消分配</button>` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6" class="muted">还没有批改完成的答卷</td></tr>`}</table></div></div>
     <div class="card"><h3 style="font-size:16px;margin-bottom:8px">问题卷 <span class="small muted" style="font-weight:400">${pr.can_handle ? '有未处理的问题卷时，这份答卷不能发布' : '你标记的问题卷'}</span></h3>
       ${pr.problems.length ? `<div class="tbl-wrap"><table class="small"><tr><th>学生</th><th>题号</th><th>原因</th><th>标记人</th><th>状态</th><th></th></tr>
       ${pr.problems.map(x => `<tr><td>${esc(x.student_name || '未识别')}</td><td>第 ${esc(x.qno)} 题</td><td>${esc(x.reason_label)}${x.note ? `<div class="muted">${esc(x.note)}</div>` : ''}</td><td>${esc(x.marked_name || '')}<div class="muted">${fmtDate(x.marked_at)}</div></td>
@@ -501,9 +503,11 @@ window.tabProgress = async function tabProgress(e) {
     if (t.dataset.unassign) { if (!confirm(`取消第 ${t.dataset.unassign} 题的按份数分配？已打的分数不受影响。`)) return; await api(`/api/exams/${e.id}/assignments?qno=${encodeURIComponent(t.dataset.unassign)}`, { method: 'DELETE' }); toast('已取消'); return tabProgress(e); }
     const opts = sel => d.teachers.map(x => `<label class="pill" style="padding:6px 12px;cursor:pointer"><input type="checkbox" name="t${x.id}" ${sel(x.id) ? 'checked' : ''}> ${esc(x.name)}${x.id === EXAM.owner_id ? '（我）' : ''}</label>`).join(' ');
     if (t.dataset.assign) {
-      const q = t.dataset.assign, cur = new Set((byQ[q] || []).map(g => g.grader_id));
-      return modal(`<h2>第 ${esc(q)} 题：按份数平均分配</h2><div class="small muted">选几位老师，这道题的答卷平均分给他们，每份固定给一位老师，并通知他们。已打分的答卷保持原归属。</div><div class="row" style="gap:6px">${opts(id => cur.has(id))}</div>`,
-        async v => { const ids = d.teachers.filter(x => v['t' + x.id]).map(x => x.id); const r = await api(`/api/exams/${e.id}/assignments`, { method: 'POST', json: { qno: q, grader_ids: ids } });
+      const q = t.dataset.assign, re = !!t.dataset.re, cur = new Set((byQ[q] || []).map(g => g.grader_id));
+      return modal(`<h2>第 ${esc(q)} 题：${re ? '学科组长重新分配' : '按份数平均分配'}</h2><div class="small muted">${re
+          ? '重新把这道题的答卷平均分给选中的老师；已打分的答卷保持原归属。操作会记入日志并通知老师。'
+          : '选几位老师，把还没分配过的答卷平均分给他们，每份固定给一位老师，并通知他们。<b>每份试卷只能分配一次</b>，分配后只有学科组长可以调整。'}</div><div class="row" style="gap:6px">${opts(id => re && cur.has(id))}</div>`,
+        async v => { const ids = d.teachers.filter(x => v['t' + x.id]).map(x => x.id); const r = await api(`/api/exams/${e.id}/assignments`, { method: 'POST', json: { qno: q, grader_ids: ids, reassign: re } });
           toast('已分配：' + Object.entries(r.assigned).map(([g, n]) => `${d.teachers.find(x => x.id === +g)?.name || g} ${n} 份`).join('，')); tabProgress(e); });
     }
     if (t.dataset.reclaim) {
@@ -518,7 +522,7 @@ window.tabProgress = async function tabProgress(e) {
 async function openGradersModal(e, qs) {
   const g = await api(`/api/exams/${e.id}/graders`);
   const list = (g.graders || []).map(x => ({ user_id: x.user_id, scope_type: x.scope_type, scope_values: (x.scope_values || []).join(',') }));
-  const m = modal(`<h2>协同阅卷与匿名盲评设置</h2>
+  const m = modal(`<h2>协同阅卷与匿名盲评设置</h2>${g.can_reassign ? '' : '<p class="small" style="margin:0;color:var(--warn)">每份试卷只能分配一次：已保存的分配不能修改或删除，只能为还没分配的题目、班级追加老师；需要调整时请学科组长操作。</p>'}
     <label class="small"><input type="checkbox" name="blind_review" ${g.blind_review ? 'checked' : ''}> 开启匿名盲评（按题复核时隐藏学生姓名与学号，减少打分时受学生身份影响；不是保密措施，同年级老师在其他页面仍能看到学生）</label>
     <p class="small muted" style="margin:0">可分配本校同科教师按题号或全卷协助复核；题号用英文逗号分隔（如 <code>8,9</code>）。</p>
     <div id="grows" style="display:flex;flex-direction:column;gap:8px"></div>

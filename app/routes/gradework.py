@@ -32,7 +32,7 @@ async def progress(request: Request):
         raise PermissionError("没有权限查看这场考试的阅卷进度")
     data = gradework.progress(e, None if whole else u["id"])
     can_assign = auth.can_assign_grading(u, e)
-    data.update(scope="all" if whole else "mine", can_assign=can_assign)
+    data.update(scope="all" if whole else "mine", can_assign=can_assign, can_reassign=auth.is_subject_lead_for(u, e))
     if can_assign:
         data["teachers"] = db.q("""SELECT id, name FROM users WHERE school_id=? AND status='active' AND (role='teacher' OR can_teach=1)
                                   ORDER BY id=? DESC, name""", e["school_id"], e["owner_id"])
@@ -41,42 +41,52 @@ async def progress(request: Request):
 
 @auth.require("teacher", "admin")
 async def assign(request: Request):
-    """按份数平均分配一道题：{qno, grader_ids}；已打分的答卷保持原归属。"""
+    """按份数平均分配一道题：{qno, grader_ids, reassign}。
+
+    每份答卷只能分配一次：普通分配只分配还没分配过的答卷；reassign=true 是学科组长重新分配（已打分的保持原归属）。
+    """
     u = me(request)
-    e = auth.check_assign(u, pint(request))
     b = await body(request)
+    reassign = bool(b.get("reassign"))
+    e = auth.check_reassign(u, pint(request)) if reassign else auth.check_assign(u, pint(request))
     qno = str(b.get("qno") or "").strip()
     if not db.one("SELECT qno FROM questions WHERE exam_id=? AND qno=?", e["id"], qno):
         raise ValueError("题号不存在")
-    res = gradework.distribute(e, qno, b.get("grader_ids") or [], u["id"])
+    res = gradework.distribute(e, qno, b.get("grader_ids") or [], u["id"], reassign=reassign)
     names = {r["id"]: r["name"] for r in db.q("SELECT id, name FROM users WHERE school_id=?", e["school_id"])}
-    sysconf.audit(request, "grading_assign", f"{e['title']} 第{qno}题", "；".join(f"{names.get(g, g)} {n} 份" for g, n in res.items()))
+    sysconf.audit(request, "grading_reassign" if reassign else "grading_assign", f"{e['title']} 第{qno}题",
+                  ("学科组长重新分配：" if reassign else "") + "；".join(f"{names.get(g, g)} {n} 份" for g, n in res.items()))
     for g, n in res.items():
-        if g != u["id"]:
-            campus.notify(g, "grading_task", f"阅卷任务：{e['title']} 第 {qno} 题", f"分给你 {n} 份答卷，请在“按题复核”里打分。",
+        if g != u["id"] and n:
+            campus.notify(g, "grading_task", f"阅卷任务：{e['title']} 第 {qno} 题", f"分给你 {n} 份答卷，请在“阅卷任务”里打分。",
                           f"#/exam/{e['id']}/qgrade", e["school_id"])
-    return ok({"assigned": {str(k): v for k, v in res.items()}})
+    return ok({"assigned": {str(k): v for k, v in res.items()}, "reassign": reassign})
 
 
-@auth.require("teacher")
+@auth.require("teacher", "admin")
 async def reclaim(request: Request):
-    """收回某位老师没完成的部分，平均分给其他老师：{qno, from_id, to_ids}。"""
+    """学科组长收回某位老师没完成的部分，平均分给其他老师：{qno, from_id, to_ids}。"""
     u = me(request)
-    e = auth.check_assign(u, pint(request))
+    e = auth.check_reassign(u, pint(request))
     b = await body(request)
     qno = str(b.get("qno") or "").strip()
     res = gradework.reclaim(e, qno, int(b.get("from_id") or 0), b.get("to_ids") or [], u["id"])
-    sysconf.audit(request, "grading_reclaim", f"{e['title']} 第{qno}题", f"收回 {res['moved']} 份未完成的答卷，已打分的 {res['kept']} 份保留")
+    sysconf.audit(request, "grading_reclaim", f"{e['title']} 第{qno}题", f"学科组长收回 {res['moved']} 份未完成的答卷，已打分的 {res['kept']} 份保留")
+    for g, n in (res.get("to") or {}).items():
+        if n and int(g) != u["id"]:
+            campus.notify(int(g), "grading_task", f"阅卷任务：{e['title']} 第 {qno} 题", f"学科组长改派给你 {n} 份答卷。",
+                          f"#/exam/{e['id']}/qgrade", e["school_id"])
     return ok(res)
 
 
-@auth.require("teacher")
+@auth.require("teacher", "admin")
 async def unassign(request: Request):
+    """学科组长取消一道题的按份数分配（已打的分数不受影响）。"""
     u = me(request)
-    e = auth.check_assign(u, pint(request))
+    e = auth.check_reassign(u, pint(request))
     qno = request.query_params.get("qno") or ""
     n = gradework.clear(e["id"], qno)
-    sysconf.audit(request, "grading_assign", f"{e['title']} 第{qno}题", f"取消按份数分配（{n} 份）")
+    sysconf.audit(request, "grading_reassign", f"{e['title']} 第{qno}题", f"学科组长取消按份数分配（{n} 份）")
     return ok({"cleared": n})
 
 
@@ -200,7 +210,7 @@ async def my_tasks(request: Request):
                      "can_assign": auth.can_assign_grading(u, e)})
     manage = []
     cap = auth.staff_capabilities(u)
-    if cap["is_principal"] or cap["manage_divisions"] or auth.grade_head_class_ids(u):
+    if cap["is_principal"] or cap["manage_divisions"] or cap["subject_lead_scopes"] or auth.grade_head_class_ids(u):
         own = {e["id"] for e in exams}
         for e in db.q("SELECT * FROM exams WHERE school_id=? ORDER BY created_at DESC LIMIT 200", u["school_id"]):
             if e["id"] in own or not auth.can_assign_grading(u, e):

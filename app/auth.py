@@ -578,6 +578,27 @@ def check_exam_for_grading(u: dict, exam_id: int) -> dict:
     return check_exam(u, exam_id)
 
 
+def is_subject_lead_for(u: dict, e: dict) -> bool:
+    """这场考试学科、班级范围内的学科组长（备课组长）：只有他们可以重新分配已分配的阅卷任务（2026-12-08 规则）。"""
+    if not u or not e or u.get("acting_super") or u.get("school_id") != e.get("school_id"):
+        return False
+    subj = (e.get("subject") or "").strip()
+    cids = {int(c) for c in (e.get("class_ids") or []) if c}
+    if not subj or not cids:
+        return False
+    return cids <= set(subject_lead_class_ids(u, subj))
+
+
+def check_reassign(u: dict, exam_id: int) -> dict:
+    e = db.one("SELECT * FROM exams WHERE id=?", exam_id)
+    if not e:
+        raise LookupError("考试不存在")
+    _tag_exam(e)
+    if not is_subject_lead_for(u, e):
+        raise PermissionError("答卷已经分配过，只有本学科的学科组长可以重新分配")
+    return e
+
+
 def can_assign_grading(u: dict, e: dict) -> bool:
     """能否安排这场考试的阅卷任务：出卷人；校长；负责该学部的学部负责人；考试班级都在本年级的年级主任。"""
     if not u or not e or u.get("acting_super") or u.get("school_id") != e.get("school_id"):
@@ -586,6 +607,8 @@ def can_assign_grading(u: dict, e: dict) -> bool:
         return True
     if u.get("role") not in ("teacher", "admin"):
         return False
+    if is_subject_lead_for(u, e):
+        return True
     allowed = admin_manage_class_ids(u)
     if allowed is None:
         return True

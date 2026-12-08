@@ -10,11 +10,13 @@ def test_split_reclaim_progress_and_problems(env):  # noqa: F811
     A = _school(base, S, "T19-协作", ["junior"], "63")
     cid = call(base, "POST", "/api/school/classes", {"name": "初二1班", "grade_no": 8}, A)[1]["id"]
     tok = {}
-    for lg, nm in (("t19_o", "出卷老师"), ("t19_a", "甲老师"), ("t19_b", "乙老师"), ("t19_c", "丙老师")):
+    for lg, nm in (("t19_o", "出卷老师"), ("t19_a", "甲老师"), ("t19_b", "乙老师"), ("t19_c", "丙老师"), ("t19_l", "数学组长")):
         s, d = call(base, "POST", "/api/school/teachers", {"login": lg, "password": "Abc12345", "name": nm, "classes": [{"class_id": cid, "subject": "数学"}] if lg == "t19_o" else []}, A)
         assert s == 200, d
         tok[lg] = call(base, "POST", "/api/auth/login", {"login": lg, "password": "Abc12345"})[1]["token"]
-    O, TA, TB, TC = tok["t19_o"], tok["t19_a"], tok["t19_b"], tok["t19_c"]
+    O, TA, TB, TC, TL = tok["t19_o"], tok["t19_a"], tok["t19_b"], tok["t19_c"], tok["t19_l"]
+    lid = [t["id"] for t in call(base, "GET", "/api/school/teachers", None, A)[1] if t["login"] == "t19_l"][0]
+    assert call(base, "PUT", f"/api/school/staff/{lid}/roles", {"roles": [{"role_type": "subject_lead", "grade": "初二", "subject": "数学"}]}, A)[0] == 200
     eid = call(base, "POST", "/api/exams", {"title": "期中数学", "subject": "数学", "kind": "B", "class_ids": [cid]}, O)[1]["id"]
     out = _run(data, f"""
         from app import db, pipeline
@@ -58,8 +60,18 @@ def test_split_reclaim_progress_and_problems(env):  # noqa: F811
     assert call(base, "GET", f"/api/exams/{eid}/progress", None, TA)[1]["scope"] == "mine"
     assert call(base, "GET", f"/api/exams/{eid}/progress", None, A)[1]["scope"] == "all"       # 校长只读看整场
     assert call(base, "POST", f"/api/exams/{eid}/assignments", {"qno": "5", "grader_ids": [ids["t19_a"]]}, TA)[0] == 403
-    # 收回甲没完成的 1 份，给乙；甲已打的 2 份保留
-    r = call(base, "POST", f"/api/exams/{eid}/assignments/reclaim", {"qno": "5", "from_id": ids["t19_a"], "to_ids": [ids["t19_b"]]}, O)[1]
+    # 每份试卷只分配一次：出卷人、校长都不能再分配、收回、取消；只有学科组长可以
+    for tk in (O, A):
+        st_, d_ = call(base, "POST", f"/api/exams/{eid}/assignments", {"qno": "5", "grader_ids": [ids["t19_a"]]}, tk)
+        assert st_ == 403 and "学科组长" in d_["detail"]
+        assert call(base, "POST", f"/api/exams/{eid}/assignments", {"qno": "5", "grader_ids": [ids["t19_a"]], "reassign": True}, tk)[0] == 403
+        assert call(base, "POST", f"/api/exams/{eid}/assignments/reclaim", {"qno": "5", "from_id": ids["t19_a"], "to_ids": [ids["t19_b"]]}, tk)[0] == 403
+        assert call(base, "DELETE", f"/api/exams/{eid}/assignments?qno=5", None, tk)[0] == 403
+    pl = call(base, "GET", f"/api/exams/{eid}/progress", None, TL)[1]
+    assert pl["can_reassign"] and not call(base, "GET", f"/api/exams/{eid}/progress", None, O)[1]["can_reassign"]
+    assert next(q for q in pl["questions"] if q["qno"] == "5")["unassigned"] == 0
+    # 学科组长收回甲没完成的 1 份，给乙；甲已打的 2 份保留
+    r = call(base, "POST", f"/api/exams/{eid}/assignments/reclaim", {"qno": "5", "from_id": ids["t19_a"], "to_ids": [ids["t19_b"]]}, TL)[1]
     assert r == {"moved": 1, "kept": 2, "to": {str(ids["t19_b"]): 1}} or (r["moved"], r["kept"]) == (1, 2)
     assert len(call(base, "GET", f"/api/exams/{eid}/by-question?qno=5", None, TA)[1]["items"]) == 2
     assert len(call(base, "GET", f"/api/exams/{eid}/by-question?qno=5", None, TB)[1]["items"]) == 4
@@ -95,7 +107,7 @@ def test_split_reclaim_progress_and_problems(env):  # noqa: F811
 
 
 def test_redistribute_before_any_grading():
-    """还没有任何答卷打完分时重新分配：旧分配要全部清掉，不能撞唯一约束（2026-12-08 修复）。"""
+    """每份答卷只分配一次；补传的可以追加分配；学科组长重新分配时旧分配要全部清掉，不能撞唯一约束（2026-12-08）。"""
     import os
     import subprocess
     import sys
@@ -115,8 +127,17 @@ def test_redistribute_before_any_grading():
             db.insert("items", submission_id=s, qno="5", score=None, max_score=10, subjective=1, needs_review=1)
         ex = db.one("SELECT * FROM exams WHERE id=?", e)
         assert gradework.distribute(ex, "5", [t1, t2], t1) == {t1: 2, t2: 2}
-        assert gradework.distribute(ex, "5", [t2], t1) == {t2: 4}
-        assert db.one("SELECT COUNT(*) AS n FROM grading_assignments WHERE exam_id=?", e)["n"] == 4
+        try:
+            gradework.distribute(ex, "5", [t2], t1); raise SystemExit("已分配的答卷应锁定")
+        except PermissionError:
+            pass
+        # 补传的答卷可以继续分配；已分配的不动
+        s = db.insert("submissions", exam_id=e, status="done", created_at=0)
+        db.insert("items", submission_id=s, qno="5", score=None, max_score=10, subjective=1, needs_review=1)
+        assert gradework.distribute(ex, "5", [t2], t1) == {t2: 1}
+        # 学科组长重新分配：全部重新平均，不撞唯一约束
+        assert gradework.distribute(ex, "5", [t2], t1, reassign=True) == {t2: 5}
+        assert db.one("SELECT COUNT(*) AS n FROM grading_assignments WHERE exam_id=?", e)["n"] == 5
         print("OK")
     """)
     r = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env={**os.environ, "DATA_DIR": tempfile.mkdtemp()}, capture_output=True, text=True, timeout=60)

@@ -286,9 +286,10 @@ def test_v105_group_summary_blind_review_and_grade_audit(srv, env_world):
     FAR = call(srv, "POST", "/api/auth/login", {"login": "v105_far", "password": "123456"})[1]["token"]
     assert call(srv, "PUT", f"/api/exams/{e0}/graders", {"blind_review": True,
                 "graders": [{"user_id": t2_id, "scope_type": "questions", "scope_values": ["1"]},
-                            {"user_id": far_id, "scope_type": "questions", "scope_values": ["1"]}]}, T)[0] == 200
-    for tok in (T2, FAR):
-        bq = call(srv, "GET", f"/api/exams/{e0}/by-question?qno=1", None, tok)[1]
+                            {"user_id": far_id, "scope_type": "questions", "scope_values": ["2"]}]}, T)[0] == 200   # 每份试卷只分配一次：FAR 分第 2 题
+    bqs = {}
+    for tok, qn in ((T2, "1"), (FAR, "2")):
+        bq = bqs[qn] = call(srv, "GET", f"/api/exams/{e0}/by-question?qno={qn}", None, tok)[1]
         assert bq["blind"] and bq["items"] and all("匿名答卷" in it["student_label"] for it in bq["items"])
     it = bq["items"][0]
     assert call(srv, "GET", f"/api/exams/{e0}/submissions", None, T2)[0] == 200
@@ -301,6 +302,7 @@ def test_v105_group_summary_blind_review_and_grade_audit(srv, env_world):
     assert raw_get(srv, "/" + page, FAR)[0] == 403
 
     # H3：已发布的成绩协批老师不能改；出卷人改已发布成绩写入操作日志并通知学生和家长
+    it = bqs["1"]["items"][0]                      # T2 负责第 1 题
     assert it["published"]
     assert call(srv, "PATCH", f"/api/exams/{e0}/items/{it['id']}", {"score": 0}, T2)[0] == 403
     st_sub = next(e for e in call(srv, "GET", "/api/student/home", None, ST)[1]["exams"] if e["exam_id"] == e0)["submission_id"]

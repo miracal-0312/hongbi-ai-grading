@@ -528,7 +528,8 @@ async def exam_graders_get(request: Request):
            ORDER BY name""",
         e["school_id"], e["owner_id"],
     )
-    return ok({"graders": rows, "candidates": candidates, "blind_review": bool(e.get("blind_review"))})
+    return ok({"graders": rows, "candidates": candidates, "blind_review": bool(e.get("blind_review")),
+               "can_reassign": auth.is_subject_lead_for(me(request), e)})
 
 
 @auth.require("teacher", "admin")
@@ -565,6 +566,24 @@ async def exam_graders_put(request: Request):
         cleaned.append((uid, st, vals))
         assigned_uids.append(uid)
 
+    # 每份试卷只允许分配一次（2026-12-08）：已有的分配不能改、不能删，新增的分配不能和已有的重叠；学科组长可以重新分配
+    key = lambda uid, st, vals: (int(uid), st, tuple(sorted(str(v) for v in (vals or []))))
+    old = {key(r["user_id"], r["scope_type"] or "all", r["scope_values"]) for r in db.q(
+        "SELECT user_id, scope_type, scope_values FROM exam_graders WHERE exam_id=?", e["id"])}
+    new = {key(*c) for c in cleaned}
+    lead = auth.is_subject_lead_for(u, e)
+    if old != new and not lead:
+        if not old <= new:
+            raise PermissionError("已分配的阅卷任务不能修改或取消；需要调整时请学科组长重新分配")
+
+        def overlap(a, b):
+            if a[1] == "all" or b[1] == "all" or a[1] != b[1]:
+                return True                    # 全卷、或“按题”与“按班”交叉，都会覆盖同一批试卷
+            return bool(set(a[2]) & set(b[2]))
+        for n_ in new - old:
+            if any(overlap(n_, o) for o in old) or any(overlap(n_, m) for m in new - old - {n_}):
+                raise PermissionError("这部分试卷已经分配给其他老师，每份试卷只能分配一次；需要调整时请学科组长重新分配")
+    added = {k[0] for k in new - old}
     with db.tx():
         db.run("DELETE FROM exam_graders WHERE exam_id=?", e["id"])
         now = db.now()
@@ -572,13 +591,15 @@ async def exam_graders_put(request: Request):
             db.insert("exam_graders", exam_id=e["id"], user_id=uid, scope_type=st, scope_values=vals, created_at=now)
         if "blind_review" in b:
             db.update("exams", "id=?", (e["id"],), blind_review=1 if b["blind_review"] else 0)
+    assigned_uids = [x for x in dict.fromkeys(assigned_uids) if x in added]     # 只通知新分配的老师
     if assigned_uids:
         campus.notify(
             assigned_uids, "co_grade", f"受邀协同阅卷：{e['title']}",
             f"{u['name']} 邀请你参与《{e['title']}》的协同复核，请前往按题复核页查看任务。",
             f"#/exam/{e['id']}/qgrade", e["school_id"],
         )
-    sysconf.audit(request, "exam_graders_update", e["title"], f"分配 {len(cleaned)} 条协同阅卷任务")
+    sysconf.audit(request, "grading_reassign" if (lead and not old <= new) else "exam_graders_update", e["title"],
+                  ("学科组长重新分配：" if (lead and not old <= new) else "") + f"共 {len(cleaned)} 条协同阅卷任务（新增 {len(new - old)} 条）")
     return ok({"count": len(cleaned)})
 
 

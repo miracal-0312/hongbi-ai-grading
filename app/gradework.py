@@ -74,8 +74,15 @@ def _split(ids: list[int], graders: list[int]) -> dict[int, list[int]]:
     return out
 
 
-def distribute(exam: dict, qno: str, grader_ids: list[int], by: int) -> dict:
-    """把这道题的全部答卷平均分给几位老师（重新分配：已打分的保持原归属，其余重新平均）。"""
+LOCK_MSG = "答卷已经分配过，不能再次分配；需要调整时请学科组长重新分配"
+
+
+def distribute(exam: dict, qno: str, grader_ids: list[int], by: int, reassign: bool = False) -> dict:
+    """按份数平均分配一道题的答卷。
+
+    每份答卷只能分配一次（2026-12-08 规则）：reassign=False 时只分配还没分配过的答卷（例如后来补传的），
+    已分配的保持不动；全部分配过时报错。reassign=True（学科组长重新分配）时，已打分的保持原归属，其余重新平均。
+    """
     graders = list(dict.fromkeys(int(g) for g in grader_ids))
     if not graders:
         raise ValueError("请至少选择一位阅卷老师")
@@ -86,6 +93,20 @@ def distribute(exam: dict, qno: str, grader_ids: list[int], by: int) -> dict:
         raise ValueError(f"第 {qno} 题还没有可分配的答卷")
     old = {r["submission_id"]: r["grader_id"] for r in db.q(
         "SELECT submission_id, grader_id FROM grading_assignments WHERE exam_id=? AND qno=?", exam["id"], str(qno))}
+    if not reassign:
+        fresh = [it["sid"] for it in items if it["sid"] not in old]
+        if not fresh:
+            raise PermissionError(LOCK_MSG)
+        plan = _split(fresh, graders)
+        with db.tx():
+            for g, sids in plan.items():
+                for sid in sids:
+                    db.insert("grading_assignments", exam_id=exam["id"], qno=str(qno), submission_id=sid, grader_id=g,
+                              assigned_at=db.now(), assigned_by=by)
+            for g in graders:
+                if g != exam["owner_id"]:
+                    _ensure_grader(exam["id"], g, qno)
+        return {g: len(s) for g, s in plan.items()}
     keep = {it["sid"]: old[it["sid"]] for it in items if it["sid"] in old and item_done(it)}
     todo = [it["sid"] for it in items if it["sid"] not in keep]
     # 目标：每人总份数尽量相等（已完成的计入各自份数）
@@ -179,6 +200,7 @@ def progress(exam: dict, only_grader: int | None = None) -> dict:
         row["ungraded"] += int(scoring.official_score(it) is None)
         if g is not None:
             row["split"] = True
+            row["assigned"] = row.get("assigned", 0) + 1
             k = (g, qn)
             x = by_g.setdefault(k, {"grader_id": g, "name": names.get(g, f"#{g}"), "qno": qn, "total": 0, "done": 0})
             x["total"] += 1
@@ -187,6 +209,7 @@ def progress(exam: dict, only_grader: int | None = None) -> dict:
     pmap = {str(r["qno"]): r["n"] for r in open_p}
     for qn, row in by_q.items():
         row["problems"] = pmap.get(qn, 0)
+        row["unassigned"] = row["total"] - row.get("assigned", 0) if row["split"] else row["total"]
     rows = [r for r in by_q.values() if r["total"]]
     return {"questions": rows, "graders": sorted(by_g.values(), key=lambda x: (x["qno"], x["name"])),
             "total": sum(r["total"] for r in rows), "done": sum(r["done"] for r in rows),
