@@ -987,6 +987,8 @@ async def student_patch(request: Request):
     with db.tx():
         db.update("students", "id=?", (st["id"],), **fields)
         if moved_cls:
+            # 转班时：已发布答卷保留历史班级快照，未发布答卷跟随学生迁入新班
+            db.run("UPDATE submissions SET class_id_snapshot=? WHERE student_id=? AND COALESCE(published,0)=0", moved_cls["id"], st["id"])
             campus.record_class_history(st["id"], st["school_id"], moved_cls["id"], fields.get("student_no", st["student_no"]), f"转班至 {moved_cls['name']}")
         if status_changed:
             campus.record_class_history(st["id"], st["school_id"], fields.get("class_id", st["class_id"]), fields.get("student_no", st["student_no"]), f"学籍改为{status_changed}")
@@ -1019,6 +1021,7 @@ async def students_move(request: Request):
             st = db.one("SELECT id, class_id FROM students WHERE id=? AND school_id=?", i, c["school_id"])
             if st and (allowed_src is None or st["class_id"] in allowed_src):
                 db.run("UPDATE students SET class_id=? WHERE id=?", c["id"], i)
+                db.run("UPDATE submissions SET class_id_snapshot=? WHERE student_id=? AND COALESCE(published,0)=0", c["id"], i)
                 n += 1
     sysconf.audit(request, "student_update", f"{n} 名学生", f"批量转入 {c['name']}")
     return ok({"moved": n})
@@ -1526,6 +1529,10 @@ async def staff_roles_put(request: Request):
         if "can_teach" in b and cap["is_principal"]:
             ct_val = 1 if (b["can_teach"] or target["role"] == "teacher") else 0
             db.update("users", "id=?", (target["id"],), can_teach=ct_val)
+        # 防止撤销 admin 账号全部职务后触发 user_staff_roles 的旧版校长回退逻辑
+        if cap["is_principal"] and not cleaned and target["role"] == "admin":
+            db.update("users", "id=?", (target["id"],), role="teacher")
+            target = {**target, "role": "teacher"}
         people.record_roles(sid, target["id"], before_roles, me(request)["id"], str(b.get("reason") or "")[:60])
 
     desc = "、".join(

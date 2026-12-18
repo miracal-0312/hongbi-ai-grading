@@ -141,17 +141,20 @@ def build_from_original(exam_id: int, raw_rels: list[str]) -> None:
             if exam["kind"] == "A":
                 qtype = q["qtype"]  # 答题卡版式已确定题型
             def _sfloat(val, d=0.0):
+                import math as _m
                 try:
-                    return float(val or 0)
+                    x = float(val or 0)
+                    return max(0.0, x) if _m.isfinite(x) else d
                 except (TypeError, ValueError):
                     return d
-            rub = [{"point": str(x.get("point", "")), "score": _sfloat(x.get("score"))} for x in (res.get("rubric") or []) if isinstance(x, dict)]
+            rub = [{"point": str(x.get("point", ""))[:300], "score": _sfloat(x.get("score"))}
+                   for x in (res.get("rubric") or [])[:30] if isinstance(x, dict)]
             db.update("questions", "exam_id=? AND qno=?", (exam_id, q["qno"]), qtype=qtype,
                       stem=str(res.get("question_text") or q.get("stem", ""))[:3000],
-                      answer=str(res.get("answer") or ""), rubric=rub,
-                      solution=[str(x) for x in (res.get("solution_lines") or [])],
-                      thinking=str(res.get("thinking") or ""), pitfalls=str(res.get("pitfalls") or ""),
-                      knowledge=str(res.get("knowledge") or ""), ai_generated=1)
+                      answer=str(res.get("answer") or "")[:500], rubric=rub,
+                      solution=[str(x)[:500] for x in (res.get("solution_lines") or [])[:40]],
+                      thinking=str(res.get("thinking") or "")[:2000], pitfalls=str(res.get("pitfalls") or "")[:1000],
+                      knowledge=str(res.get("knowledge") or "")[:300], ai_generated=1)
             done += 1
         db.update("exams", "id=?", (exam_id,), status="ready",
                   status_msg=f"识别到 {len(seg_qs)} 道题，AI 已解答 {done} 道。答案由 AI 生成，请老师审核")
@@ -274,9 +277,13 @@ def _grade_one(q: dict, crop: np.ndarray, ink_img: np.ndarray, exam: dict) -> di
 def process_submission(sid: int) -> None:
     with db.tx() as c:
         sub = db.one("SELECT * FROM submissions WHERE id=?", sid)
-        if not sub or sub.get("status") == "processing":
+        if not sub or sub.get("status") != "queued":
             return
-        cur = c.execute("UPDATE submissions SET status='processing', status_msg='正在识别…' WHERE id=? AND status!='processing'", (sid,))
+        gen = int(sub.get("pipeline_gen") or 1)
+        cur = c.execute(
+            "UPDATE submissions SET status='processing', status_msg='正在识别…' WHERE id=? AND status='queued' AND COALESCE(pipeline_gen,1)=?",
+            (sid, gen),
+        )
         if cur.rowcount != 1:
             return
     # 重新批改时，旧的对齐页和切题小图会被新生成的替换，批改成功后删除
@@ -422,16 +429,18 @@ def process_submission(sid: int) -> None:
                                "feedback": f"AI 批改失败：{e}", "confidence": "low"}
             sc = score_item(q, res, exam["rule"]) if not unanswered else {"score": 0.0, "correct": False, "step_scores": [0.0] * len(q.get("rubric") or [])}
             conf = str(res.get("confidence") or "medium").lower()
-            needs = conf == "low"
+            needs = conf == "low" or bool(res.get("_fill_mismatch"))
             review = review or needs
             marks = make_marks(q, r, lines, res, sc, unanswered)
-            comments = [str((s or {}).get("comment", "")) for s in (res.get("steps") or []) if isinstance(s, dict)]
+            comments = [str((s or {}).get("comment", ""))[:300] for s in (res.get("steps") or [])[:30] if isinstance(s, dict)]
             if unanswered and r["kind"] == "choice":
                 res.setdefault("error_type", "未作答")
                 res.setdefault("feedback", "这道题没有填涂。")
-            common = dict(recognized="\n".join(str(x) for x in (res.get("recognized_lines") or [])),
-                          student_answer=str(res.get("student_final_answer") or ""), step_comments=comments,
-                          error_location=str(res.get("error_location") or ""),
+            raw_et = str(res.get("error_type") or "")
+            valid_et = raw_et if raw_et in prompts.ERROR_TYPES else ""
+            common = dict(recognized="\n".join(str(x)[:300] for x in (res.get("recognized_lines") or [])[:60])[:4000],
+                          student_answer=str(res.get("student_final_answer") or "")[:500], step_comments=comments,
+                          error_location=str(res.get("error_location") or "")[:300],
                           confidence=conf if conf in ("high", "medium", "low") else "medium", crop=crop_rel,
                           reviewed=0, graded_by=None, graded_at=None)
             if subj:
@@ -439,36 +448,45 @@ def process_submission(sid: int) -> None:
                 ai_ok = use_ai and (unanswered or bool(res.get("recognized_lines") or res.get("steps") or res.get("feedback")))
                 staged.append({**base, **common, "score": None, "correct": 0, "step_scores": [], "subjective": 1, "score_source": "",
                                "ai_ref_score": sc["score"] if ai_ok else None, "ai_ref_steps": sc["step_scores"] if ai_ok else [],
-                               "ai_ref_comment": str(res.get("feedback") or "") if ai_ok else ("未检测到作答，请老师确认" if unanswered else ""),
-                               "feedback": "", "error_type": str(res.get("error_type") or "") if ai_ok else ("未作答" if unanswered else ""),
+                               "ai_ref_comment": str(res.get("feedback") or "")[:2000] if ai_ok else ("未检测到作答，请老师确认" if unanswered else ""),
+                               "feedback": "", "error_type": valid_et if ai_ok else ("未作答" if unanswered else ""),
                                "needs_review": 1, "marks": [], "pending_marks": marks})
                 review = True
             else:
                 staged.append({**base, **common, "ai_ref_score": None, "ai_ref_steps": [], "ai_ref_comment": "", "pending_marks": [],
                                "score": sc["score"], "correct": int(sc["correct"]), "step_scores": sc["step_scores"], "subjective": 0,
                                "score_source": "omr" if (exam["kind"] == "A" and r["kind"] == "choice") else "ai",
-                               "feedback": str(res.get("feedback") or ("回答正确。" if sc["correct"] else "")),
-                               "error_type": str(res.get("error_type") or ("无错误" if sc["correct"] else "")),
+                               "feedback": str(res.get("feedback") or ("回答正确。" if sc["correct"] else ""))[:2000],
+                               "error_type": valid_et or ("无错误" if sc["correct"] else ""),
                                "needs_review": int(needs), "marks": marks})
                 total += sc["score"]
-        # 单事务原子提交：按 (submission_id, qno) 原地更新保留 items.id，避免中途异常毁坏已有记录
+        # 单事务原子提交：校验答卷仍存在且处于本次 processing 代次，防止过期/迟到的后台任务覆盖新批改或人工改分
+        stale_abort = False
         with db.tx():
-            existing_ids = {r_["qno"]: r_["id"] for r_ in db.q("SELECT id, qno FROM items WHERE submission_id=?", sid)}
-            kept_qnos = set()
-            for row_data in staged:
-                qno_ = row_data["qno"]
-                kept_qnos.add(qno_)
-                if qno_ in existing_ids:
-                    upd = {k_: v_ for k_, v_ in row_data.items() if k_ not in ("submission_id", "qno")}
-                    db.update("items", "id=?", (existing_ids[qno_],), **upd)
-                else:
-                    db.insert("items", **row_data)
-            obsolete = [iid for qn, iid in existing_ids.items() if qn not in kept_qnos]
-            if obsolete:
-                db.run(f"DELETE FROM items WHERE id IN ({','.join('?' * len(obsolete))})", *obsolete)
-            db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
-                      max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
-                      **snapshot.fields_for(sub, student_id))
+            cur_sub = db.one("SELECT id, status, pipeline_gen FROM submissions WHERE id=?", sid)
+            if not cur_sub or cur_sub.get("status") != "processing" or int(cur_sub.get("pipeline_gen") or 1) != gen:
+                stale_abort = True
+            else:
+                existing_ids = {r_["qno"]: r_["id"] for r_ in db.q("SELECT id, qno FROM items WHERE submission_id=?", sid)}
+                kept_qnos = set()
+                for row_data in staged:
+                    qno_ = row_data["qno"]
+                    kept_qnos.add(qno_)
+                    if qno_ in existing_ids:
+                        upd = {k_: v_ for k_, v_ in row_data.items() if k_ not in ("submission_id", "qno")}
+                        db.update("items", "id=?", (existing_ids[qno_],), **upd)
+                    else:
+                        db.insert("items", **row_data)
+                obsolete = [iid for qn, iid in existing_ids.items() if qn not in kept_qnos]
+                if obsolete:
+                    db.run(f"DELETE FROM items WHERE id IN ({','.join('?' * len(obsolete))})", *obsolete)
+                db.update("submissions", "id=?", (sid,), status="done", status_msg="", pages=pages_out, total=total,
+                          max_total=max_total, needs_review=int(review), issues=issues, student_id=student_id, identify=how,
+                          **snapshot.fields_for(sub, student_id))
+        if stale_abort:
+            log.warning("submission %s stale pipeline gen=%s discarded without writing", sid, gen)
+            db.cleanup_files(new_files)
+            return
         db.cleanup_files([f for f in old_files if f and f not in set(new_files)])
     except Exception as e:  # noqa: BLE001
         log.error("submission %s failed: %s\n%s", sid, e, traceback.format_exc())

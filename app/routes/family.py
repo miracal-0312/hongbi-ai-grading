@@ -134,7 +134,14 @@ async def update_child_relation(request: Request):
 
 @auth.require("parent")
 async def unbind_child(request: Request):
-    people.unlink_parent(me(request)["id"], pint(request))
+    from .. import archive
+    u = me(request)
+    sid = pint(request)
+    st = db.one("SELECT id, name, student_no, school_id FROM students WHERE id=?", sid)
+    people.unlink_parent(u["id"], sid)
+    archive.invalidate_student_packs(sid, user_id=u["id"])
+    if st:
+        sysconf.audit(request, "parent_unbind", f"{st['name']}（{st['student_no']}）", "家长解除监护绑定", school_id=st["school_id"])
     return ok()
 
 

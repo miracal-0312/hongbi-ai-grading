@@ -611,10 +611,16 @@ async def regions_put(request: Request):
 @auth.require("teacher")
 async def exam_original(request: Request):
     e = auth.check_exam(me(request), pint(request), write=True)
+    if e.get("status") == "building":
+        raise auth.ConflictError("原卷正在识别处理中，请等待完成后再上传")
     rels = []
     for name, data in await save_uploads(request):
         rels += await run_in_threadpool(store_pages, data, name)
-    db.update("exams", "id=?", (e["id"],), status="building", status_msg="已上传，排队处理中…")
+    with db.tx() as c:
+        cur = c.execute("UPDATE exams SET status='building', status_msg='已上传，排队处理中…' WHERE id=? AND status!='building'", (e["id"],))
+        if cur.rowcount != 1:
+            db.cleanup_files(rels)
+            raise auth.ConflictError("原卷正在识别处理中，请勿重复上传")
     worker.enqueue(pipeline.build_from_original, e["id"], rels)
     return ok({"pages": len(rels)})
 
@@ -859,42 +865,30 @@ async def submission_patch(request: Request):
     qrub = {q["qno"]: q.get("rubric") or [] for q in db.q("SELECT qno, rubric FROM questions WHERE exam_id=?", e["id"])}
     grade_logs: list[tuple[dict, float, float]] = []
     notify_pub = False
+    pub_action = None
+    idem_hdr = (request.headers.get("idempotency-key") or b.get("idempotency_key") or "").strip()
+    from .. import archive
     with db.tx():
-        for it in b.get("items") or []:
+        for idx, it in enumerate(b.get("items") or []):
             row = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", it.get("id"), sid)
             if not row:
                 continue
-            mx = float(row["max_score"] or 0)
-            fields = {"reviewed": 1}                                  # 任何修改（包括单纯“确认”）都视为已复核
-            steps = None
-            if isinstance(it.get("step_scores"), list):
-                rub = qrub.get(row["qno"]) or []
-                if len(it["step_scores"]) != len(rub):
-                    raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
-                steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(it["step_scores"], rub)]
-                fields["step_scores"] = steps
-                it["score"] = sum(steps)
-            if "score" in it:
-                sc = max(0.0, min(mx, float(it["score"])))
-                if steps is None and row["step_scores"] and abs(sc - float(row["score"] or 0)) > 1e-9:
-                    fields["step_scores"] = []                        # 只改了总分：旧的分步得分已不再成立
-                fields.update(score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(u["id"]),   # 老师打分（v1.1 T9）
-                              marks=pipeline.retick_marks(row["marks"] or row.get("pending_marks") or [], sc, mx, steps, qrub.get(row["qno"])))
-            elif row.get("subjective") and it.get("confirm"):
-                # 单纯“确认”主观题：只有已经有分数（升级前 AI 给分待确认）时，才算老师确认了这个分数
-                if row["score"] is None:
-                    raise ValueError(f"第 {row['qno']} 题还没有打分：请输入分数，或点“采用参考分”后再确认")
-                fields.update(**scoring.teacher_fields(u["id"]))
-            if "feedback" in it:
-                fields["feedback"] = str(it["feedback"])[:2000]
-            db.update("items", "id=?", (row["id"],), **fields)
-            if "score" in fields and sub.get("published"):   # 已发布答卷的改分留痕并通知学生家长（H3）
-                grade_logs.append((row, float(row["score"] or 0), float(fields["score"])))
+            item_idem = it.get("idempotency_key") or (f"{idem_hdr}:{row['id']}:{idx}" if idem_hdr else None)
+            res = scoring.apply_item_grade(
+                e, sub, row, it, u["id"],
+                rubric=qrub.get(row["qno"]) or [],
+                expected_version=it.get("expected_version"),
+                idempotency_key=item_idem,
+                idem_scope="submission_patch",
+                recompute=False,
+            )
+            if res["score_changed"] and not res["replayed"] and sub.get("published"):
+                grade_logs.append((row, res["old_score"], res["new_score"]))
         if b.get("review_all"):            # “全部确认”只确认客观题；主观题必须逐题打分（v1.1 T9）
             db.run("UPDATE items SET reviewed=1 WHERE submission_id=? AND COALESCE(subjective,0)=0", sid)
         pipeline.recompute_total(sid)
         if "published" in b:
-            cur_sub = db.one("SELECT status, student_id, published FROM submissions WHERE id=?", sid)
+            cur_sub = db.one("SELECT status, student_id, published, publish_version FROM submissions WHERE id=?", sid)
             if b["published"]:
                 if cur_sub["status"] != "done":
                     raise ValueError("这份答卷尚未批改完成，不能发布")
@@ -903,8 +897,24 @@ async def submission_patch(request: Request):
                 scoring.check_publishable(sid)
             was_pub = bool(cur_sub.get("published"))
             now_pub = int(bool(b["published"]))
-            db.update("submissions", "id=?", (sid,), published=now_pub)
+            if now_pub and not was_pub:
+                db.update(
+                    "submissions", "id=?", (sid,),
+                    published=1, published_at=db.now(), published_by=u["id"],
+                    publish_version=int(cur_sub.get("publish_version") or 0) + 1,
+                )
+                pub_action = "publish"
+            elif not now_pub and was_pub:
+                db.update("submissions", "id=?", (sid,), published=0)
+                if cur_sub.get("student_id"):
+                    archive.invalidate_student_packs(cur_sub["student_id"])
+                pub_action = "unpublish"
+            else:
+                db.update("submissions", "id=?", (sid,), published=now_pub)
             notify_pub = bool(now_pub and not was_pub)
+    if pub_action:
+        sysconf.audit(request, f"submission_{pub_action}", f"{e['title']} · 答卷 #{sid}",
+                      "单份发布成绩" if pub_action == "publish" else "单份撤回发布", school_id=e["school_id"])
     if grade_logs:
         from .campus import _log_grade_change
         for row, old_sc, new_sc in grade_logs:
@@ -936,15 +946,25 @@ def _notify_published(exam: dict, sub_ids: list[int]) -> None:
 
 @auth.require("teacher")
 async def submission_regrade(request: Request):
+    from .. import archive
     sub = db.one("SELECT * FROM submissions WHERE id=?", pint(request))
     if not sub:
         raise LookupError("答卷不存在")
     e = auth.check_exam(me(request), sub["exam_id"], write=True)
     if auth.owner_blocked(me(request), e, sub.get("student_id")):
         raise PermissionError("你已调离这名学生所在的班级，这份答卷由该班现任老师处理")
-    if sub.get("status") in ("queued", "processing"):
-        raise ValueError("这份答卷正在排队或批改中，请勿重复提交")
-    db.update("submissions", "id=?", (sub["id"],), status="queued", published=0, status_msg="重新批改排队中")
+    with db.tx() as c:
+        cur = c.execute(
+            "UPDATE submissions SET status='queued', published=0, status_msg='重新批改排队中', "
+            "pipeline_gen=COALESCE(pipeline_gen,1)+1 WHERE id=? AND status NOT IN ('queued','processing')",
+            (sub["id"],),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("这份答卷正在排队或批改中，请勿重复提交")
+        if sub.get("published") and sub.get("student_id"):
+            archive.invalidate_student_packs(sub["student_id"])
+    sysconf.audit(request, "submission_regrade", f"{e['title']} · 答卷 #{sub['id']}",
+                  "重新批改" + ("（原已发布）" if sub.get("published") else ""), school_id=e["school_id"])
     worker.enqueue(pipeline.process_submission, sub["id"])
     return ok()
 
@@ -981,8 +1001,15 @@ async def exam_publish(request: Request):
         ids = [r["id"] for r in db.q(f"SELECT id FROM submissions WHERE exam_id=?{idcond}", e["id"], *idargs)]
         idcond, idargs = (f" AND id IN ({','.join('?' * len(ids))})", ids) if ids else (" AND 0", [])
     if b.get("unpublish"):
-        n = db.one(f"SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1{idcond}", e["id"], *idargs)["c"]
-        db.run(f"UPDATE submissions SET published=0 WHERE exam_id=?{idcond}", e["id"], *idargs)
+        from .. import archive
+        with db.tx():
+            affected = db.q(f"SELECT id, student_id FROM submissions WHERE exam_id=? AND published=1{idcond}", e["id"], *idargs)
+            n = len(affected)
+            db.run(f"UPDATE submissions SET published=0 WHERE exam_id=?{idcond}", e["id"], *idargs)
+            for st_id in {r["student_id"] for r in affected if r.get("student_id")}:
+                archive.invalidate_student_packs(st_id)
+        if n:
+            sysconf.audit(request, "exam_unpublish", e["title"], f"撤回发布 {n} 份答卷", school_id=e["school_id"])
         return ok({"unpublished": n, "published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"]})
     cond = "" if (b.get("include_review") or ids) else " AND needs_review=0"
     if ids:   # 选中发布即视为老师已复核（仅限本场考试下的答卷，防止跨考试重算）
@@ -1010,8 +1037,15 @@ async def exam_publish(request: Request):
                                       e["id"], *idargs) if pend.get(r["id"]))
         skipped_p = sum(1 for i in cand if probs.get(i) and not pend.get(i))
         if newly_pub:
-            db.run(f"UPDATE submissions SET published=1 WHERE id IN ({','.join('?' * len(newly_pub))})", *newly_pub)
+            now_ts = db.now()
+            uid = me(request)["id"]
+            db.run(
+                f"UPDATE submissions SET published=1, published_at=?, published_by=?, "
+                f"publish_version=COALESCE(publish_version,0)+1 WHERE id IN ({','.join('?' * len(newly_pub))})",
+                now_ts, uid, *newly_pub,
+            )
     if newly_pub:
+        sysconf.audit(request, "exam_publish", e["title"], f"发布 {len(newly_pub)} 份答卷", school_id=e["school_id"])
         _notify_published(e, newly_pub)
     return ok({"published": db.one("SELECT COUNT(*) AS c FROM submissions WHERE exam_id=? AND published=1", e["id"])["c"],
                "skipped_ungraded": skipped, "skipped_problems": skipped_p})
@@ -1030,10 +1064,25 @@ async def exam_regrade(request: Request):
         rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status IN ('done','error'){xc}", e["id"], *xa)
     else:
         rows = db.q(f"SELECT id FROM submissions WHERE exam_id=? AND status='error'{xc}", e["id"], *xa)
-    for r in rows:
-        db.update("submissions", "id=?", (r["id"],), status="queued", status_msg="重新批改排队中", published=0)
-        worker.enqueue(pipeline.process_submission, r["id"])
-    return ok({"queued": len(rows)})
+    from .. import archive
+    queued_ids: list[int] = []
+    with db.tx() as c:
+        for r in rows:
+            sub_meta = db.one("SELECT published, student_id FROM submissions WHERE id=?", r["id"]) or {}
+            cur = c.execute(
+                "UPDATE submissions SET status='queued', status_msg='重新批改排队中', published=0, "
+                "pipeline_gen=COALESCE(pipeline_gen,1)+1 WHERE id=? AND status NOT IN ('queued','processing')",
+                (r["id"],),
+            )
+            if cur.rowcount == 1:
+                queued_ids.append(r["id"])
+                if sub_meta.get("published") and sub_meta.get("student_id"):
+                    archive.invalidate_student_packs(sub_meta["student_id"])
+    if queued_ids:
+        sysconf.audit(request, "exam_regrade", e["title"], f"批量重新批改 {len(queued_ids)} 份答卷", school_id=e["school_id"])
+    for sid_ in queued_ids:
+        worker.enqueue(pipeline.process_submission, sid_)
+    return ok({"queued": len(queued_ids)})
 
 
 @auth.require("teacher", "admin", "student", "parent")

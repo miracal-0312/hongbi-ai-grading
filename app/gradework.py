@@ -63,6 +63,22 @@ def _ensure_grader(exam_id: int, uid: int, qno: str) -> None:
     db.insert("exam_graders", exam_id=exam_id, user_id=uid, scope_type="questions", scope_values=[str(qno)], created_at=db.now())
 
 
+def _prune_stale_graders(exam_id: int, qno: str, candidate_uids: set[int]) -> None:
+    """当老师在这道题上已无任何按份数分配的任务时，从其 exam_graders(scope_type='questions') 中收回该题权限，避免取消或收回后越权。"""
+    qn = str(qno)
+    for uid in candidate_uids:
+        left = db.one("SELECT 1 FROM grading_assignments WHERE exam_id=? AND qno=? AND grader_id=? LIMIT 1", exam_id, qn, uid)
+        if left:
+            continue
+        for r in db.q("SELECT id, scope_type, scope_values FROM exam_graders WHERE exam_id=? AND user_id=?", exam_id, uid):
+            if r["scope_type"] == "questions":
+                vals = [str(v) for v in (r["scope_values"] or []) if str(v) != qn]
+                if vals:
+                    db.update("exam_graders", "id=?", (r["id"],), scope_values=vals)
+                else:
+                    db.run("DELETE FROM exam_graders WHERE id=?", r["id"])
+
+
 def _split(ids: list[int], graders: list[int]) -> dict[int, list[int]]:
     """按顺序切成连续的几段，份数尽量平均（前面的老师最多多 1 份）。"""
     n, k = len(ids), len(graders)
@@ -135,6 +151,9 @@ def distribute(exam: dict, qno: str, grader_ids: list[int], by: int, reassign: b
         for g in graders:
             if g != exam["owner_id"]:
                 _ensure_grader(exam["id"], g, qno)
+        removed_uids = {uid for uid in old.values() if uid != exam["owner_id"]} - set(graders)
+        if removed_uids:
+            _prune_stale_graders(exam["id"], qno, removed_uids)
     return {g: have[g] + len(plan[g]) for g in graders}
 
 
@@ -157,12 +176,21 @@ def reclaim(exam: dict, qno: str, from_id: int, to_ids: list[int], by: int) -> d
         for g in to:
             if g != exam["owner_id"]:
                 _ensure_grader(exam["id"], g, qno)
+        if int(from_id) != exam["owner_id"]:
+            _prune_stale_graders(exam["id"], qno, {int(from_id)})
     return {"moved": len(undone), "kept": len(rows) - len(undone), "to": {g: len(s) for g, s in plan.items()}}
 
 
 def clear(exam_id: int, qno: str) -> int:
-    n = db.one("SELECT COUNT(*) AS n FROM grading_assignments WHERE exam_id=? AND qno=?", exam_id, str(qno))["n"]
-    db.run("DELETE FROM grading_assignments WHERE exam_id=? AND qno=?", exam_id, str(qno))
+    ex = db.one("SELECT owner_id FROM exams WHERE id=?", exam_id) or {}
+    old_uids = {r["grader_id"] for r in db.q(
+        "SELECT DISTINCT grader_id FROM grading_assignments WHERE exam_id=? AND qno=?", exam_id, str(qno)
+    ) if r["grader_id"] != ex.get("owner_id")}
+    with db.tx():
+        n = db.one("SELECT COUNT(*) AS n FROM grading_assignments WHERE exam_id=? AND qno=?", exam_id, str(qno))["n"]
+        db.run("DELETE FROM grading_assignments WHERE exam_id=? AND qno=?", exam_id, str(qno))
+        if old_uids:
+            _prune_stale_graders(exam_id, str(qno), old_uids)
     return n
 
 

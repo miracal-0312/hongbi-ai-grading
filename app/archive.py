@@ -89,6 +89,8 @@ def purge_student(sid: int) -> dict:
             files |= {p["image"] for p in (s.get("pages") or []) if isinstance(p, dict) and p.get("image")}
             files |= {r for r in (s.get("raw") or []) if isinstance(r, str) and r}
         files |= {r["crop"] for r in db.q(f"SELECT crop FROM items WHERE submission_id IN ({marks}) AND COALESCE(crop,'')!=''", *subs)}
+    exp_files = {r["file"] for r in db.q("SELECT file FROM export_jobs WHERE student_id=? AND COALESCE(file,'')!=''", sid)}
+    files |= exp_files
     with db.tx():
         if subs:
             marks = ",".join("?" * len(subs))
@@ -96,6 +98,7 @@ def purge_student(sid: int) -> dict:
             for t in ("items", "grading_assignments", "problem_items", "regrade_requests"):
                 db.run(f"DELETE FROM {t} WHERE submission_id IN ({marks})", *subs)
             db.run(f"DELETE FROM submissions WHERE id IN ({marks})", *subs)
+        db.run("DELETE FROM export_jobs WHERE student_id=?", sid)
         db.run("DELETE FROM wrong_mastery WHERE student_id=?", sid)
         db.run("DELETE FROM parent_links WHERE student_id=?", sid)
         db.run("DELETE FROM student_class_history WHERE student_id=?", sid)
@@ -121,15 +124,46 @@ def request_pack(user: dict, student_id: int) -> int:
     return jid
 
 
+def invalidate_student_packs(student_id: int, user_id: int | None = None) -> int:
+    """撤回成绩、改分或家长解绑后立即作废已有个人数据下载包，避免继续下载旧版或越权数据。"""
+    cond = "student_id=? AND status IN ('pending','running','done')"
+    args: list = [student_id]
+    if user_id is not None:
+        cond += " AND user_id=?"
+        args.append(user_id)
+    rows = db.q(f"SELECT id, file FROM export_jobs WHERE {cond}", *args)
+    if not rows:
+        return 0
+    files = {r["file"] for r in rows if r.get("file")}
+    ids = [r["id"] for r in rows]
+    marks = ",".join("?" * len(ids))
+    db.run(f"UPDATE export_jobs SET status='expired', file='', expires_at=0 WHERE id IN ({marks})", *ids)
+    if files:
+        db.cleanup_files(files)
+    return len(ids)
+
+
 def build_pack(jid: int) -> None:
-    from . import campus, render, stats
-    job = db.one("SELECT * FROM export_jobs WHERE id=?", jid)
-    if not job:
-        return
-    db.update("export_jobs", "id=?", (jid,), status="running")
+    from . import auth, campus, render, stats
+    with db.tx() as c:
+        job = db.one("SELECT * FROM export_jobs WHERE id=?", jid)
+        if not job or job.get("status") != "pending":
+            return
+        cur = c.execute("UPDATE export_jobs SET status='running' WHERE id=? AND status='pending'", (jid,))
+        if cur.rowcount != 1:
+            return
     try:
+        viewer_u = db.one("SELECT * FROM users WHERE id=?", job["user_id"])
+        if not viewer_u:
+            db.update("export_jobs", "id=?", (jid,), status="expired", error="申请账号已失效", done_at=db.now())
+            return
+        try:
+            auth.check_student(viewer_u, job["student_id"])
+        except (PermissionError, LookupError):
+            db.update("export_jobs", "id=?", (jid,), status="expired", error="访问权限已撤销", done_at=db.now())
+            return
         st = db.one("SELECT * FROM students WHERE id=?", job["student_id"])
-        viewer = db.one("SELECT name, login FROM users WHERE id=?", job["user_id"]) or {}
+        viewer = viewer_u or {}
         wm = f"{viewer.get('name') or viewer.get('login') or ''} {time.strftime('%Y-%m-%d')}"
         subs = db.q("""SELECT s.id, s.total, s.max_total, s.created_at, e.title, e.subject FROM submissions s JOIN exams e ON e.id=s.exam_id
                        WHERE s.student_id=? AND s.published=1 AND s.status='done' ORDER BY s.created_at""", st["id"])
@@ -161,8 +195,23 @@ def build_pack(jid: int) -> None:
                                    f"包含：已发布的批改试卷 {len(subs)} 份、成绩单、错题本。\n本文件仅供本人和家长保存，请勿外传。\n")
         path, rel = db.new_file("exports", "zip")
         path.write_bytes(buf.getvalue())
-        db.update("export_jobs", "id=?", (jid,), status="done", file=rel, done_at=db.now(), expires_at=db.now() + PACK_DAYS * 86400,
-                  size=len(buf.getvalue()))
+        try:
+            auth.check_student(viewer_u, job["student_id"])
+            still_ok = True
+        except (PermissionError, LookupError):
+            still_ok = False
+        with db.tx() as c:
+            if still_ok:
+                cur = c.execute(
+                    "UPDATE export_jobs SET status='done', file=?, done_at=?, expires_at=?, size=? WHERE id=? AND status='running'",
+                    (rel, db.now(), db.now() + PACK_DAYS * 86400, len(buf.getvalue()), jid),
+                )
+                committed = cur.rowcount == 1
+            else:
+                committed = False
+        if not committed:
+            db.cleanup_files({rel})
+            return
         campus.notify(job["user_id"], "export_ready", f"下载包已生成：{st['name']}", f"{PACK_DAYS} 天内可以下载。", "#/account", st["school_id"])
     except Exception as e:  # noqa: BLE001
         log.exception("生成下载包失败")

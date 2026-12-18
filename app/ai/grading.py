@@ -43,10 +43,16 @@ def score_item(q: dict, res: dict, rule: str) -> dict:
         s, ok = score_choice(q, res.get("student_final_answer", ""))
         return {"score": s, "correct": ok, "step_scores": []}
     fc = res.get("final_correct")
+    det_eq = answers_equal(res.get("student_final_answer", ""), q.get("answer", ""))
     if fc is None:
-        fc = answers_equal(res.get("student_final_answer", ""), q.get("answer", ""))
+        fc = det_eq
     fc = bool(fc) if not isinstance(fc, str) else fc.strip().lower() in {"true", "1", "yes"}
     if qtype == "fill":
+        # 填空题防提示词注入与误判复核：当模型结论与确定性答案比对不一致时，标记进入人工复核
+        stu_ans = str(res.get("student_final_answer") or "").strip()
+        std_ans = str(q.get("answer") or "").strip()
+        if stu_ans and std_ans and fc != det_eq:
+            res["_fill_mismatch"] = True
         return {"score": full if fc else 0.0, "correct": fc, "step_scores": []}
     rubric = q.get("rubric") or []
     raw_steps = res.get("steps") if isinstance(res.get("steps"), list) else []

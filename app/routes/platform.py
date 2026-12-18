@@ -365,7 +365,7 @@ def _clean_model(b: dict, old: dict | None) -> dict:
     if region not in ("", "domestic", "overseas", "local"):
         raise ValueError("模型地区只能是国内、境外或本地部署")
     from ..ai.catalog import default_region
-    m["region"] = region or default_region(prov)
+    m["region"] = region or default_region(prov, base_url)
     if not m["model"] and prov not in ("http",):
         raise ValueError("请填写模型名")
     for k, typ, lo, hi in (("timeout", int, 5, 600), ("max_tokens", int, 256, 65536), ("temperature", float, 0, 2),

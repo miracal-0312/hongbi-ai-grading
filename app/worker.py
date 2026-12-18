@@ -31,12 +31,18 @@ def start() -> None:
     _started = True
     for i in range(settings.workers):
         threading.Thread(target=_loop, name=f"worker-{i}", daemon=True).start()
-    # 重启后恢复未完成的任务
+    # 重启后恢复未完成的任务：先把中断在 processing/running 的任务重置回待处理状态，避免重启后永久卡死
+    from . import archive
     from .pipeline import process_submission
 
-    for s in db.q("SELECT id FROM submissions WHERE status IN ('queued','processing')"):
+    with db.tx():
+        db.run("UPDATE submissions SET status='queued', status_msg='服务重启，自动恢复排队' WHERE status='processing'")
+        db.run("UPDATE export_jobs SET status='pending' WHERE status='running'")
+        db.run("UPDATE exams SET status='draft', status_msg='上次处理被中断，请重新上传原卷' WHERE status='building'")
+    for s in db.q("SELECT id FROM submissions WHERE status='queued' ORDER BY id"):
         enqueue(process_submission, s["id"])
-    db.run("UPDATE exams SET status='draft', status_msg='上次处理被中断，请重新上传原卷' WHERE status='building'")
+    for j in db.q("SELECT id FROM export_jobs WHERE status='pending' ORDER BY id"):
+        enqueue(archive.build_pack, j["id"])
 
 
 def enqueue(fn, *args) -> None:

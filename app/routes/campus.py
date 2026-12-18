@@ -584,11 +584,18 @@ async def exam_graders_put(request: Request):
             if any(overlap(n_, o) for o in old) or any(overlap(n_, m) for m in new - old - {n_}):
                 raise PermissionError("这部分试卷已经分配给其他老师，每份试卷只能分配一次；需要调整时请学科组长重新分配")
     added = {k[0] for k in new - old}
+    kept_uids = {uid for uid, _, _ in cleaned} | {e["owner_id"]}
     with db.tx():
         db.run("DELETE FROM exam_graders WHERE exam_id=?", e["id"])
         now = db.now()
         for uid, st, vals in cleaned:
             db.insert("exam_graders", exam_id=e["id"], user_id=uid, scope_type=st, scope_values=vals, created_at=now)
+        # 清理已被移除的协批老师在 grading_assignments 中残留的按份数分配记录
+        if kept_uids:
+            db.run(
+                f"DELETE FROM grading_assignments WHERE exam_id=? AND grader_id NOT IN ({','.join('?' * len(kept_uids))})",
+                e["id"], *kept_uids,
+            )
         if "blind_review" in b:
             db.update("exams", "id=?", (e["id"],), blind_review=1 if b["blind_review"] else 0)
     assigned_uids = [x for x in dict.fromkeys(assigned_uids) if x in added]     # 只通知新分配的老师
@@ -706,6 +713,7 @@ async def exam_by_question(request: Request):
                 "confidence": it.get("confidence") or "medium",
                 "needs_review": bool(it.get("needs_review")),
                 "reviewed": bool(it.get("reviewed")),
+                "version": int(it.get("version") or 1),
                 "published": bool(s.get("published")),
                 "student_label": f"匿名答卷 #{idx}" if blind else (f"{s['name']}（{s['student_no']}）" if s.get("name") else f"未识别（{s['source_name']}）"),
                 "class_name": "" if blind else (s.get("class_name") or ""),
@@ -726,31 +734,13 @@ async def exam_by_question(request: Request):
     })
 
 
-def _apply_item_grade(e: dict, row: dict, b: dict, grader_uid: int) -> tuple[float, float]:
-    q = db.one("SELECT rubric FROM questions WHERE exam_id=? AND qno=?", e["id"], row["qno"])
-    rub = (q.get("rubric") or []) if q else []
-    mx = float(row["max_score"] or 0)
-    fields = {"reviewed": 1, "reviewed_by": grader_uid, "reviewed_at": db.now()}
-    steps = None
-    if isinstance(b.get("step_scores"), list):
-        if len(b["step_scores"]) != len(rub):
-            raise ValueError(f"第 {row['qno']} 题的得分点数量不一致")
-        steps = [max(0.0, min(float(r.get("score") or 0), float(v or 0))) for v, r in zip(b["step_scores"], rub)]
-        fields["step_scores"] = steps
-        b = {**b, "score": sum(steps)}
-    if "score" in b and b["score"] is not None:
-        sc = max(0.0, min(mx, float(b["score"])))
-        if steps is None and row.get("step_scores") and abs(sc - float(row.get("score") or 0)) > 1e-9:
-            fields["step_scores"] = []
-        fields.update(
-            score=sc, correct=int(mx > 0 and sc >= mx), **scoring.teacher_fields(grader_uid),   # 老师打分（v1.1 T9）
-            marks=pipeline.retick_marks(row.get("marks") or row.get("pending_marks") or [], sc, mx, steps, rub),
-        )
-    if "feedback" in b and b["feedback"] is not None:
-        fields["feedback"] = str(b["feedback"])[:2000]
-    db.update("items", "id=?", (row["id"],), **fields)
-    pipeline.recompute_total(row["submission_id"])
-    return float(row.get("score") or 0), float(fields.get("score", row.get("score") or 0))
+def _apply_item_grade(e: dict, sub: dict, row: dict, b: dict, grader_uid: int, idem_key: str | None = None) -> dict:
+    return scoring.apply_item_grade(
+        e, sub, row, b, grader_uid,
+        expected_version=b.get("expected_version"),
+        idempotency_key=idem_key,
+        idem_scope="item_grade",
+    )
 
 
 def _log_grade_change(request: Request, e: dict, sub: dict, row: dict, old: float, new: float, via: str) -> None:
@@ -789,9 +779,11 @@ async def exam_item_grade(request: Request):
         # 已发布的成绩只能由出卷老师修改，或通过学生 / 家长的复核申请修改（H3）
         raise PermissionError("这份答卷的成绩已经发布，协批老师不能直接修改；如需调整请联系出卷老师")
     b = await body(request)
-    old, new = _apply_item_grade(e, row, b, u["id"])
-    _log_grade_change(request, e, sub, row, old, new, "按题复核")
-    return ok(db.one("SELECT id, score, max_score, correct, step_scores, feedback, needs_review, reviewed FROM items WHERE id=?", item_id))
+    idem_key = (request.headers.get("idempotency-key") or b.get("idempotency_key") or "").strip() or None
+    res = _apply_item_grade(e, sub, row, b, u["id"], idem_key=idem_key)
+    if not res["replayed"]:
+        _log_grade_change(request, e, sub, row, res["old_score"], res["new_score"], "按题复核")
+    return ok(res["item"])
 
 
 # ---------------------------------------------------------------- 6. 判分复核申诉
@@ -843,7 +835,8 @@ async def appeals_list(request: Request):
         conds.append("r.requester_id=?")
         args.append(u["id"])
         rows = db.q(
-            f"""SELECT r.*, e.title AS exam_title, e.subject, i.score, i.max_score, st.name AS student_name
+            f"""SELECT r.*, e.title AS exam_title, e.subject, i.score, i.max_score,
+                       s.student_id, s.published AS sub_published, st.name AS student_name
                 FROM regrade_requests r
                 JOIN exams e ON e.id=r.exam_id
                 LEFT JOIN items i ON i.id=r.item_id
@@ -853,7 +846,18 @@ async def appeals_list(request: Request):
                 ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 100""",
             *args,
         )
-        return ok(rows)
+        # 动态复核当前监护关系、归档状态与答卷发布状态：解绑/归档/撤回发布后不再暴露学生姓名与实时分数
+        visible = []
+        for r in rows:
+            if not r.get("sub_published") or not r.get("student_id"):
+                continue
+            try:
+                auth.check_student(u, r["student_id"])
+            except (PermissionError, LookupError):
+                continue
+            r.pop("sub_published", None)
+            visible.append(r)
+        return ok(visible)
 
     conds.append("r.school_id=?")
     args.append(u["school_id"])
@@ -908,13 +912,18 @@ async def appeal_handle(request: Request):
     if decision not in ("approved", "rejected"):
         raise ValueError("处理结果必须是 approved 或 rejected")
     reply = str(b.get("reply") or "").strip()[:500]
-    if decision == "approved" and ("score" in b or "step_scores" in b or "feedback" in b):
-        old, new = _apply_item_grade(e, it, b, u["id"])
-        _log_grade_change(request, e, sub, it, old, new, "处理复核申请")
-    db.update(
-        "regrade_requests", "id=?", (rid,),
-        status=decision, reply=reply, handler_id=u["id"], handled_at=db.now(),
-    )
+    grade_res = None
+    with db.tx() as c:
+        cur = c.execute(
+            "UPDATE regrade_requests SET status=?, reply=?, handler_id=?, handled_at=? WHERE id=? AND status='pending'",
+            (decision, reply, u["id"], db.now(), rid),
+        )
+        if cur.rowcount != 1:
+            raise ValueError("该复核申请已处理，不能重复修改")
+        if decision == "approved" and ("score" in b or "step_scores" in b or "feedback" in b):
+            grade_res = _apply_item_grade(e, sub, it, b, u["id"])
+    if grade_res and not grade_res["replayed"]:
+        _log_grade_change(request, e, sub, it, grade_res["old_score"], grade_res["new_score"], "处理复核申请")
     # 通知申请人
     link = f"#/paper/{sub['id']}/{req_row['qno']}" if req_row["requester_role"] == "student" else f"#/kpaper/{sub['student_id']}/{sub['id']}/{req_row['qno']}"
     campus.notify(

@@ -24,7 +24,7 @@ def _rows(class_id: int, exam_id: int) -> list[dict]:
                           (SELECT COUNT(*) FROM parent_links pl WHERE pl.student_id=st.id) AS parents
                    FROM students st LEFT JOIN submissions s ON s.student_id=st.id AND s.exam_id=? AND s.status='done'
                         AND s.id=(SELECT MAX(id) FROM submissions x WHERE x.student_id=st.id AND x.exam_id=? AND x.status='done')
-                   WHERE st.class_id=? AND COALESCE(st.enroll_status,'active')='active' ORDER BY st.student_no""", exam_id, exam_id, class_id)
+                   WHERE st.class_id=? AND COALESCE(st.enroll_status,'active')='active' AND COALESCE(st.archived_at,0)=0 ORDER BY st.student_no""", exam_id, exam_id, class_id)
 
 
 @auth.require("teacher", "admin")

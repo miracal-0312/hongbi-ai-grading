@@ -260,8 +260,16 @@ def public_user(u: dict) -> dict:
     return out
 
 
-def err(status: int, msg: str, code: str = "") -> JSONResponse:
-    return JSONResponse({"detail": msg, **({"code": code} if code else {})}, status_code=status)
+class ConflictError(Exception):
+    """乐观锁版本冲突 / 幂等键冲突 / 状态冲突（HTTP 409）。"""
+
+    def __init__(self, msg: str, extra: dict | None = None):
+        super().__init__(msg)
+        self.extra = extra or {}
+
+
+def err(status: int, msg: str, code: str = "", **extra) -> JSONResponse:
+    return JSONResponse({"detail": msg, **({"code": code} if code else {}), **extra}, status_code=status)
 
 
 # 必须先修改密码的账号（管理员重置密码、批量导入的初始密码）只能调用这些接口
@@ -310,6 +318,8 @@ def require(*roles: str):
                 return err(403, str(e) or "没有权限")
             except LookupError as e:
                 return err(404, str(e) or "不存在")
+            except ConflictError as e:
+                return err(409, str(e) or "存在并发冲突，请刷新后重试", code="conflict", **e.extra)
             except ValueError as e:
                 return err(400, str(e))
         return wrapper
@@ -853,15 +863,21 @@ def check_file_access(u: dict, rel: str) -> bool:
             if own["kind"] != "page" and u["role"] in ("student", "parent"):
                 return False
             if own["kind"] == "crop" and u["role"] in ("teacher", "admin"):
-                # 切题小图只含一道题的作答、不含姓名：受邀协批老师（含盲评）可以看自己被分配的题和班级
-                sub = db.one("SELECT exam_id, student_id FROM submissions WHERE id=?", own["submission_id"])
+                # 切题小图只含一道题的作答、不含姓名：受邀协批老师（含盲评）只能看自己被分配的题、班级与份数
+                sub = db.one("SELECT id, exam_id, student_id, class_id_snapshot FROM submissions WHERE id=?", own["submission_id"])
                 e = db.one("SELECT * FROM exams WHERE id=?", sub["exam_id"]) if sub else None
                 if e and campus.is_exam_grader(u, e):
                     qnos, cids = campus.grader_filter(u, e)
                     it = db.one("SELECT qno FROM items WHERE crop=?", rel)
                     st = db.one("SELECT class_id FROM students WHERE id=?", sub["student_id"]) if sub.get("student_id") else None
-                    if (qnos is None or (it and str(it["qno"]) in qnos)) and (cids is None or (st and st["class_id"] in cids)):
-                        return True
+                    eff_cid = sub.get("class_id_snapshot") or (st["class_id"] if st else None)
+                    q_ok = qnos is None or (it and str(it["qno"]) in qnos)
+                    c_ok = cids is None or (eff_cid in cids)
+                    if q_ok and c_ok:
+                        from . import gradework
+                        mine = gradework.assigned_subs(e["id"], it["qno"], u["id"]) if it else None
+                        if mine is None or sub["id"] in mine:
+                            return True
             check_submission_view(u, own["submission_id"])
             return True
         if own["kind"] == "tpl" and own.get("exam_id") and u["role"] in ("teacher", "admin"):

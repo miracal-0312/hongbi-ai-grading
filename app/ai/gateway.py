@@ -127,7 +127,7 @@ class Gateway:
                     kw[k] = float(kw[k])
             if not kw.get("region"):
                 from .catalog import default_region
-                kw["region"] = default_region(str(kw.get("provider", "")))
+                kw["region"] = default_region(str(kw.get("provider", "")), str(kw.get("base_url", "")))
             models[name] = ModelConfig(name=name, **kw)
         routes = data.get("routes") or {}
         default = data.get("default") or (next(iter(models)) if models else None)
@@ -208,12 +208,22 @@ class Gateway:
         return {"source": self.source, "models": models,
                 "routes": [{"task": t, "desc": TASKS[t], "models": self.routes.get(t, [])} for t in TASKS]}
 
+    def _assert_region_allowed(self, cfg: ModelConfig) -> None:
+        """每次实际外发及重试前再次核验当前学校的境外模型策略，避免切换策略后重试或降级绕过。"""
+        sid = current_school.get()
+        if sid and school_blocks_overseas(sid) and cfg.region not in ("domestic", "local"):
+            raise ProviderError(
+                f"学校已设置不使用境外模型，拒绝调用模型 {cfg.name}（地区：{cfg.region or '未标注'}）",
+                "policy",
+            )
+
     # ------------------------------------------------------------ 调用
     def chat(self, name: str, parts: list[dict], json_mode: bool = False, task: str = "") -> str:
         cfg = self.models[name]
         prov = self.provider(name)
         delays = [1.5, 4.0]
         for attempt in range(len(delays) + 1):
+            self._assert_region_allowed(cfg)
             t0 = time.monotonic()
             try:
                 res = prov.chat(parts, json_mode=json_mode)

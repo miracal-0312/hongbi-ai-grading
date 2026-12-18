@@ -57,6 +57,183 @@ def official_score(it: dict) -> float | None:
     return float(it.get("score") or 0)
 
 
+# ---------------------------------------------------------------- 统一评分写入（乐观锁 + 幂等 + 后发布联动）
+def _idem_hash(payload: dict) -> str:
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _check_idem(scope: str, key: str, uid: int, req_hash: str) -> dict | None:
+    import json
+    row = db.one("SELECT req_hash, response FROM idempotency_keys WHERE scope=? AND idem_key=? AND user_id=?", scope, key, uid)
+    if not row:
+        return None
+    if row["req_hash"] != req_hash:
+        from .auth import ConflictError
+        raise ConflictError("幂等键已用于不同的评分请求，请更换请求标识后重试")
+    try:
+        return json.loads(row["response"])
+    except Exception:  # noqa: BLE001
+        return {"ok": True}
+
+
+def _save_idem(scope: str, key: str, uid: int, req_hash: str, resp: dict) -> None:
+    import json
+    db.run(
+        "INSERT OR REPLACE INTO idempotency_keys (scope, idem_key, user_id, req_hash, status, response, created_at) "
+        "VALUES (?, ?, ?, ?, 200, ?, ?)",
+        scope, key, uid, req_hash, json.dumps(resp, ensure_ascii=False, default=str), db.now(),
+    )
+
+
+def apply_item_grade(
+    exam: dict,
+    sub: dict,
+    row: dict,
+    payload: dict,
+    grader_uid: int,
+    *,
+    rubric: list | None = None,
+    expected_version: int | None = None,
+    idempotency_key: str | None = None,
+    idem_scope: str = "item_grade",
+    recompute: bool = True,
+) -> dict:
+    """统一的题目评分写入入口：校验状态、乐观锁版本、幂等键、单事务落库并处理已发布答卷的回执重置与下载包失效。"""
+    import math
+    from . import archive, pipeline
+    from .auth import ConflictError
+
+    if sub.get("status") in ("queued", "processing"):
+        raise ValueError("这份答卷正在批改中，请等待批改完成后再打分")
+
+    idem = str(idempotency_key or "").strip()[:120]
+    req_sig = _idem_hash({
+        "item_id": row["id"],
+        "score": payload.get("score"),
+        "step_scores": payload.get("step_scores"),
+        "feedback": payload.get("feedback"),
+        "confirm": bool(payload.get("confirm")),
+        "expected_version": expected_version,
+    }) if idem else ""
+
+    if rubric is None:
+        q = db.one("SELECT rubric FROM questions WHERE exam_id=? AND qno=?", exam["id"], row["qno"])
+        rubric = (q.get("rubric") or []) if q else []
+
+    with db.tx() as c:
+        if idem:
+            cached = _check_idem(idem_scope, idem, grader_uid, req_sig)
+            if cached is not None:
+                return {**cached, "replayed": True}
+
+        cur_row = db.one("SELECT * FROM items WHERE id=? AND submission_id=?", row["id"], sub["id"])
+        if not cur_row:
+            raise LookupError("题目记录不存在")
+        cur_ver = int(cur_row.get("version") or 1)
+        if expected_version is not None:
+            try:
+                exp_v = int(expected_version)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("版本号格式无效") from exc
+            if cur_ver != exp_v:
+                raise ConflictError(
+                    "该题评分已被其他老师更新，请刷新后核对再提交",
+                    extra={"current_version": cur_ver, "current_score": cur_row.get("score")},
+                )
+
+        mx = float(cur_row.get("max_score") or 0)
+        now_ts = db.now()
+        fields: dict = {"reviewed": 1, "reviewed_by": grader_uid, "reviewed_at": now_ts}
+        steps = None
+        score_in = payload.get("score")
+        has_score = "score" in payload and score_in is not None and score_in != ""
+
+        if isinstance(payload.get("step_scores"), list):
+            if len(payload["step_scores"]) != len(rubric):
+                raise ValueError(f"第 {cur_row['qno']} 题的得分点数量不一致")
+            steps = []
+            for v, r_ in zip(payload["step_scores"], rubric):
+                val = float(v or 0)
+                if not math.isfinite(val):
+                    raise ValueError("得分点分值无效")
+                steps.append(max(0.0, min(float(r_.get("score") or 0), val)))
+            fields["step_scores"] = steps
+            score_in = sum(steps)
+            has_score = True
+
+        if has_score:
+            try:
+                raw_sc = float(score_in)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("分值格式无效") from exc
+            if not math.isfinite(raw_sc):
+                raise ValueError("分值必须为有效数字")
+            sc = max(0.0, min(mx, raw_sc))
+            if steps is None and cur_row.get("step_scores") and abs(sc - float(cur_row.get("score") or 0)) > 1e-9:
+                fields["step_scores"] = []
+            fields.update(
+                score=sc,
+                correct=int(mx > 0 and sc >= mx),
+                **teacher_fields(grader_uid),
+                marks=pipeline.retick_marks(cur_row.get("marks") or cur_row.get("pending_marks") or [], sc, mx, steps, rubric),
+            )
+        elif cur_row.get("subjective") and payload.get("confirm"):
+            if cur_row.get("score") is None:
+                raise ValueError(f"第 {cur_row['qno']} 题还没有打分：请输入分数，或点“采用参考分”后再确认")
+            fields.update(**teacher_fields(grader_uid))
+
+        if "feedback" in payload and payload["feedback"] is not None:
+            fields["feedback"] = str(payload["feedback"])[:2000]
+
+        next_ver = cur_ver + 1
+        fields["version"] = next_ver
+        cols = list(fields.keys())
+        sql_set = ", ".join(f"{k}=?" for k in cols)
+        vals = [db._encode(fields[k]) for k in cols] + [cur_row["id"], cur_ver]
+        cur = c.execute(f"UPDATE items SET {sql_set} WHERE id=? AND COALESCE(version,1)=?", vals)
+        if cur.rowcount != 1:
+            latest = db.one("SELECT version, score FROM items WHERE id=?", cur_row["id"]) or {}
+            raise ConflictError(
+                "该题评分已被并发修改，请刷新后重试",
+                extra={"current_version": int(latest.get("version") or 1), "current_score": latest.get("score")},
+            )
+
+        old_sc = float(cur_row.get("score") or 0)
+        new_sc = float(fields.get("score", cur_row.get("score") or 0))
+        score_changed = ("score" in fields) and abs(old_sc - new_sc) > 1e-9
+
+        if recompute:
+            pipeline.recompute_total(sub["id"])
+
+        # 已发布答卷分数更正：推进发布版本、重置家长/学生旧版回执，并作废旧的个人数据下载包
+        if sub.get("published") and score_changed:
+            c.execute(
+                "UPDATE submissions SET publish_version=COALESCE(publish_version,0)+1, "
+                "student_read_at=0, parent_read_at=0, parent_ack_at=0, parent_ack_by='', parent_ack_note='' WHERE id=?",
+                (sub["id"],),
+            )
+            if sub.get("student_id"):
+                archive.invalidate_student_packs(sub["student_id"])
+
+        item_out = db.one(
+            "SELECT id, score, max_score, correct, step_scores, feedback, needs_review, reviewed, version FROM items WHERE id=?",
+            cur_row["id"],
+        )
+        result = {
+            "old_score": old_sc,
+            "new_score": new_sc,
+            "score_changed": score_changed,
+            "version": next_ver,
+            "item": item_out,
+            "replayed": False,
+        }
+        if idem:
+            _save_idem(idem_scope, idem, grader_uid, req_sig, result)
+        return result
+
+
 # ---------------------------------------------------------------- 迁移
 def migrate(conn) -> None:
     have = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}

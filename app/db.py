@@ -427,6 +427,8 @@ def conn() -> sqlite3.Connection:
             _conn = sqlite3.connect(settings.data_dir / "hongbi.db", check_same_thread=False, isolation_level=None)
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL")
+            _conn.execute("PRAGMA synchronous=NORMAL")
+            _conn.execute("PRAGMA busy_timeout=15000")
             _conn.executescript(SCHEMA)
             # 平滑迁移旧库
             if "is_head" not in {r["name"] for r in _conn.execute("PRAGMA table_info(class_teachers)")}:
@@ -563,7 +565,50 @@ def conn() -> sqlite3.Connection:
             archive.migrate(_conn)
             from . import backup       # v1.1 T11：备份记录
             backup.migrate(_conn)
+            _migrate_p0_hardening(_conn)
         return _conn
+
+
+def _migrate_p0_hardening(c: sqlite3.Connection) -> None:
+    """P0 架构加固迁移：乐观锁版本、流水线代次、发布版本、幂等表与高频查询索引。"""
+    it_cols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
+    if "version" not in it_cols:
+        c.execute("ALTER TABLE items ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+    sub_cols = {r["name"] for r in c.execute("PRAGMA table_info(submissions)")}
+    for col, ddl in (
+        ("pipeline_gen", "INTEGER NOT NULL DEFAULT 1"),
+        ("publish_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("published_at", "REAL DEFAULT 0"),
+        ("published_by", "INTEGER"),
+    ):
+        if col not in sub_cols:
+            c.execute(f"ALTER TABLE submissions ADD COLUMN {col} {ddl}")
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+        scope TEXT NOT NULL, idem_key TEXT NOT NULL, user_id INTEGER NOT NULL,
+        req_hash TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 200,
+        response TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
+        PRIMARY KEY (scope, idem_key, user_id));
+    CREATE INDEX IF NOT EXISTS idx_idem_created ON idempotency_keys(created_at);
+    CREATE INDEX IF NOT EXISTS idx_regions_exam ON regions(exam_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_status ON submissions(status);
+    CREATE INDEX IF NOT EXISTS idx_sub_exam_status_pub ON submissions(exam_id, status, published);
+    CREATE INDEX IF NOT EXISTS idx_sub_exam_student ON submissions(exam_id, student_id);
+    CREATE INDEX IF NOT EXISTS idx_exams_group ON exams(group_id);
+    CREATE INDEX IF NOT EXISTS idx_exams_term ON exams(term_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_ga_sub ON grading_assignments(submission_id);
+    CREATE INDEX IF NOT EXISTS idx_export_status ON export_jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_problem_item_status ON problem_items(item_id, status);
+    CREATE INDEX IF NOT EXISTS idx_regrade_item_status ON regrade_requests(item_id, status);
+    """)
+    # 为历史库清理可能存在的重复 (submission_id, qno) 后再建唯一索引
+    dups = c.execute(
+        "SELECT submission_id, qno, MAX(id) AS keep_id FROM items GROUP BY submission_id, qno HAVING COUNT(*)>1"
+    ).fetchall()
+    for d in dups:
+        c.execute("DELETE FROM items WHERE submission_id=? AND qno=? AND id!=?", (d["submission_id"], d["qno"], d["keep_id"]))
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sub_qno ON items(submission_id, qno)")
 
 
 def _decode(row: sqlite3.Row | None) -> dict | None:

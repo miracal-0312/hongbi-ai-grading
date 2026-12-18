@@ -134,8 +134,11 @@ def save_settings(b: dict, uid: int | None) -> dict:
         raise ValueError("保留份数请填 1～365")
     if cur["target"] not in ("local", "s3", "webdav"):
         raise ValueError("存储位置只能是本地路径、S3 兼容存储或 WebDAV")
-    if cur.get("enabled") and not sysconf.decrypt(cur.get("backup_password") or ""):
+    pw_plain = sysconf.decrypt(cur.get("backup_password") or "")
+    if cur.get("enabled") and not pw_plain:
         raise ValueError("开启备份前请设置备份密码（恢复时需要，请妥善保管）")
+    if cur.get("enabled") and len(pw_plain.strip()) < 6:
+        raise ValueError("备份密码至少需要 6 位字符")
     sysconf.put("backup", cur, uid)
     return public_settings()
 
@@ -385,20 +388,83 @@ def _local_files() -> dict[str, Path]:
     return out
 
 
-def run_backup(kind: str = "manual", by: int | None = None, s: dict | None = None, protect: set[str] | None = None) -> dict:
-    s = s or settings()
-    if not _run_lock.acquire(blocking=False):
-        raise ValueError("已有备份或恢复正在进行，请稍后再试")
+def _db_referenced_files(db_path: Path) -> set[str]:
+    """从快照数据库中提取全部被引用的答卷/模板/切图文件相对路径（排除临时下载包）。"""
+    out: set[str] = set()
+    c = sqlite3.connect(str(db_path))
+    c.row_factory = sqlite3.Row
+    try:
+        tables = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        def _add(rel: str | None) -> None:
+            s_ = str(rel or "").lstrip("/")
+            if s_.startswith("files/") and not s_.startswith("files/exports/"):
+                out.add(s_)
+        if "file_refs" in tables:
+            for r in c.execute("SELECT path FROM file_refs WHERE COALESCE(path,'')!=''"):
+                _add(r["path"])
+        if "submissions" in tables:
+            for r in c.execute("SELECT pages, raw FROM submissions"):
+                for col in ("pages", "raw"):
+                    raw_val = r[col]
+                    if not raw_val:
+                        continue
+                    try:
+                        parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(parsed, list):
+                        for x in parsed:
+                            if isinstance(x, dict):
+                                _add(x.get("image"))
+                            elif isinstance(x, str):
+                                _add(x)
+        if "items" in tables:
+            for r in c.execute("SELECT crop FROM items WHERE COALESCE(crop,'')!=''"):
+                _add(r["crop"])
+        if "template_pages" in tables:
+            for r in c.execute("SELECT image FROM template_pages WHERE COALESCE(image,'')!=''"):
+                _add(r["image"])
+    finally:
+        c.close()
+    return out
+
+
+def _run_backup_locked(kind: str, by: int | None, s: dict, protect: set[str] | None = None) -> dict:
+    """在已持有 _run_lock 时执行一致快照备份：先生成 DB 一致快照，再核对并上传关联文件。"""
     bid = db.insert("backups", kind=kind, status="running", started_at=db.now(), by_user=by)
     try:
         target = make_target(s)
         f = _cipher_for(target, s["backup_password"], create=True)
         now_ = time.time()     # 时间精确到毫秒（按名字排序即按时间），加随机后缀避免重名
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_)) + f"{int(now_ * 1000) % 1000:03d}-" + os.urandom(2).hex()
+        # 1. 先创建一致的 SQLite 快照，并提取快照引用的文件清单，避免先扫文件后快照导致丢图
+        snap = _db_snapshot()
+        db_sha = hashlib.sha256(snap).hexdigest()
+        fd, tmp_snap = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            Path(tmp_snap).write_bytes(snap)
+            referenced = _db_referenced_files(Path(tmp_snap))
+        finally:
+            os.unlink(tmp_snap)
+
         existing = {n.split("/")[-1][:-4] for n in target.list("objects")}
         manifest, new, up = {}, 0, 0
-        for rel, p in _local_files().items():
-            data = p.read_bytes()
+        local_map = _local_files()
+        # 确保快照引用的文件也被纳入扫描集合
+        root = db.settings.data_dir
+        for rel in referenced:
+            if rel not in local_map:
+                p_ref = (root / rel).resolve()
+                if p_ref.is_file():
+                    local_map[rel] = p_ref
+        for rel, p in local_map.items():
+            try:
+                data = p.read_bytes()
+            except FileNotFoundError:
+                if rel in referenced:
+                    raise ValueError(f"快照引用的文件已丢失，无法生成一致备份：{rel}")
+                continue
             h = hashlib.sha256(data).hexdigest()
             manifest[rel] = h
             if h not in existing:
@@ -407,7 +473,6 @@ def run_backup(kind: str = "manual", by: int | None = None, s: dict | None = Non
                 existing.add(h)
                 new += 1
                 up += len(enc)
-        snap = _db_snapshot()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("hongbi.db", snap)
@@ -415,9 +480,13 @@ def run_backup(kind: str = "manual", by: int | None = None, s: dict | None = Non
         enc = f.encrypt(buf.getvalue())
         target.put(f"snapshots/{stamp}.db.enc", enc)
         up += len(enc)
-        info = {"stamp": stamp, "created_at": time.time(), "kind": kind, "files": manifest, "db_size": len(snap)}
+        info = {"stamp": stamp, "created_at": time.time(), "kind": kind, "files": manifest,
+                "db_size": len(snap), "db_sha256": db_sha}
         target.put(f"snapshots/{stamp}.manifest.enc", f.encrypt(json.dumps(info).encode()))
-        _prune(target, f, int(s["keep"]), protect or set())
+        try:
+            _prune(target, f, int(s["keep"]), protect or set())
+        except Exception as pe:  # noqa: BLE001
+            log.warning("清理旧备份时出错（不影响本次快照 %s）：%s", stamp, pe)
         db.update("backups", "id=?", (bid,), status="done", stamp=stamp, target=target.label, finished_at=db.now(),
                   db_size=len(snap), files_total=len(manifest), files_new=new, bytes_up=up)
         return db.one("SELECT * FROM backups WHERE id=?", bid)
@@ -426,6 +495,14 @@ def run_backup(kind: str = "manual", by: int | None = None, s: dict | None = Non
         db.update("backups", "id=?", (bid,), status="error", error=str(e)[:500], finished_at=db.now())
         _notify_failure(str(e))
         raise ValueError(f"备份失败：{e}") from e
+
+
+def run_backup(kind: str = "manual", by: int | None = None, s: dict | None = None, protect: set[str] | None = None) -> dict:
+    s = s or settings()
+    if not _run_lock.acquire(blocking=False):
+        raise ValueError("已有备份或恢复正在进行，请稍后再试")
+    try:
+        return _run_backup_locked(kind, by, s, protect)
     finally:
         _run_lock.release()
 
@@ -488,65 +565,105 @@ def list_snapshots(s: dict | None = None) -> list[dict]:
 
 
 def restore(stamp: str, by: int | None = None, s: dict | None = None) -> dict:
-    """恢复到某个快照：先自动备份当前数据，再替换数据库并补齐图片。"""
+    """恢复到某个快照：全程持锁，先在隔离临时区完整校验数据库与所有关联文件，再原子切回。"""
+    import shutil
     stamp = str(stamp or "").strip()
     if not _STAMP_RE.fullmatch(stamp):
         raise ValueError("无效的备份快照编号")
     s = s or settings()
-    target = make_target(s)
-    f = _cipher_for(target, s["backup_password"], create=False)
-    info = json.loads(f.decrypt(target.get(f"snapshots/{stamp}.manifest.enc")))
-    pre = run_backup("pre_restore", by, s, protect={stamp})   # 失败会抛出，不再继续恢复
     if not _run_lock.acquire(blocking=False):
         raise ValueError("已有备份或恢复正在进行，请稍后再试")
+    stage_dir: Path | None = None
+    tmp_db: str | None = None
     try:
+        target = make_target(s)
+        f = _cipher_for(target, s["backup_password"], create=False)
+        info = json.loads(f.decrypt(target.get(f"snapshots/{stamp}.manifest.enc")))
+        manifest_files = info.get("files")
+        if not isinstance(manifest_files, dict):
+            raise ValueError("备份清单格式无效")
+        pre = _run_backup_locked("pre_restore", by, s, protect={stamp})   # 失败会抛出，不再继续恢复
+
+        # 1. 先在临时文件解密并校验 SQLite 完整性和文件引用一致性（此时不触碰任何线上文件与库）
         z = zipfile.ZipFile(io.BytesIO(f.decrypt(target.get(f"snapshots/{stamp}.db.enc"))))
-        restored, wrote = 0, 0
+        db_bytes = z.read("hongbi.db")
+        if info.get("db_sha256") and hashlib.sha256(db_bytes).hexdigest() != info["db_sha256"]:
+            raise ValueError("数据库快照摘要校验失败，已中止恢复")
+        key = z.read("secret.key").decode().strip()
+
+        fd, tmp_db = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        Path(tmp_db).write_bytes(db_bytes)
+        chk = sqlite3.connect(tmp_db)
+        try:
+            ic = chk.execute("PRAGMA integrity_check").fetchone()
+            if not ic or str(ic[0]).lower() != "ok":
+                raise ValueError(f"快照数据库完整性检查失败：{ic[0] if ic else 'unknown'}")
+        finally:
+            chk.close()
+
+        referenced = _db_referenced_files(Path(tmp_db))
+        missing_refs = sorted(r for r in referenced if r not in manifest_files)
+        if missing_refs:
+            raise ValueError(f"备份不完整，缺少数据库引用的原卷/文件（共 {len(missing_refs)} 个，例如 {missing_refs[0]}），已阻止切换")
+
+        # 2. 校验清单路径合法性，并将缺失/变更的对象解密校验到临时暂存目录
         root = db.settings.data_dir
         files_root = (root / "files").resolve()
-        for rel, h in info["files"].items():
+        stage_dir = Path(tempfile.mkdtemp(prefix="hb_restore_stage_", dir=str(root)))
+        staged_moves: list[tuple[Path, Path]] = []
+        for rel, h in manifest_files.items():
             if not _HASH_RE.fullmatch(str(h or "")):
                 raise ValueError("备份清单包含非法的对象摘要")
             p = (root / rel).resolve()
             if files_root not in p.parents:
-                continue
+                raise ValueError(f"备份清单包含越界文件路径：{rel}")
             if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == h:
                 continue
-            dec = f.decrypt(target.get(f"objects/{h}.enc"))
+            try:
+                raw_obj = target.get(f"objects/{h}.enc")
+            except FileNotFoundError as exc:
+                raise ValueError(f"备份对象缺失（{h[:12]}），已中止恢复") from exc
+            dec = f.decrypt(raw_obj)
             if hashlib.sha256(dec).hexdigest() != h:
                 raise ValueError(f"备份对象完整性校验失败：{h[:12]}")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            part = p.with_suffix(p.suffix + ".part")
-            part.write_bytes(dec)
-            os.replace(part, p)
+            st_path = stage_dir / f"{len(staged_moves)}_{h[:12]}.bin"
+            st_path.write_bytes(dec)
+            staged_moves.append((st_path, p))
+
+        # 3. 全部校验通过后再切换文件与数据库
+        wrote = 0
+        for st_path, dst_path in staged_moves:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(st_path, dst_path)
             wrote += 1
-        key = z.read("secret.key").decode().strip()
-        key_note = ""
-        fd, tmp = tempfile.mkstemp(suffix=".db")
-        os.close(fd)
+
+        restored, key_note = 0, ""
+        src = sqlite3.connect(tmp_db)
         try:
-            Path(tmp).write_bytes(z.read("hongbi.db"))
-            src = sqlite3.connect(tmp)
-            try:
-                with db._lock:
-                    src.backup(db.conn())
-                    restored = 1
-                    if key and key != _secret_key_text():
-                        if os.getenv("SECRET_KEY", "").strip():
-                            key_note = "备份时的服务器密钥与当前环境变量 SECRET_KEY 不一致，证件号和模型密钥可能无法解密"
-                        else:
-                            sysconf._write_secret_file(root / "secret.key", key)
-                            sysconf.reset_cipher()
-                    sysconf.clear_cache()
-                    db._conn.close()
-                    db._conn = None
-                    db.conn()
-            finally:
-                src.close()
+            with db._lock:
+                src.backup(db.conn())
+                restored = 1
+                # 清理已停用账号的历史会话
+                db.conn().execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE COALESCE(status,'active')!='active')")
+                if key and key != _secret_key_text():
+                    if os.getenv("SECRET_KEY", "").strip():
+                        key_note = "备份时的服务器密钥与当前环境变量 SECRET_KEY 不一致，证件号和模型密钥可能无法解密"
+                    else:
+                        sysconf._write_secret_file(root / "secret.key", key)
+                        sysconf.reset_cipher()
+                sysconf.clear_cache()
+                db._conn.close()
+                db._conn = None
+                db.conn()
         finally:
-            os.unlink(tmp)
+            src.close()
         from .ai import gateway as gw
         gw.reload()
         return {"stamp": stamp, "files_written": wrote, "db": restored, "pre_backup": pre["stamp"], "note": key_note}
     finally:
+        if tmp_db and os.path.exists(tmp_db):
+            os.unlink(tmp_db)
+        if stage_dir and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
         _run_lock.release()

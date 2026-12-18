@@ -46,10 +46,39 @@ REGION_OF_GROUP = {"国内": "domestic", "海外": "overseas", "本地": "local"
 REGION_LABELS = {"domestic": "国内", "overseas": "境外", "local": "本地部署", "": "未标注"}
 
 
-def default_region(provider: str) -> str:
-    """按厂商目录分组带出模型所在地区（v1.1 T12）；目录外的接口（自定义网关、插件）返回空，由平台管理员标注。"""
+_PROVIDER_ALIASES = {
+    "dashscope": "qwen",
+    "ark": "doubao",
+    "volcengine": "doubao",
+    "glm": "zhipu",
+    "bigmodel": "zhipu",
+    "kimi": "moonshot",
+    "claude": "anthropic",
+    "google": "gemini",
+    "local": "ollama",
+    "lmstudio": "vllm",
+    "openai-compatible": "openai",
+    "azure-openai": "azure",
+}
+
+
+def default_region(provider: str, base_url: str = "") -> str:
+    """按厂商目录分组带出模型所在地区（v1.1 T12）。
+
+    若填写了与厂商官方默认域名不同的自定义 base_url 且未显式标注 region，返回空字符串（未标注），
+    在学校开启“不使用境外模型”时默认拒绝，防止借国内厂商预设配境外代理绕过策略。
+    """
+    pid = _PROVIDER_ALIASES.get(str(provider or "").strip().lower(), str(provider or "").strip().lower())
+    if base_url:
+        import urllib.parse
+        cls = PROVIDERS.get(pid)
+        def_url = getattr(cls, "default_base_url", "") or ""
+        custom_host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+        def_host = (urllib.parse.urlparse(def_url).hostname or "").lower()
+        if custom_host and custom_host != def_host and custom_host not in ("localhost", "127.0.0.1", "::1"):
+            return ""
     for c in CATALOG:
-        if c["id"] == provider:
+        if c["id"] == pid:
             return REGION_OF_GROUP.get(c["group"], "")
     return ""
 

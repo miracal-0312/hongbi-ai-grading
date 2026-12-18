@@ -70,7 +70,7 @@ async def serve_file(request: Request):
     u = request.state.user
     if not auth.check_file_access(u, f"files/{sub}"):
         return auth.err(403, "没有权限访问该文件")
-    return FileResponse(fp, headers={"Cache-Control": "private, max-age=300"})
+    return FileResponse(fp, headers={"Cache-Control": "private, no-store, max-age=0", "Pragma": "no-cache"})
 
 
 routes = [

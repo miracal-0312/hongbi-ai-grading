@@ -134,6 +134,7 @@ def import_students(school_id: int, class_id: int, text: str, move: bool = False
             updated += 1
         elif move:
             db.update("students", "id=?", (old["id"],), name=name, class_id=class_id, **idf)
+            db.run("UPDATE submissions SET class_id_snapshot=? WHERE student_id=? AND COALESCE(published,0)=0", class_id, old["id"])
             if old["user_id"] and old["name"] != name:
                 db.update("users", "id=?", (old["user_id"],), name=name)
             moved += 1
